@@ -24,6 +24,7 @@ commands and expected output. Releases are triggered by pushing a `v*` tag;
 | Archived installer E2E (gate 7b) | **GREEN** | `SITO_ARCHIVE_E2E=1 SITO_NEW_BIN=... bash scripts/test-installer-archive-1.9.5.sh` PASS, ending `PASS: real archived 1.9.5 installer upgrade, migration and rollback` |
 | Root-gated HA ownership (gate 11, local) | **GREEN — local lane** | local `sudo bash scripts/test-ha-ownership-root.sh` PASS, exactly 1 test (`test_m8_root_owned_key_chown_activates_ha`); the GitHub-hosted E5 lane is still pending |
 | Thresholded benchmark gate | **GREEN** at `119e98b` | [run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503): 34 benchmarks, 50% tolerance, `+100%` noise for one contended benchmark, **attempt 1** passed “all benchmarks are within tolerance”; baseline [run 45992573047](https://github.com/kubaeror/sito-dns/actions/runs/45992573047) |
+| B6 1M-row/90-day capacity (R-19) | **GREEN** at `84eb87a` | 2026-11-28: `4 passed; 0 failed` on the integrated tree; steady retention 2.0-3.1 s/49 chunks, keep-aggregates clear 36.1-74.2 s/2,124 chunks, full backlog 37.3-75.4 s/2,172 chunks, flag-on dense 35.2-93.0 s/2,172 chunks/0 skipped, 100k anonymize 5.9-7.7 s/100 chunks; peak RSS 18.6-34.2 MiB; exact samples in [Capacity evidence](#capacity-evidence-b6) |
 | H10 tagged release workflow | **PENDING — not run** | no `v2.0.0` tag has been pushed; the workspace reports `2.0.0`; the tagged `release.yml` run has not happened |
 | E4 per-architecture image scan | **Implemented; tag-time run pending** | workflow and policy test are in the tree; the real per-architecture scan runs in the tagged `docker-build-push` job (H10) |
 | E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** | `ha-ownership.yml` and its fail-closed policy test are in the tree; the local lane above is green, but a real GitHub-hosted run is still required on the final commit |
@@ -690,6 +691,53 @@ memory growth or error burst across the accepted window. Record the window,
 image digest/ID, restart count, probe success rate and memory trend in the
 release checklist. Do not mark H2 complete or claim a clean soak before the
 accepted window ends and the evidence is attached.
+
+## Capacity evidence (B6)
+
+The R-19 1M-row/90-day retention, clear and anonymize capacity tests are gated
+(`#[ignore]`d) release evidence, not default CI. Re-run on the final integrated
+2.0.0 tree at `84eb87a` on 2026-11-28:
+
+```bash
+cargo test -p sito-stats --all-features --lib db::capacity_tests \
+    -- --ignored --nocapture --test-threads=1
+```
+
+Result: `4 passed; 0 failed; 0 ignored; 172 filtered out`. The suite took
+170.40 s and 172.30 s with the fixture database on `/tmp` (WSL2 tmpfs), and
+283.42 s and 301.22 s with `TMPDIR` on an ext4 disk. Host: WSL2 Linux
+6.18.58.1, 12th-gen i7-12700H (20 logical CPUs), 32 GiB RAM, unoptimized
+`test` profile, load average 0.9-6.6. Each storage class was run twice,
+serially.
+
+| Scenario | Wall time, tmpfs / ext4 (s) | Rows | Chunk counter | DB size before → after | Peak RSS |
+|---|---|---|---|---|---|
+| Seed 1M-row / 90-day fixture | 16.0, 13.8 / 13.3, 13.3 | 1,000,000 | — | 454.5 MiB → 213.3 MiB after `VACUUM` | 25.2-27.2 MiB |
+| 90-day steady-state retention | 2.12, 2.01 / 3.08, 3.05 | 20,906-21,297 pruned | 49 | 213.3 → 209.7 MiB | 27.4-29.7 MiB |
+| `keep_aggregates` clear of the remaining fixture | 38.1, 36.1 / 72.7, 74.2 | 978,703-979,094 | 2,124 | 209.7 → 34.3 MiB | 32.0-34.2 MiB |
+| Full 90-day backlog retention, default flag (`false`) | 41.2, 37.3 / 75.4, 74.7 | 1,000,000 | 2,172 | 213.3 → 34.3 MiB | 26.4-28.4 MiB |
+| Full backlog with `stats.watermark_skip = true` | 35.2, 36.9 / 93.0, 75.6 | 1,000,000 | 2,172 | — (not printed by the flag-on test) | 26.2-26.4 MiB |
+| Backdated 1,000 rows (clear + `VACUUM`) | 0.099, 0.122 / 0.179, 0.161 | 1,000 | 1 | 34.3 → 34.3 MiB | 32.4-32.9 MiB |
+| Anonymize a 100,000-row subset | 5.93, 7.68 / 7.14, 6.58 | 100,000 (99,740 changed) | 100 | 21.2 → 20.3 MiB | 18.6-19.2 MiB |
+
+Pass condition and observations:
+
+- Every run asserted exact rollup totals (1,000,000 queries / 200,000 blocked /
+  98,408 cached), `deleted + remaining = 1,000,000`, the per-hour 5,000-row
+  chunk ceiling (49 / 2,124 / 2,172 / 1) and a bounded peak RSS (18.6-34.2
+  MiB). The second connection observed 1,709-2,422 distinct commits per full
+  sweep, so the work was committed incrementally.
+- The flag-on run is a dense **no-regression** check: 2,160 aggregated hours,
+  2,172 chunks, `skipped_hours = 0`, `reopened_hours = 0` and no skip error.
+  The default remains `stats.watermark_skip = false`; the wall-time spread is
+  storage/run-order/load variance, not a speedup.
+- The ext4 sweeps are 1.5-2.6x slower than the tmpfs sweeps because each
+  5,000-row chunk fsyncs. Compare samples only within a storage class; neither
+  is a production SLA. Every run stayed far below the 600 s crash guard.
+- A failure here is release-blocking; do not weaken an assertion to make it
+  pass. The fixture and assertions are in
+  `crates/sito-stats/src/db/capacity_tests.rs`; the migration guide has the
+  sizing guidance in [migration §6](2.0-migration.md#6-database).
 
 ## Benchmark evidence (thresholded gate)
 

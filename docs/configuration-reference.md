@@ -762,7 +762,14 @@ across 49 chunks; a full-backlog retention sweep drained all 1,000,000 rows in
 35.6-52.9 s across 2,172 chunks; the `keep_aggregates` clear folded the
 remaining ~978,800 rows in 35.4-169.9 s across 2,124 chunks (the 169.9 s sample
 ran while another local service used >16 CPUs). These are observations, not
-bounds. The implementation commits each ≤5,000-row chunk in its own
+bounds. A 2026-11-28 re-run of all four gated tests on the integrated tree
+(`84eb87a`) observed steady-state 2.0-3.1 s/49 chunks, full backlog
+37.3-75.4 s/2,172 chunks, clear 36.1-74.2 s/2,124 chunks and 100k anonymize
+5.9-7.7 s/100 chunks; the flag-on dense full backlog was 35.2-93.0 s with 0
+skipped hours (no-regression, not a speedup), and peak RSS was 18.6-34.2 MiB.
+The fixture database lived on tmpfs in two runs and on ext4 in two runs; the
+ext4 chunk sweeps were 1.5-2.6x slower because every chunk fsyncs, so compare
+samples only within a storage class. The implementation commits each ≤5,000-row chunk in its own
 `BEGIN IMMEDIATE` transaction; the test pins the chunk counter to the per-hour
 ceiling sum **and** independently observes committed `stats_hourly` progress
 and `PRAGMA data_version` changes from a second connection mid-sweep, so a

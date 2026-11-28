@@ -224,6 +224,13 @@ before the remaining rows pass.
   detailed rows are rewritten only by the explicit offline
   `sito db anonymize --all`.
 - **1M-row/90-day capacity tests** are gated release evidence, not default CI.
+  All four passed on the integrated tree at `84eb87a` on 2026-11-28: steady
+  90-day retention 2.0-3.1 s/49 chunks, `keep_aggregates` clear 36.1-74.2 s/
+  2,124 chunks, full 1M backlog 37.3-75.4 s/2,172 chunks, 100k anonymize
+  5.9-7.7 s/100 chunks, and peak RSS 18.6-34.2 MiB. The dense flag-on run had
+  2,172 chunks and zero skipped hours; `stats.watermark_skip` stays `false` and
+  no speedup is claimed. See
+  [capacity evidence](release-verification.md#capacity-evidence-b6).
 - **macOS `pktinfo`/`getifaddrs` paths** are compile-gated but not CI-covered;
   Linux is the tested production platform.
 - **Image scanning** fails only on fixed HIGH/CRITICAL findings; unfixed
