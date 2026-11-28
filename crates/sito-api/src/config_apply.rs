@@ -649,6 +649,33 @@ pub async fn apply_and_persist_document_rejecting_restart(
     hooks: Option<&dyn ConfigApplyHooks>,
 ) -> Result<AppliedReport, ProblemDetails> {
     let _apply_guard = ctx.apply_lock.lock().await;
+    apply_and_persist_document_rejecting_restart_locked(
+        ctx,
+        candidate,
+        document,
+        filter_apply,
+        hooks,
+    )
+    .await
+}
+
+/// Lock-held variant of [`apply_and_persist_document_rejecting_restart`].
+///
+/// The caller **must** already hold [`ServerContext::apply_lock`]. The HA push
+/// path uses this after it has read the live node-local configuration and built
+/// the merged document while holding the same lock, so a concurrent node-local
+/// write cannot commit between the snapshot read and the persist.
+///
+/// Like the locked config variant, this must not be called through
+/// [`apply_and_persist_document_rejecting_restart`] while already holding the
+/// lock (it would deadlock).
+pub async fn apply_and_persist_document_rejecting_restart_locked(
+    ctx: &ServerContext,
+    candidate: &Config,
+    document: &str,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+) -> Result<AppliedReport, ProblemDetails> {
     let previous = (**ctx.config.load()).clone();
     // See `apply_and_persist_config`: feature-support validation must win over
     // the restart-only gate so HA pushes fail with the actionable reason.

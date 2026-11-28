@@ -37,7 +37,6 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 /// write fails.
 pub(crate) mod test_support {
     use crate::slave::worker::SlaveConfigApplier;
-    use sito_core::config::Config;
     use sito_filter::HostsFilterEngine;
     use std::future::Future;
     use std::path::PathBuf;
@@ -67,24 +66,40 @@ pub(crate) mod test_support {
     impl SlaveConfigApplier for TestApplier {
         fn apply_and_persist<'a>(
             &'a self,
-            cfg: &'a Config,
-            document: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            merge: crate::slave::worker::PushMerge<'a>,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<String, crate::slave::worker::PushApplyError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
+                let live = self.runtime.snapshot().config.clone();
+                let crate::slave::worker::MergedPushConfig { config, document } = merge(&live)
+                    .await
+                    .map_err(crate::slave::worker::PushApplyError::Merge)?;
+                let cfg = &config;
                 let previous = self.runtime.snapshot();
                 let previous_config = previous.config.clone();
 
                 self.filter
                     .reload_with_config(&cfg.filtering)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| crate::slave::worker::PushApplyError::Apply(e.to_string()))?;
 
                 let clients: sito_clients::ClientsConfig = match cfg.clients.as_ref() {
-                    Some(value) => value.clone().try_into().map_err(|e| format!("{e}"))?,
+                    Some(value) => value
+                        .clone()
+                        .try_into()
+                        .map_err(|e| crate::slave::worker::PushApplyError::Apply(format!("{e}")))?,
                     None => sito_clients::ClientsConfig::default(),
                 };
                 let rewrites: sito_rewrites::RewritesConfig = match cfg.rewrites.as_ref() {
-                    Some(value) => value.clone().try_into().map_err(|e| format!("{e}"))?,
+                    Some(value) => value
+                        .clone()
+                        .try_into()
+                        .map_err(|e| crate::slave::worker::PushApplyError::Apply(format!("{e}")))?,
                     None => sito_rewrites::RewritesConfig::default(),
                 };
                 self.runtime.replace(sito_runtime::RuntimeSnapshot {
@@ -99,7 +114,7 @@ pub(crate) mod test_support {
                 });
 
                 if let Some(path) = self.config_path.as_deref()
-                    && let Err(e) = tokio::fs::write(path, document).await
+                    && let Err(e) = tokio::fs::write(path, &document).await
                 {
                     // Persist failures must leave the live configuration
                     // untouched, exactly like the production applier.
@@ -114,9 +129,9 @@ pub(crate) mod test_support {
                             "Failed to restore the previous filter configuration after a persist failure"
                         );
                     }
-                    return Err(e.to_string());
+                    return Err(crate::slave::worker::PushApplyError::Apply(e.to_string()));
                 }
-                Ok(())
+                Ok(document)
             })
         }
     }
@@ -230,10 +245,12 @@ struct RecordingApplier {
 impl SlaveConfigApplier for RecordingApplier {
     fn apply_and_persist<'a>(
         &'a self,
-        cfg: &'a Config,
-        _document: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        merge: super::PushMerge<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, super::PushApplyError>> + Send + 'a>> {
         Box::pin(async move {
+            let live = Config::default();
+            let merged = merge(&live).await.map_err(super::PushApplyError::Merge)?;
+            let cfg = &merged.config;
             *self
                 .observation
                 .lock()
@@ -244,7 +261,7 @@ impl SlaveConfigApplier for RecordingApplier {
                 state: self.tracker.get_state(),
                 version: self.tracker.get_version(),
             });
-            Ok(())
+            Ok(merged.document)
         })
     }
 }
@@ -254,10 +271,13 @@ struct FailingApplier;
 impl SlaveConfigApplier for FailingApplier {
     fn apply_and_persist<'a>(
         &'a self,
-        _cfg: &'a Config,
-        _document: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async { Err("listener rebind failed".to_string()) })
+        _merge: super::PushMerge<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, super::PushApplyError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(super::PushApplyError::Apply(
+                "listener rebind failed".to_string(),
+            ))
+        })
     }
 }
 

@@ -38,6 +38,11 @@ remains **1.9.5** until that tag is published.
   and per-transport oversize truncation.
 - HA protocol v2 with signed config digest/signing-key fingerprint, explicit v1
   rejection, truthful publish outcomes and bounded queues/history.
+- HA pushes merge the live node-local configuration under the shared apply lock,
+  so a concurrent node-local edit is never silently overwritten; the slave
+  DNS/ACL gate is covered by a real `DnsListenerManager`/UDP-socket test
+  (unprovisioned and invalid-ACL states stay closed, first watermark opens it,
+  restart restores it).
 - Opt-in HA automatic promotion (ADR-0010, default `false`): witness lease,
   pre-publish quiesce, hello-only reconciliation, durable self-fencing,
   `promotion` status, bounded-label metrics/audit events and the local

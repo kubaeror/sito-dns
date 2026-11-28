@@ -48,24 +48,28 @@ struct TestApplier {
 impl SlaveConfigApplier for TestApplier {
     fn apply_and_persist<'a>(
         &'a self,
-        cfg: &'a Config,
-        document: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        merge: sito_ha::PushMerge<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, sito_ha::PushApplyError>> + Send + 'a>,
+    > {
         Box::pin(async move {
+            let live = self.runtime.snapshot().config.clone();
+            let sito_ha::MergedPushConfig { config, document } =
+                merge(&live).await.map_err(sito_ha::PushApplyError::Merge)?;
             let previous = self.runtime.snapshot();
             self.runtime.replace(sito_runtime::RuntimeSnapshot {
-                config: Arc::new(cfg.clone()),
+                config: Arc::new(config),
                 clients: previous.clients.clone(),
                 rewrites: previous.rewrites.clone(),
                 ..(*previous).clone()
             });
             if let Some(path) = self.config_path.as_deref()
-                && let Err(e) = tokio::fs::write(path, document).await
+                && let Err(e) = tokio::fs::write(path, &document).await
             {
                 self.runtime.replace((*previous).clone());
-                return Err(e.to_string());
+                return Err(sito_ha::PushApplyError::Apply(e.to_string()));
             }
-            Ok(())
+            Ok(document)
         })
     }
 }
