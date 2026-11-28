@@ -2614,6 +2614,15 @@ async fn test_shared_pages_are_read_only_on_a_replica_slave() {
             "master {name} page must keep its mutation form: {needle}"
         );
     }
+    let master_upstreams = &master_pages
+        .iter()
+        .find(|(page, _)| *page == "upstreams")
+        .expect("upstreams page rendered")
+        .1;
+    assert!(
+        master_upstreams.contains("hx-post=\"/ui/upstreams/test\""),
+        "a master must keep the upstream latency test control"
+    );
 
     let mut config = (*ctx.config.load_full()).clone();
     config.server.role = "slave".to_string();
@@ -2680,6 +2689,7 @@ async fn test_shared_pages_are_read_only_on_a_replica_slave() {
         ("rewrites", "/ui/rewrites/delete"),
         ("upstreams", "/ui/upstreams/add"),
         ("upstreams", "/ui/upstreams/weight"),
+        ("upstreams", "/ui/upstreams/test"),
         ("upstreams", "/ui/upstreams/per-domain/add"),
     ];
     for (name, needle) in slave_context {
@@ -2751,6 +2761,15 @@ async fn test_shared_pages_are_read_only_on_a_replica_slave() {
             "effective master {name} page must restore its mutation form: {needle}"
         );
     }
+    let promoted_upstreams = &promoted_pages
+        .iter()
+        .find(|(page, _)| *page == "upstreams")
+        .expect("upstreams page rendered")
+        .1;
+    assert!(
+        promoted_upstreams.contains("hx-post=\"/ui/upstreams/test\""),
+        "an effective master must restore the upstream latency test control"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

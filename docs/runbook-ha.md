@@ -1063,9 +1063,11 @@ self-heals on the next push/restart.
 The Settings, System, filtering, clients, rewrites and upstreams UI pages
 render shared controls read-only on a replica with a “Managed by the master”
 explanation and the configured master URL. Their mutation forms (add, edit,
-delete, apply and refresh) are hidden rather than left to fail with the
-middleware 409; the 409 and the handlers' RBAC/CSRF checks remain defense in
-depth. Read-only data and status stay visible.
+delete, apply and refresh) are hidden or disabled rather than left to fail
+with the middleware 409 (filtering/clients/rewrites/upstreams hide them;
+Settings/System render their forms disabled); the 409 and the handlers'
+RBAC/CSRF checks remain defense in depth. Read-only data and status stay
+visible.
 
 ---
 
