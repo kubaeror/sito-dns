@@ -449,8 +449,10 @@ impl RuntimePromotionHost {
     fn live_config(&self) -> Config {
         sito_core::sync::lock_or_recover(&self.state.live_config)
             .as_ref()
-            .map(|config| (**config.load()).clone())
-            .unwrap_or_else(|| self.state.config.clone())
+            .map_or_else(
+                || self.state.config.clone(),
+                |config| (**config.load()).clone(),
+            )
     }
 
     fn config_document(&self) -> String {
