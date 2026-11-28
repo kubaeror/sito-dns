@@ -407,6 +407,7 @@ is_2_0_or_newer_version() {
 # recovery instructions instead of starting a 1.9.x binary against a v2 file.
 rollback_install() {
     local pre_two=0 restore_config="" backup_version="" binary_restored=0 keep_config=0
+    local keep_stopped="${1:-0}"
 
     if is_pre_2_0_version "${PREV_VERSION:-}"; then
         pre_two=1
@@ -485,7 +486,9 @@ rollback_install() {
         fi
     fi
 
-    if have_systemctl; then
+    if [ "${keep_stopped}" -eq 1 ]; then
+        echo "The service stays stopped; start it after migrating the configuration." >&2
+    elif have_systemctl; then
         run_systemctl restart sito || true
     fi
 }
@@ -647,7 +650,19 @@ restore_config_and_binary_after_config_failure() {
         exit 1
     fi
     if [ -f "${BACKUP_BIN}" ]; then
-        if ! rollback_install; then
+        local prev_two=0 restored_version="" keep_stopped=0
+        if is_2_0_or_newer_version "${PREV_VERSION:-}"; then
+            prev_two=1
+        fi
+        restored_version="$(read_config_version "${CONFIG_FILE}")"
+        if [ "${prev_two}" -eq 1 ] && [ "${restored_version}" != "2" ]; then
+            keep_stopped=1
+            echo "Error: the restored configuration is not config v2, and the previous 2.0 binary cannot read it." >&2
+            echo "Error: the service stays stopped. Migrate the configuration manually, then start it:" >&2
+            echo "Error:   ${INSTALL_BIN} config migrate --from v1 --to v2 --backup --config ${CONFIG_FILE}" >&2
+            echo "Error:   ${SYSTEMCTL} start sito" >&2
+        fi
+        if ! rollback_install "${keep_stopped}"; then
             echo "Error: rollback did not complete cleanly; inspect the service manually." >&2
         fi
     else
@@ -738,27 +753,6 @@ migrate_database_before_start() {
         return 0
     fi
 
-    if [ "${IS_UPGRADE}" -ne 1 ]; then
-        # A fresh install normally has no database. If one was preserved (for
-        # example after --uninstall), 2.0 cannot start against an un-migrated
-        # schema, and there is no previous binary/service to sequence a
-        # rollback. Fail clearly instead of starting a server that refuses.
-        if [ -f "${CONFIG_FILE}" ]; then
-            local fresh_data_dir fresh_db_path
-            fresh_data_dir="$(read_config_data_dir "${CONFIG_FILE}")"
-            fresh_db_path="${fresh_data_dir%/}/stats.db"
-            if [ -f "${fresh_db_path}" ]; then
-                echo "Error: fresh install found an existing stats database at ${fresh_db_path}." >&2
-                echo "Error: there is no previous binary to sequence an upgrade, so the database was not migrated." >&2
-                echo "Error: migrate it explicitly, then re-run this installer:" >&2
-                echo "Error:   ${INSTALL_BIN} db migrate --config ${CONFIG_FILE}" >&2
-                echo "Error: the service stays stopped." >&2
-                exit 1
-            fi
-        fi
-        return 0
-    fi
-
     if [ "${NO_MIGRATE}" -eq 1 ]; then
         echo "SITO_NO_MIGRATE/--no-migrate is set: skipping the stats database migration."
         echo "The 2.0 server will fail closed if the database still needs a migration."
@@ -770,7 +764,7 @@ migrate_database_before_start() {
         return 0
     fi
 
-    local data_dir db_path config_version backups_before
+    local data_dir db_path config_version backups_before fresh_inspection
     data_dir="$(read_config_data_dir "${CONFIG_FILE}")"
     db_path="${data_dir%/}/stats.db"
     if [ ! -f "${db_path}" ]; then
@@ -793,15 +787,45 @@ migrate_database_before_start() {
         exit 1
     fi
 
+    if [ "${IS_UPGRADE}" -ne 1 ]; then
+        # A fresh install can preserve a database after `--uninstall` (which
+        # keeps data). Inspect it read-only: a current schema-2 database must not
+        # block the install, while an old schema has no previous binary/service
+        # to sequence a rollback and is migrated explicitly here.
+        if ! fresh_inspection="$("${INSTALL_BIN}" db migrate --config "${CONFIG_FILE}" --dry-run 2>&1)"; then
+            echo "Error: could not inspect the preserved stats database at ${db_path}." >&2
+            printf '%s\n' "${fresh_inspection}" >&2
+            echo "Error: the 2.0 binary remains installed and the service stays stopped." >&2
+            exit 1
+        fi
+        if printf '%s\n' "${fresh_inspection}" | grep -q 'already at schema version'; then
+            echo "Stats database ${db_path} is already current; continuing without a migration."
+            return 0
+        fi
+        if ! printf '%s\n' "${fresh_inspection}" | grep -q 'Would migrate'; then
+            echo "Error: could not determine the schema state of ${db_path}." >&2
+            printf '%s\n' "${fresh_inspection}" >&2
+            echo "Error: the 2.0 binary remains installed and the service stays stopped." >&2
+            exit 1
+        fi
+        echo "Fresh install found a preserved stats database; migrating it explicitly..."
+    fi
+
     backups_before="$(snapshot_db_backups "${data_dir}")"
     echo "Migrating stats database ${db_path} with the new binary..."
     echo "The migration takes the service lease and a 0600 backup before writing."
     if ! "${INSTALL_BIN}" db migrate --config "${CONFIG_FILE}"; then
         echo "Error: stats database migration failed; the new server was not started." >&2
         if restore_new_migration_backup "${db_path}" "${backups_before}"; then
-            echo "Error: restored the pre-migration database backup; rolling back the binary/config." >&2
-            if ! rollback_install; then
-                echo "Error: rollback did not complete cleanly; inspect the service manually." >&2
+            echo "Error: restored the pre-migration database backup." >&2
+            if [ "${IS_UPGRADE}" -eq 1 ] && [ -f "${BACKUP_BIN}" ]; then
+                echo "Error: rolling back the binary/config." >&2
+                if ! rollback_install; then
+                    echo "Error: rollback did not complete cleanly; inspect the service manually." >&2
+                fi
+            else
+                echo "Error: the 2.0 binary remains installed and the service stays stopped." >&2
+                echo "Error: fix the database, then run '${INSTALL_BIN} db migrate --config ${CONFIG_FILE}' and start the service." >&2
             fi
         else
             echo "Error: no single new pre-migration backup could be identified for ${db_path}." >&2

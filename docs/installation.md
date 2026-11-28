@@ -226,10 +226,12 @@ and then the same `sito db migrate` command:
   service stopped. It then runs `sito db migrate --config
   /etc/sito/config.toml` after the stop and before the new service starts, but
   only when the configured `server.data_dir` already contains `stats.db`. A
-  1.9.x → 1.9.x update invokes neither migration. A fresh install that finds a
-  preserved `stats.db` fails clearly and prints `sito db migrate` instead of
-  starting 2.0 against the old schema (there is no previous binary to sequence
-  a rollback).
+  1.9.x → 1.9.x update invokes neither migration. A fresh install (for example
+  after `--uninstall`, which keeps data) inspects a preserved `stats.db`
+  read-only: a current schema-2 database is allowed and starts normally, while
+  an old schema is migrated explicitly with the 0600 backup. An uninspectable
+  database fails clearly with the service stopped. `--no-migrate` skips this
+  database step with the normal fail-closed message.
 - The config opt-out is separate from the database opt-out:
   `--no-config-migrate` (or `SITO_NO_CONFIG_MIGRATE=1`) fails closed on a v1
   document and prints the exact runnable recovery command
