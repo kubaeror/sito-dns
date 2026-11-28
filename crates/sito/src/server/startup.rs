@@ -39,7 +39,7 @@ pub async fn run_server_with_shutdown(
     custom_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<()> {
     let config_path = config.server.data_dir.join("config.toml");
-    run_server_full(config, config_path, custom_shutdown, false).await
+    Box::pin(run_server_full(config, config_path, custom_shutdown, false)).await
 }
 
 /// Runs the DNS server with custom config path, shutdown receiver, and setup-pending mode.

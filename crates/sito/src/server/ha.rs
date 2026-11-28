@@ -344,6 +344,14 @@ pub(super) fn init_ha(
                         configured_key: ha_config.key.clone(),
                         configured_ca: ha_config.ca.clone(),
                         witness_ca: ha_config.promotion.witness.ca.clone(),
+                        distribution_identity_file: ha_config
+                            .promotion
+                            .distribution_identity_file
+                            .clone(),
+                        revoked_recipients: ha_config
+                            .promotion
+                            .revoked_distribution_recipients
+                            .clone(),
                         server_name: ha_config
                             .master_url
                             .as_deref()

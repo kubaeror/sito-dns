@@ -17,6 +17,12 @@ pub const DISTRIBUTION_SCHEMA: u32 = 1;
 /// Phase 1: public state and certificate material only.
 pub const DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS: u32 = 1;
 
+/// Phase 2: phase 1 plus the encrypted signing-key envelope.
+pub const DISTRIBUTION_PHASE_ENCRYPTED_KEY: u32 = 2;
+
+/// Schema of an encrypted signing-key envelope.
+pub const ENCRYPTED_KEY_ENVELOPE_SCHEMA: u32 = 1;
+
 /// Capability advertised by a build that can exchange distribution frames.
 pub const CAPABILITY_STATE_DISTRIBUTION: &str = "ha_state_distribution_v1";
 
@@ -64,11 +70,15 @@ pub struct StateDistributionManifest {
     pub signing_key_fingerprint: String,
     /// BLAKE3 hash of the canonical serialized [`StateDistributionPayload`].
     pub payload_hash: String,
-    /// Distribution phase; [`DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS`] in 2.0.
+    /// Distribution phase: [`DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS`] or
+    /// [`DISTRIBUTION_PHASE_ENCRYPTED_KEY`].
     pub phase: u32,
-    /// Phase-2 encrypted envelope id; always `None` in phase 1.
+    /// Phase-2 encrypted envelope id; `None` in phase 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope_id: Option<String>,
+    /// BLAKE3 hash of the canonical [`EncryptedKeyEnvelope`]; `None` in phase 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_hash: Option<String>,
     /// Creation time in Unix milliseconds.
     pub created_unix_ms: i64,
     /// Expiry time in Unix milliseconds.
@@ -87,6 +97,53 @@ impl StateDistributionManifest {
         let mut unsigned = self.clone();
         unsigned.signature.clear();
         serde_json::to_vec(&unsigned)
+    }
+}
+
+/// Encrypted, recipient-addressed payload carrying the master signing key.
+///
+/// Phase 2 only. Every field is public metadata except `ciphertext_b64`, which
+/// is an age/X25519 file encrypted to the candidate's recipient key. The
+/// plaintext key never appears here, on the wire in the clear, or in logs. The
+/// signed manifest binds [`Self::envelope_id`] and its canonical hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedKeyEnvelope {
+    /// Envelope schema; [`ENCRYPTED_KEY_ENVELOPE_SCHEMA`].
+    pub schema: u32,
+    /// Unique envelope id, also carried in the signed manifest.
+    pub envelope_id: String,
+    /// Distribution this envelope belongs to.
+    pub distribution_id: String,
+    /// Cluster this distribution belongs to.
+    pub cluster_id: String,
+    /// Target node id (the candidate).
+    pub node_id: String,
+    /// Cluster term of the distributed state.
+    pub term: u64,
+    /// Active configuration version of the distributed state.
+    pub version: u64,
+    /// BLAKE3 fingerprint of the signing key inside the ciphertext.
+    pub key_fingerprint: String,
+    /// The age/X25519 recipient the ciphertext is addressed to.
+    pub recipient: String,
+    /// Base64 of the age/X25519 encrypted envelope contents.
+    pub ciphertext_b64: String,
+    /// Creation time in Unix milliseconds.
+    pub created_unix_ms: i64,
+    /// Expiry time in Unix milliseconds.
+    pub expires_unix_ms: i64,
+}
+
+impl EncryptedKeyEnvelope {
+    /// Canonical bytes hashed into the manifest's `envelope_hash`.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    /// Stable idempotency/rotation key: envelope id plus recipient.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        format!("{}:{}", self.envelope_id, self.recipient)
     }
 }
 
@@ -143,6 +200,7 @@ mod tests {
             payload_hash: "34".repeat(32),
             phase: DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS,
             envelope_id: None,
+            envelope_hash: None,
             created_unix_ms: 1,
             expires_unix_ms: 2,
             signature: "ed25519:00".to_string(),

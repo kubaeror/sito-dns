@@ -245,11 +245,10 @@ The decision is:
    publishes. An old master that has lost or been fenced from the lease must
    stop distributing. There is no "publish before lease" path.
 
-This update is a design decision, not a claim that distribution code already
-exists. Until the follow-up implementation lands, `state_distribution =
-"manual"` is the production behavior and the manual procedure above remains the
-shipped path. The tests and metrics below are requirements for that
-implementation, not evidence of delivered behavior.
+This update is a design decision; phase 1 (public state/certificates) and phase 2
+(encrypted signing-key envelope) are delivered in 2.0.0. `state_distribution =
+"manual"` remains the default and the shipped path for clusters that do not opt
+in. The tests and metrics below are the requirements implemented by that work.
 
 ### Configuration
 
@@ -329,6 +328,11 @@ the private signing key and TLS private key are still provisioned manually (or
 by phase 2); distribution only removes the state/public-certificate copy step.
 
 ### Phase 2: encrypted signing-key envelope
+
+*Implementation status (2.0.0): delivered as `state_distribution =
+"encrypted_key"` using the age/X25519 baseline; see the HA runbook §10. A
+KMS-backed wrapper remains a documented alternative and is not implemented in
+this release.*
 
 Phase 2 is optional and is selected with
 `state_distribution = "encrypted_key"`, only after the operator has provisioned

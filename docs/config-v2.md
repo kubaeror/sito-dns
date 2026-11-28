@@ -292,8 +292,10 @@ schema also fails the fixture test.
   per-client scopes in config/REST. The web UI has no per-client weight editor.
   `ha.promotion.state_distribution` (default `"manual"`) selects HA
   distribution: `"public_artifacts"` enables phase-1 public state/certificate
-  distribution (see the HA runbook §9), and `"encrypted_key"` currently uses
-  phase 1 until the phase-2 envelope lands in T10b.
+  distribution (see the HA runbook §9), and `"encrypted_key"` adds the phase-2
+  age/X25519 encrypted signing-key envelope (`distribution_recipient` on the
+  master, `distribution_identity_file` on the candidate, optional
+  `revoked_distribution_recipients`).
   `ha.promotion.candidate_node_id` names the single authorized recipient and
   `ha.promotion.candidate_fingerprint` binds that id to the candidate's
   authenticated mTLS client certificate. See

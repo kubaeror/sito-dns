@@ -6,10 +6,12 @@ use super::*;
 
 use base64::Engine as _;
 use sito_ha_types::distribution::{
-    DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS, DISTRIBUTION_SCHEMA, StateDistributionManifest,
+    DISTRIBUTION_PHASE_ENCRYPTED_KEY, DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS, DISTRIBUTION_SCHEMA,
+    StateDistributionManifest,
 };
 use sito_ha_types::status::PublicationState;
 
+use crate::distribution::envelope::{EnvelopeBinding, seal_signing_key};
 use crate::distribution::manifest::{build_payload, normalize_fingerprint, sign_manifest};
 
 /// Minimum interval between offers to one session (best-effort, never blocks).
@@ -307,9 +309,61 @@ impl MasterCoordinator {
             )
         })?;
         let created_unix_ms = chrono::Utc::now().timestamp_millis();
+        let distribution_id = new_distribution_id();
+        let envelope = if distribution.mode == crate::distribution::DistributionMode::EncryptedKey {
+            let recipient = distribution
+                .distribution_recipient
+                .as_deref()
+                .ok_or_else(|| {
+                    crate::distribution::DistributionError::new(
+                        "state_distribution_key_unavailable",
+                        "state_distribution = \"encrypted_key\" requires a configured distribution_recipient",
+                    )
+                })?;
+            Some(
+                seal_signing_key(
+                    &self.signing_key,
+                    recipient,
+                    EnvelopeBinding {
+                        distribution_id: &distribution_id,
+                        cluster_id: &distribution.cluster_id,
+                        node_id: target_node_id,
+                        term: *term,
+                        version: *version,
+                        bundle_hash: &active_hash,
+                        key_fingerprint: &signing_key_fingerprint,
+                    },
+                    new_distribution_id(),
+                    created_unix_ms,
+                    DISTRIBUTION_TTL_MS,
+                )
+                .map_err(|error| {
+                    crate::distribution::DistributionError::new(error.code(), error.detail())
+                })?,
+            )
+        } else {
+            None
+        };
+        let envelope_id = envelope
+            .as_ref()
+            .map(|envelope| envelope.envelope_id.clone());
+        let envelope_hash = envelope
+            .as_ref()
+            .map(|envelope| {
+                envelope
+                    .canonical_bytes()
+                    .map(|bytes| crate::distribution::manifest::blake3_prefixed(&bytes))
+                    .map_err(|error| {
+                        crate::distribution::DistributionError::new(
+                            "state_distribution_invalid_payload",
+                            format!("cannot serialize the encrypted-key envelope: {error}"),
+                        )
+                    })
+            })
+            .transpose()?;
         let mut manifest = StateDistributionManifest {
             schema: DISTRIBUTION_SCHEMA,
-            distribution_id: new_distribution_id(),
+            distribution_id,
             cluster_id: distribution.cluster_id.clone(),
             node_id: target_node_id.to_string(),
             term: *term,
@@ -321,8 +375,13 @@ impl MasterCoordinator {
             cert_fingerprint,
             signing_key_fingerprint,
             payload_hash,
-            phase: DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS,
-            envelope_id: None,
+            phase: if envelope.is_some() {
+                DISTRIBUTION_PHASE_ENCRYPTED_KEY
+            } else {
+                DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS
+            },
+            envelope_id,
+            envelope_hash,
             created_unix_ms,
             expires_unix_ms: created_unix_ms.saturating_add(DISTRIBUTION_TTL_MS),
             signature: String::new(),
@@ -338,11 +397,13 @@ impl MasterCoordinator {
             distribution_id = %manifest.distribution_id,
             term = manifest.term,
             version = manifest.version,
-            "ha.state_distribution.signed: prepared a public distribution manifest"
+            phase = manifest.phase,
+            "ha.state_distribution.signed: prepared a distribution manifest"
         );
         Ok(HaMessage::StateDistribution {
             manifest,
             payload_b64,
+            envelope: envelope.map(Box::new),
         })
     }
 }

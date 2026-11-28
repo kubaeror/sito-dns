@@ -867,6 +867,7 @@ where
         HaMessage::StateDistribution {
             ref manifest,
             ref payload_b64,
+            ref envelope,
         } => {
             let distribution_id = manifest.distribution_id.clone();
             let Some(distribution) = tracker.distribution() else {
@@ -885,8 +886,12 @@ where
             handles
                 .metrics
                 .add_ha_state_distribution_bytes("received", payload_b64.len() as f64);
-            match distribution.handle_offer(manifest, payload_b64, tracker.get_watermark().as_ref())
-            {
+            match distribution.handle_offer_with_envelope(
+                manifest,
+                payload_b64,
+                envelope.as_deref(),
+                tracker.get_watermark().as_ref(),
+            ) {
                 Ok(outcome) => {
                     handles
                         .metrics
@@ -924,6 +929,24 @@ where
                     handles
                         .metrics
                         .inc_ha_state_distribution_request("rejected");
+                    if matches!(
+                        error.code(),
+                        "state_distribution_key_unavailable"
+                            | "state_distribution_key_unwrap_failed"
+                            | "state_distribution_key_recipient_mismatch"
+                            | "state_distribution_key_revoked"
+                            | "state_distribution_key_invalid"
+                    ) {
+                        handles
+                            .metrics
+                            .inc_ha_state_distribution_key_unwrap_failure();
+                        warn!(
+                            instance = %tracker.instance_name,
+                            distribution_id = %distribution_id,
+                            reason = %error,
+                            "ha.state_distribution.key_unwrap_failed: candidate stayed read-only"
+                        );
+                    }
                     handles
                         .metrics
                         .inc_ha_state_distribution_rejection(error.code());

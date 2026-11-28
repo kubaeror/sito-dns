@@ -3,8 +3,8 @@
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use sito_ha_types::distribution::{
-    CertificateBundle, DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS, DISTRIBUTION_SCHEMA,
-    StateDistributionManifest, StateDistributionPayload,
+    CertificateBundle, DISTRIBUTION_PHASE_ENCRYPTED_KEY, DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS,
+    DISTRIBUTION_SCHEMA, StateDistributionManifest, StateDistributionPayload,
 };
 use std::path::Path;
 
@@ -351,19 +351,39 @@ pub fn verify_manifest_signature(
             reason: format!("unsupported distribution schema {}", manifest.schema),
         });
     }
-    if manifest.phase != DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS {
+    if !matches!(
+        manifest.phase,
+        DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS | DISTRIBUTION_PHASE_ENCRYPTED_KEY
+    ) {
         return Err(HaError::Validation {
             field: "state_distribution.phase".to_string(),
             reason: format!(
-                "unsupported distribution phase {}; this build implements phase {DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS}",
+                "unsupported distribution phase {}; this build implements phases {DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS} and {DISTRIBUTION_PHASE_ENCRYPTED_KEY}",
                 manifest.phase
             ),
         });
     }
-    if manifest.envelope_id.is_some() {
+    if manifest.phase == DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS {
+        if manifest.envelope_id.is_some() || manifest.envelope_hash.is_some() {
+            return Err(HaError::Validation {
+                field: "state_distribution.envelope_id".to_string(),
+                reason: "phase 1 must not carry an encrypted-key envelope".to_string(),
+            });
+        }
+    } else if manifest
+        .envelope_id
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty()
+        || manifest
+            .envelope_hash
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
+    {
         return Err(HaError::Validation {
             field: "state_distribution.envelope_id".to_string(),
-            reason: "phase 1 must not carry an encrypted-key envelope".to_string(),
+            reason: "phase 2 requires both envelope_id and envelope_hash".to_string(),
         });
     }
     let signature = manifest.signature.strip_prefix("ed25519:").ok_or_else(|| {
@@ -477,6 +497,7 @@ mod tests {
             payload_hash: "12".repeat(32),
             phase: DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS,
             envelope_id: None,
+            envelope_hash: None,
             created_unix_ms: 1,
             expires_unix_ms: 2,
             signature: String::new(),

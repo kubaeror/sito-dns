@@ -327,6 +327,20 @@ async fn run_supervisor(state: Arc<PromotionRuntimeState>, mut shutdown_rx: watc
                             Ok(None) => {}
                             Err(error) => {
                                 state.metrics.inc_ha_state_distribution_request("rejected");
+                                if matches!(
+                                    error.code(),
+                                    "state_distribution_key_unavailable"
+                                        | "state_distribution_key_unwrap_failed"
+                                        | "state_distribution_key_recipient_mismatch"
+                                        | "state_distribution_key_revoked"
+                                        | "state_distribution_key_invalid"
+                                ) {
+                                    state.metrics.inc_ha_state_distribution_key_unwrap_failure();
+                                    warn!(
+                                        reason = %error,
+                                        "ha.state_distribution.key_unwrap_failed: candidate stayed read-only"
+                                    );
+                                }
                                 state
                                     .metrics
                                     .inc_ha_state_distribution_rejection(error.code());
@@ -1787,6 +1801,8 @@ mod integration_tests {
                 configured_key: None,
                 configured_ca: None,
                 witness_ca: None,
+                distribution_identity_file: None,
+                revoked_recipients: Vec::new(),
                 server_name: None,
             })
             .unwrap(),
@@ -1857,6 +1873,7 @@ mod integration_tests {
                     if let sito_ha::HaMessage::StateDistribution {
                         manifest,
                         payload_b64,
+                        ..
                     } = sito_ha::HaMessage::from_json(text).unwrap()
                     {
                         return (manifest, payload_b64);

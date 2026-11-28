@@ -155,6 +155,28 @@ fn validate_identifier(field: &'static str, value: &str) -> Result<(), HaError> 
     }
 }
 
+/// Validates the shape of an age/X25519 recipient (`age1...`).
+///
+/// The runtime crate performs the authoritative bech32 parse before an envelope
+/// is built; this shape check catches an obvious typo during `check-config`
+/// without pulling the crypto dependency into this crate.
+fn validate_age_recipient(field: &'static str, value: &str) -> Result<(), HaError> {
+    let trimmed = value.trim();
+    let valid = trimmed.starts_with("age1")
+        && trimmed.len() >= 20
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    if valid {
+        Ok(())
+    } else {
+        Err(HaError::Validation {
+            field: field.to_string(),
+            reason: "must be an age/X25519 public recipient beginning with \"age1\"".to_string(),
+        })
+    }
+}
+
 /// Witness client configuration `[ha.promotion.witness]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WitnessClientConfig {
@@ -230,6 +252,27 @@ pub struct PromotionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<String>,
 
+    /// Phase-2 candidate age/X25519 public recipient (`age1...`).
+    ///
+    /// Provisioned by the operator on the master; the master encrypts the
+    /// signing key to exactly this recipient. Never generated silently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution_recipient: Option<String>,
+
+    /// Phase-2 candidate age/X25519 identity file (`AGE-SECRET-KEY-1...`).
+    ///
+    /// Absolute path, mode `0600`, provisioned by the operator on the
+    /// candidate. It is never generated or copied by sito.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution_identity_file: Option<PathBuf>,
+
+    /// Revoked phase-2 recipient keys (`age1...`).
+    ///
+    /// The master refuses to wrap the signing key to any entry here, and a
+    /// candidate whose own recipient is listed fails closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_distribution_recipients: Vec<String>,
+
     /// Stable per-node identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
@@ -240,7 +283,8 @@ pub struct PromotionConfig {
 
     /// Automatic public state/certificate distribution mode. One of `"manual"`
     /// (default), `"public_artifacts"` (phase 1) or `"encrypted_key"` (phase 1
-    /// plus the reserved phase-2 envelope). Validated always, like `backend`.
+    /// plus the phase-2 encrypted signing-key envelope). Validated always, like
+    /// `backend`.
     #[serde(default = "default_state_distribution")]
     pub state_distribution: String,
 
@@ -279,6 +323,9 @@ impl Default for PromotionConfig {
             candidate_fingerprint: None,
             cluster_id: None,
             node_id: None,
+            distribution_recipient: None,
+            distribution_identity_file: None,
+            revoked_distribution_recipients: Vec::new(),
             backend: default_promotion_backend(),
             state_distribution: default_state_distribution(),
             lease_ttl_secs: default_lease_ttl_secs(),
@@ -340,6 +387,10 @@ impl PromotionConfig {
                     ),
                 }
             })?;
+        }
+
+        for revoked in &self.revoked_distribution_recipients {
+            validate_age_recipient("ha.promotion.revoked_distribution_recipients", revoked)?;
         }
 
         if !self.enabled {
@@ -404,6 +455,42 @@ impl PromotionConfig {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        if self.state_distribution == "encrypted_key" {
+            if role == "master" {
+                let recipient =
+                    self.distribution_recipient
+                        .as_deref()
+                        .ok_or_else(|| HaError::Validation {
+                            field: "ha.promotion.distribution_recipient".to_string(),
+                            reason: "distribution_recipient is required on a master when state_distribution = \"encrypted_key\"; provision an age/X25519 candidate recipient".to_string(),
+                        })?;
+                validate_age_recipient("ha.promotion.distribution_recipient", recipient)?;
+                if self
+                    .revoked_distribution_recipients
+                    .iter()
+                    .any(|revoked| revoked.trim() == recipient.trim())
+                {
+                    return Err(HaError::Validation {
+                        field: "ha.promotion.distribution_recipient".to_string(),
+                        reason: "the configured candidate distribution_recipient is listed as revoked; rotate the candidate key before enabling encrypted_key".to_string(),
+                    });
+                }
+            } else if role == "slave" && self.candidate {
+                let identity = self.distribution_identity_file.as_deref().ok_or_else(|| {
+                    HaError::Validation {
+                        field: "ha.promotion.distribution_identity_file".to_string(),
+                        reason: "distribution_identity_file is required on the candidate when state_distribution = \"encrypted_key\"; it must point at the operator-provisioned 0600 age identity".to_string(),
+                    }
+                })?;
+                if !identity.is_absolute() {
+                    return Err(HaError::Validation {
+                        field: "ha.promotion.distribution_identity_file".to_string(),
+                        reason: "distribution_identity_file must be an absolute path".to_string(),
+                    });
+                }
             }
         }
 
@@ -1274,6 +1361,12 @@ pinned_slave_fingerprints = ["blake3:11223344"]
         assert_eq!(promotion.candidate_node_id, None);
         assert_eq!(promotion.cluster_id, None);
         assert_eq!(promotion.node_id, None);
+        assert_eq!(promotion.distribution_recipient, None);
+        assert_eq!(promotion.distribution_identity_file, None);
+        assert_eq!(
+            promotion.revoked_distribution_recipients,
+            Vec::<String>::new()
+        );
         assert_eq!(promotion.backend, "witness");
         assert_eq!(promotion.state_distribution, "manual");
         assert_eq!(promotion.lease_ttl_secs, 30);
@@ -1365,6 +1458,64 @@ token_file = "/etc/sito/witness.token"
         // node_id stays different.
         cfg.candidate = false;
         cfg.validate("slave", 15).unwrap();
+    }
+
+    #[test]
+    fn encrypted_key_requires_operator_provisioned_recipient_and_identity() {
+        let recipient = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+        let mut master = valid_promotion();
+        master.candidate = false;
+        master.node_id = Some("sito-node-a".to_string());
+        master.candidate_node_id = Some("sito-node-b".to_string());
+        master.candidate_fingerprint = Some("ab".repeat(32));
+        master.state_distribution = "encrypted_key".to_string();
+
+        // No recipient: fail closed rather than silently generating a key.
+        let error = master.validate("master", 15).unwrap_err();
+        assert!(
+            error.to_string().contains("distribution_recipient"),
+            "{error}"
+        );
+        master.distribution_recipient = Some(recipient.to_string());
+        master.validate("master", 15).unwrap();
+
+        // A revoked recipient cannot be configured for distribution.
+        master.revoked_distribution_recipients = vec![recipient.to_string()];
+        let error = master.validate("master", 15).unwrap_err();
+        assert!(error.to_string().contains("revoked"), "{error}");
+        master.revoked_distribution_recipients.clear();
+
+        // A typo is caught before the envelope is ever built.
+        master.distribution_recipient = Some("age1INVALID".to_string());
+        let error = master.validate("master", 15).unwrap_err();
+        assert!(
+            error.to_string().contains("distribution_recipient"),
+            "{error}"
+        );
+        master.distribution_recipient = Some(recipient.to_string());
+
+        // The candidate needs its private identity file, absolute.
+        let mut candidate = master.clone();
+        candidate.candidate = true;
+        candidate.node_id = Some("sito-node-b".to_string());
+        candidate.candidate_node_id = Some("sito-node-b".to_string());
+        let error = candidate.validate("slave", 15).unwrap_err();
+        assert!(
+            error.to_string().contains("distribution_identity_file"),
+            "{error}"
+        );
+        candidate.distribution_identity_file = Some(PathBuf::from("relative/identity.txt"));
+        let error = candidate.validate("slave", 15).unwrap_err();
+        assert!(error.to_string().contains("absolute"), "{error}");
+        candidate.distribution_identity_file = Some(PathBuf::from("/etc/sito/ha_age_identity"));
+        candidate.validate("slave", 15).unwrap();
+
+        // Phase 1 does not require either phase-2 field.
+        let mut public = candidate.clone();
+        public.state_distribution = "public_artifacts".to_string();
+        public.distribution_identity_file = None;
+        public.distribution_recipient = None;
+        public.validate("slave", 15).unwrap();
     }
 
     #[test]
