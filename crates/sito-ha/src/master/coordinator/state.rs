@@ -4,7 +4,7 @@
 use super::*;
 
 /// Compares normalized signed-payload hashes, accepting an optional prefix.
-fn hashes_equal(left: &str, right: &str) -> bool {
+pub(super) fn hashes_equal(left: &str, right: &str) -> bool {
     left.trim()
         .trim_start_matches("blake3:")
         .eq_ignore_ascii_case(right.trim().trim_start_matches("blake3:"))
@@ -67,7 +67,28 @@ impl MasterCoordinator {
             reconcile_complete: Arc::new(AtomicBool::new(false)),
             late_peer_reports: Arc::new(Mutex::new(Vec::new())),
             latched_slaves: Arc::new(Mutex::new(HashSet::new())),
+            distribution: Arc::new(Mutex::new(None)),
+            distribution_last_sent: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Installs the phase-1 automatic distribution settings.
+    ///
+    /// Called by the runtime only when promotion is enabled and
+    /// `ha.promotion.state_distribution` is not `manual`.
+    #[must_use]
+    pub fn with_distribution(
+        self,
+        distribution: Option<Arc<crate::distribution::MasterDistribution>>,
+    ) -> Self {
+        *sito_core::sync::lock_or_recover(&self.distribution) = distribution;
+        self
+    }
+
+    /// Returns the configured phase-1 distribution settings, if enabled.
+    #[must_use]
+    pub fn distribution(&self) -> Option<Arc<crate::distribution::MasterDistribution>> {
+        sito_core::sync::lock_or_recover(&self.distribution).clone()
     }
 
     /// Sets whether the listener may serve configuration pushes.

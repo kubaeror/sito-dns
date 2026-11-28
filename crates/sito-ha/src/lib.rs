@@ -9,6 +9,7 @@
 pub mod bundle;
 pub mod config;
 pub mod crypto;
+pub mod distribution;
 pub mod error;
 pub mod master;
 pub mod promotion;
@@ -32,6 +33,10 @@ pub use crypto::{
     CertOwnership, Ed25519SigningKey, GeneratedCerts, WitnessCert, compute_blake3_fingerprint,
     generate_ha_certs, generate_ha_certs_with_options, generate_ha_certs_with_sans,
     generate_witness_cert, parse_public_key, verify_ed25519_signature,
+};
+pub use distribution::{
+    CAPABILITY as CAPABILITY_STATE_DISTRIBUTION, DistributionError, DistributionMode,
+    InstallOutcome, MasterDistribution, SlaveDistribution, SlaveDistributionConfig,
 };
 pub use error::HaError;
 pub use master::{

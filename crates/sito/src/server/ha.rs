@@ -74,6 +74,12 @@ pub(super) fn init_ha(
     // exposition then truthfully reports only `sito_ha_promotion_enabled 0`
     // instead of inventing lease/term series for a cluster that never opted in.
     metrics.init_ha_promotion_metrics(ha_config.promotion.enabled);
+    let distribution_mode =
+        sito_ha::DistributionMode::parse(&ha_config.promotion.state_distribution)
+            .map_err(|e| anyhow::anyhow!("Invalid HA state distribution configuration: {e}"))?;
+    metrics.init_ha_state_distribution_metrics(
+        ha_config.promotion.enabled && distribution_mode.is_enabled(),
+    );
     if ha_config.promotion.enabled {
         write_gate.block("ha_promotion_starting");
     }
@@ -118,6 +124,16 @@ pub(super) fn init_ha(
         .with_slave_requirements(ha_config.require_slaves, ha_config.require_all_slaves)
         .with_acl_enforcement(acl_deny_effective(config))
         .with_promotion_enabled(promotion_enabled);
+        let coordinator = match sito_ha::MasterDistribution::build(&ha_config)? {
+            Some(distribution) => {
+                info!(
+                    mode = distribution_mode.as_str(),
+                    "Automatic public state/certificate distribution is enabled on this master"
+                );
+                coordinator.with_distribution(Some(Arc::new(distribution)))
+            }
+            None => coordinator,
+        };
 
         if ha_config.replication_port == 0 {
             coordinator.mark_replication_disabled();
@@ -298,6 +314,51 @@ pub(super) fn init_ha(
             ha_config.master_url.clone(),
         )
         .with_watermark_path(config.server.data_dir.join("ha_watermark.toml"))?;
+        let tracker = if promotion_enabled && distribution_mode.is_enabled() {
+            if ha_config.promotion.candidate {
+                let cluster_id = ha_config
+                    .promotion
+                    .cluster_id
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("ha.promotion.cluster_id is required"))?;
+                let node_id = ha_config
+                    .promotion
+                    .node_id
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("ha.promotion.node_id is required"))?;
+                let master_pubkey = sito_ha::parse_public_key(
+                    ha_config
+                        .master_pubkey
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("ha.master_pubkey is required"))?,
+                )
+                .map_err(|e| anyhow::anyhow!("Invalid ha.master_pubkey: {e}"))?;
+                let distribution =
+                    sito_ha::SlaveDistribution::build(sito_ha::SlaveDistributionConfig {
+                        mode: distribution_mode,
+                        cluster_id,
+                        node_id,
+                        data_dir: config.server.data_dir.clone(),
+                        master_pubkey,
+                        configured_cert: ha_config.cert.clone(),
+                    })
+                    .map_err(|e| {
+                        anyhow::anyhow!("Invalid state distribution configuration: {e}")
+                    })?;
+                info!(
+                    mode = distribution_mode.as_str(),
+                    "Automatic public state/certificate distribution is enabled on this candidate"
+                );
+                tracker.with_distribution(Arc::new(distribution))
+            } else {
+                tracing::warn!(
+                    "ha.promotion.state_distribution is configured but this slave is not the candidate; automatic distribution is inert"
+                );
+                tracker
+            }
+        } else {
+            tracker
+        };
         // A local edit/revert while the process was stopped must not let the
         // next identical push take the same-version early-ACK path. Compare the
         // on-disk document with the digest recorded when the bundle was applied.

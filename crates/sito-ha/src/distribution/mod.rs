@@ -1,0 +1,174 @@
+//! Automatic HA public state/certificate distribution (ADR-0010 update).
+//!
+//! Phase 1 moves only public material over the existing authenticated HA
+//! WebSocket: a signed manifest, a public `ha_state.toml` projection and public
+//! certificate/CA files. The private signing key and TLS private key are never
+//! part of a payload. Distribution never grants authority: the candidate still
+//! acquires the lease, quiesces and reconciles before publishing.
+
+pub mod manifest;
+pub mod slave;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+
+use sito_ha_types::config::HaConfig;
+use sito_ha_types::distribution::CAPABILITY_STATE_DISTRIBUTION;
+
+use crate::error::HaError;
+
+pub use manifest::{
+    CertificateMaterial, build_payload, leaf_fingerprint, normalize_fingerprint, pem_der,
+    sign_manifest, verify_manifest_signature,
+};
+pub use slave::{
+    DISTRIBUTION_CERT_DIR, DISTRIBUTION_METADATA_FILE, DISTRIBUTION_PENDING_FILE,
+    DistributionError, InstallOutcome, SlaveDistribution, StagedDistribution,
+};
+
+/// Distribution capability exchanged in `Hello.capabilities`.
+pub const CAPABILITY: &str = CAPABILITY_STATE_DISTRIBUTION;
+
+/// Distribution mode selected by `ha.promotion.state_distribution`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistributionMode {
+    /// Operator copies state, key and certificates (2.0 default).
+    Manual,
+    /// Phase 1: public state/config bundle plus public certificates/CA.
+    PublicArtifacts,
+    /// Phase 1 plus the phase-2 encrypted signing-key envelope (T10b).
+    EncryptedKey,
+}
+
+impl DistributionMode {
+    /// Parses the documented enum value.
+    pub fn parse(value: &str) -> Result<Self, HaError> {
+        match value {
+            "manual" => Ok(Self::Manual),
+            "public_artifacts" => Ok(Self::PublicArtifacts),
+            "encrypted_key" => Ok(Self::EncryptedKey),
+            other => Err(HaError::Validation {
+                field: "ha.promotion.state_distribution".to_string(),
+                reason: format!(
+                    "unsupported_state_distribution: '{other}' is not supported; use \"manual\", \"public_artifacts\" or \"encrypted_key\""
+                ),
+            }),
+        }
+    }
+
+    /// Whether any automatic distribution is selected.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Manual)
+    }
+
+    /// Phase implemented by this build for the mode. Phase 2 is not implemented
+    /// here (T10b); `encrypted_key` still performs phase 1.
+    #[must_use]
+    pub const fn phase(self) -> u32 {
+        match self {
+            Self::Manual => 0,
+            Self::PublicArtifacts | Self::EncryptedKey => {
+                sito_ha_types::distribution::DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS
+            }
+        }
+    }
+
+    /// Stable status string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::PublicArtifacts => "public_artifacts",
+            Self::EncryptedKey => "encrypted_key",
+        }
+    }
+}
+
+/// Public certificate material read from the master's configured paths.
+#[derive(Debug, Clone)]
+pub struct MasterDistribution {
+    /// Selected mode.
+    pub mode: DistributionMode,
+    /// Cluster id shared with the witness.
+    pub cluster_id: String,
+    /// Node id of the master (the sender).
+    pub node_id: String,
+    /// Public certificate bundle sent to a candidate.
+    pub certificates: CertificateMaterial,
+}
+
+impl MasterDistribution {
+    /// Builds the master-side distribution configuration.
+    ///
+    /// Distribution is inert unless promotion is enabled and the mode is not
+    /// `manual`. A missing cluster/node id or an unreadable master certificate
+    /// is a configuration error: the feature must not silently send unsigned or
+    /// unidentified material.
+    pub fn build(ha_config: &HaConfig) -> Result<Option<Self>, HaError> {
+        let mode = DistributionMode::parse(&ha_config.promotion.state_distribution)?;
+        if !ha_config.promotion.enabled || !mode.is_enabled() {
+            return Ok(None);
+        }
+        let cluster_id =
+            ha_config
+                .promotion
+                .cluster_id
+                .clone()
+                .ok_or_else(|| HaError::Validation {
+                    field: "ha.promotion.cluster_id".to_string(),
+                    reason: "cluster_id is required for automatic state distribution".to_string(),
+                })?;
+        let node_id = ha_config
+            .promotion
+            .node_id
+            .clone()
+            .ok_or_else(|| HaError::Validation {
+                field: "ha.promotion.node_id".to_string(),
+                reason: "node_id is required for automatic state distribution".to_string(),
+            })?;
+        let certificates = CertificateMaterial::read(
+            ha_config.cert.as_deref(),
+            ha_config.ca.as_deref(),
+            ha_config.promotion.witness.ca.as_deref(),
+            &ha_config.pinned_slave_fingerprints,
+        )?;
+        Ok(Some(Self {
+            mode,
+            cluster_id,
+            node_id,
+            certificates,
+        }))
+    }
+
+    /// Whether this node should advertise/handle distribution frames.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.mode.is_enabled()
+    }
+
+    /// Distribution phase implemented by this mode.
+    #[must_use]
+    pub const fn phase(&self) -> u32 {
+        self.mode.phase()
+    }
+}
+
+/// Candidate-side distribution settings.
+#[derive(Debug, Clone)]
+pub struct SlaveDistributionConfig {
+    /// Selected mode.
+    pub mode: DistributionMode,
+    /// Cluster id this candidate belongs to.
+    pub cluster_id: String,
+    /// Stable node id of this candidate.
+    pub node_id: String,
+    /// Data directory (`ha_state.toml`, `ha_signing.key` and the cert dir).
+    pub data_dir: PathBuf,
+    /// Pinned master signing public key used to verify the manifest.
+    pub master_pubkey: [u8; 32],
+    /// Configured master/slave certificate used after promotion, if any.
+    pub configured_cert: Option<PathBuf>,
+}

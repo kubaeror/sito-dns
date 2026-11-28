@@ -42,11 +42,18 @@ fn hello_bundle_hash(tracker: &SlaveStatusTracker) -> Option<String> {
 /// Capabilities advertised in every `Hello`. `client_acl` tells the master this
 /// slave enforces the ADR-0011 source-address ACL, so a deny policy can be
 /// enabled cluster-wide only after every DNS-serving node is upgraded.
-fn hello_capabilities() -> Vec<String> {
-    vec![
+/// `ha_state_distribution_v1` is advertised only when automatic public
+/// distribution is configured; a master that lacks it is ignored and the
+/// operator keeps the manual provisioning path.
+fn hello_capabilities(tracker: &SlaveStatusTracker) -> Vec<String> {
+    let mut capabilities = vec![
         "stats-v1".to_string(),
         crate::protocol::CAPABILITY_CLIENT_ACL.to_string(),
-    ]
+    ];
+    if tracker.distribution().is_some() {
+        capabilities.push(crate::protocol::CAPABILITY_STATE_DISTRIBUTION.to_string());
+    }
+    capabilities
 }
 
 /// Delay before reconnecting after a clean master close.
@@ -361,6 +368,30 @@ pub(super) fn mark_session_ended(tracker: &SlaveStatusTracker) {
     }
 }
 
+/// Sends the phase-1 distribution catch-up request, when configured.
+///
+/// The request is additive: a master that does not support/answer it simply
+/// sends no response and the operator keeps the manual procedure.
+async fn send_distribution_request<S>(
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<S>,
+    tracker: &SlaveStatusTracker,
+) -> Result<(), HaError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(distribution) = tracker.distribution() else {
+        return Ok(());
+    };
+    let watermark = tracker.get_watermark();
+    let (have_term, have_version) = watermark
+        .as_ref()
+        .map_or((tracker.get_term(), tracker.get_version()), |watermark| {
+            (watermark.term, watermark.version)
+        });
+    let request = distribution.request_message(have_term, have_version, None);
+    send_ha_message(ws_stream, &request, "slave", "state distribution request").await
+}
+
 async fn run_ws_session<S>(
     mut ws_stream: tokio_tungstenite::WebSocketStream<S>,
     ha_config: &HaConfig,
@@ -379,13 +410,14 @@ where
         instance: tracker.instance_name.clone(),
         have_version,
         have_term: tracker.get_term(),
-        capabilities: hello_capabilities(),
+        capabilities: hello_capabilities(tracker),
         token: ha_config.slave_token.clone(),
         role: Some("slave".to_string()),
         protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
         have_bundle_hash: hello_bundle_hash(tracker),
     };
     send_ha_message(&mut ws_stream, &hello, "slave", "Hello").await?;
+    send_distribution_request(&mut ws_stream, tracker).await?;
 
     tracker.set_state(SlaveState::HelloSent);
     info!(
@@ -452,13 +484,14 @@ where
                     instance: tracker.instance_name.clone(),
                     have_version: cur_v,
                     have_term: tracker.get_term(),
-                    capabilities: hello_capabilities(),
+                    capabilities: hello_capabilities(tracker),
                     token: ha_config.slave_token.clone(),
                     role: Some("slave".to_string()),
                     protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
                     have_bundle_hash: hello_bundle_hash(tracker),
                 };
                 send_ha_message(&mut ws_stream, &hello, "slave", "resync Hello").await?;
+                send_distribution_request(&mut ws_stream, tracker).await?;
             }
 
             _ = stats_ticker.tick() => {
@@ -801,6 +834,74 @@ where
                 }
             }
         }
+        HaMessage::StateDistribution {
+            ref manifest,
+            ref payload_b64,
+        } => {
+            let distribution_id = manifest.distribution_id.clone();
+            let Some(distribution) = tracker.distribution() else {
+                let ack = HaMessage::StateDistributionAck {
+                    distribution_id,
+                    applied: false,
+                    pending: false,
+                    reason: Some(
+                        "state_distribution_unsupported: this node is not configured for automatic distribution (manual mode)".to_string(),
+                    ),
+                };
+                send_ack!(ack);
+                return Ok(());
+            };
+            #[allow(clippy::cast_precision_loss)]
+            handles
+                .metrics
+                .add_ha_state_distribution_bytes("received", payload_b64.len() as f64);
+            match distribution.handle_offer(manifest, payload_b64, tracker.get_watermark().as_ref())
+            {
+                Ok(outcome) => {
+                    handles
+                        .metrics
+                        .inc_ha_state_distribution_request("installed");
+                    handles
+                        .metrics
+                        .set_ha_state_distribution_last_success_seconds(
+                            chrono::Utc::now().timestamp().max(0) as u64,
+                        );
+                    info!(
+                        instance = %tracker.instance_name,
+                        distribution_id = %outcome.distribution_id(),
+                        "ha.state_distribution.installed: verified and installed public state/certificates atomically; no publish before the lease"
+                    );
+                    let ack = HaMessage::StateDistributionAck {
+                        distribution_id,
+                        applied: true,
+                        pending: false,
+                        reason: None,
+                    };
+                    send_ack!(ack);
+                }
+                Err(error) => {
+                    handles
+                        .metrics
+                        .inc_ha_state_distribution_request("rejected");
+                    handles
+                        .metrics
+                        .inc_ha_state_distribution_rejection(error.code());
+                    warn!(
+                        instance = %tracker.instance_name,
+                        distribution_id = %distribution_id,
+                        reason = %error,
+                        "ha.state_distribution.rejected: candidate stayed read-only"
+                    );
+                    let ack = HaMessage::StateDistributionAck {
+                        distribution_id,
+                        applied: false,
+                        pending: false,
+                        reason: Some(error.reason()),
+                    };
+                    send_ack!(ack);
+                }
+            }
+        }
         _ => {}
     }
 
@@ -835,13 +936,20 @@ mod tests {
 
     #[test]
     fn hello_advertises_client_acl_capability() {
-        let capabilities = hello_capabilities();
+        let tracker = SlaveStatusTracker::new("slave-1".to_string(), 0, None);
+        let capabilities = hello_capabilities(&tracker);
         assert!(capabilities.iter().any(|c| c == "stats-v1"));
         assert!(
             capabilities
                 .iter()
                 .any(|c| c == crate::protocol::CAPABILITY_CLIENT_ACL),
             "a slave must advertise client_acl so a deny master can require it"
+        );
+        assert!(
+            !capabilities
+                .iter()
+                .any(|c| c == crate::protocol::CAPABILITY_STATE_DISTRIBUTION),
+            "manual distribution must not advertise the automatic capability"
         );
     }
 }

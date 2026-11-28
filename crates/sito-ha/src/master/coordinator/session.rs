@@ -245,6 +245,8 @@ impl MasterCoordinator {
             sito_core::sync::lock_or_recover(&self.diverged).remove(instance);
             sito_core::sync::lock_or_recover(&self.queued_bytes)
                 .remove(&(instance.to_string(), connection_id));
+            sito_core::sync::lock_or_recover(&self.distribution_last_sent)
+                .remove(&(instance.to_string(), connection_id));
             self.metrics.remove_ha_diverged(instance);
         }
         #[allow(clippy::cast_possible_wrap)]

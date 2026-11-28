@@ -294,6 +294,16 @@ async fn run_supervisor(state: Arc<PromotionRuntimeState>, mut shutdown_rx: watc
                     }
                     continue;
                 }
+                if tracker
+                    .distribution()
+                    .is_some_and(|distribution| distribution.is_installing())
+                {
+                    // Install the distributed public state/certificates before
+                    // any lease acquisition so the candidate acquires against
+                    // the verified baseline, never an old local file.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
                 match engine.candidate_attempt(false).await {
                     PromotionOutcome::Master => {
                         state.write_gate.allow();
@@ -718,6 +728,10 @@ impl PromotionHost for RuntimePromotionHost {
                 self.state.ha_config.require_all_slaves,
             )
             .with_promotion_enabled(true);
+            let distribution = sito_ha::MasterDistribution::build(&self.state.ha_config)
+                .map_err(|error| format!("promotion_refused: {error}"))?
+                .map(std::sync::Arc::new);
+            let coordinator = coordinator.with_distribution(distribution);
             coordinator.set_serving(false);
             coordinator.deny_sessions("read_only");
             let (master_shutdown_tx, master_shutdown_rx) = watch::channel(false);

@@ -407,6 +407,14 @@ pub struct MetricsRegistry {
     ha_promotion_quiesce_remaining_seconds: Arc<AtomicU64>,
     ha_promotion_reconcile_remaining_seconds: Arc<AtomicU64>,
     ha_promotion_last_success_seconds: Arc<AtomicU64>,
+    ha_state_distribution_configured: Arc<AtomicBool>,
+    ha_state_distribution_enabled: Arc<AtomicBool>,
+    ha_state_distribution_requests: Arc<Mutex<BTreeMap<String, u64>>>,
+    ha_state_distribution_bytes_sent: Arc<AtomicU64>,
+    ha_state_distribution_bytes_received: Arc<AtomicU64>,
+    ha_state_distribution_last_success_seconds: Arc<AtomicU64>,
+    ha_state_distribution_rejections: Arc<Mutex<BTreeMap<String, u64>>>,
+    ha_state_distribution_capability_missing: Arc<AtomicU64>,
     querylog_dropped: Arc<AtomicU64>,
     stats_retention_last_success_seconds: Arc<AtomicU64>,
     stats_retention_last_failure_seconds: Arc<AtomicU64>,
@@ -502,6 +510,14 @@ impl MetricsRegistry {
             ha_promotion_quiesce_remaining_seconds: Arc::new(AtomicU64::new(0)),
             ha_promotion_reconcile_remaining_seconds: Arc::new(AtomicU64::new(0)),
             ha_promotion_last_success_seconds: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_configured: Arc::new(AtomicBool::new(false)),
+            ha_state_distribution_enabled: Arc::new(AtomicBool::new(false)),
+            ha_state_distribution_requests: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_state_distribution_bytes_sent: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_bytes_received: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_last_success_seconds: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_rejections: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_state_distribution_capability_missing: Arc::new(AtomicU64::new(0)),
             querylog_dropped: Arc::new(AtomicU64::new(0)),
             stats_retention_last_success_seconds: Arc::new(AtomicU64::new(0)),
             stats_retention_last_failure_seconds: Arc::new(AtomicU64::new(0)),
@@ -869,6 +885,58 @@ impl MetricsRegistry {
             .store(seconds, Ordering::Relaxed);
     }
 
+    /// Marks the ADR-0010 phase-1 distribution metrics as configured.
+    ///
+    /// Called once at HA startup so a promotion-disabled node reports
+    /// `sito_ha_state_distribution_enabled 0` instead of omitting the family.
+    pub fn init_ha_state_distribution_metrics(&self, enabled: bool) {
+        self.ha_state_distribution_configured
+            .store(true, Ordering::Relaxed);
+        self.ha_state_distribution_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Counts one distribution event by bounded result.
+    ///
+    /// `result` is bounded to `sent`, `installed`, `rejected`,
+    /// `fallback_manual` or `other`.
+    pub fn inc_ha_state_distribution_request(&self, result: &str) {
+        let result = bounded_distribution_result(result);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_state_distribution_requests);
+        *map.entry(result.to_string()).or_insert(0) += 1;
+    }
+
+    /// Adds distributed payload bytes by direction (`sent`/`received`).
+    pub fn add_ha_state_distribution_bytes(&self, direction: &str, bytes: f64) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bytes = bytes.max(0.0) as u64;
+        let counter = if direction == "received" {
+            &self.ha_state_distribution_bytes_received
+        } else {
+            &self.ha_state_distribution_bytes_sent
+        };
+        counter.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Records the Unix timestamp of the last successful distribution.
+    pub fn set_ha_state_distribution_last_success_seconds(&self, seconds: u64) {
+        self.ha_state_distribution_last_success_seconds
+            .store(seconds, Ordering::Relaxed);
+    }
+
+    /// Counts one rejected distribution by bounded reason.
+    pub fn inc_ha_state_distribution_rejection(&self, reason: &str) {
+        let reason = bounded_distribution_reason(reason);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_state_distribution_rejections);
+        *map.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// Counts a peer that lacked `ha_state_distribution_v1`.
+    pub fn inc_ha_state_distribution_capability_missing(&self) {
+        self.ha_state_distribution_capability_missing
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_querylog_dropped(&self, dropped: u64) {
         self.querylog_dropped.store(dropped, Ordering::Relaxed);
     }
@@ -1083,6 +1151,7 @@ impl MetricsRegistry {
         self.render_dnssec_client_family(&mut out);
         self.render_ha_retention_family(&mut out);
         self.render_ha_promotion_family(&mut out);
+        self.render_ha_state_distribution_family(&mut out);
         self.render_build_info(&mut out);
         out
     }
@@ -1986,6 +2055,86 @@ impl MetricsRegistry {
         );
     }
 
+    /// Phase-1 public state/certificate distribution metrics.
+    fn render_ha_state_distribution_family(&self, out: &mut String) {
+        if !self
+            .ha_state_distribution_configured
+            .load(Ordering::Relaxed)
+        {
+            return;
+        }
+        out.push_str("# HELP sito_ha_state_distribution_enabled Whether automatic public state/certificate distribution is enabled on this node\n");
+        out.push_str("# TYPE sito_ha_state_distribution_enabled gauge\n");
+        let _ = writeln!(
+            out,
+            "sito_ha_state_distribution_enabled {}",
+            u8::from(self.ha_state_distribution_enabled.load(Ordering::Relaxed))
+        );
+
+        {
+            let map = sito_core::sync::lock_or_recover(&self.ha_state_distribution_requests);
+            if !map.is_empty() {
+                out.push_str("# HELP sito_ha_state_distribution_requests_total Distribution events by bounded result\n");
+                out.push_str("# TYPE sito_ha_state_distribution_requests_total counter\n");
+                for (result, count) in map.iter() {
+                    let _ = writeln!(
+                        out,
+                        "sito_ha_state_distribution_requests_total{{result=\"{}\"}} {count}",
+                        escape_label_value(result)
+                    );
+                }
+            }
+        }
+
+        out.push_str("# HELP sito_ha_state_distribution_bytes_total Distributed payload bytes by direction\n");
+        out.push_str("# TYPE sito_ha_state_distribution_bytes_total counter\n");
+        let _ = writeln!(
+            out,
+            "sito_ha_state_distribution_bytes_total{{direction=\"sent\"}} {}",
+            self.ha_state_distribution_bytes_sent
+                .load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "sito_ha_state_distribution_bytes_total{{direction=\"received\"}} {}",
+            self.ha_state_distribution_bytes_received
+                .load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP sito_ha_state_distribution_last_success_timestamp_seconds Unix timestamp of the last successful distribution event\n");
+        out.push_str("# TYPE sito_ha_state_distribution_last_success_timestamp_seconds gauge\n");
+        let _ = writeln!(
+            out,
+            "sito_ha_state_distribution_last_success_timestamp_seconds {}",
+            self.ha_state_distribution_last_success_seconds
+                .load(Ordering::Relaxed)
+        );
+
+        {
+            let map = sito_core::sync::lock_or_recover(&self.ha_state_distribution_rejections);
+            if !map.is_empty() {
+                out.push_str("# HELP sito_ha_state_distribution_rejections_total Rejected distributions by bounded reason\n");
+                out.push_str("# TYPE sito_ha_state_distribution_rejections_total counter\n");
+                for (reason, count) in map.iter() {
+                    let _ = writeln!(
+                        out,
+                        "sito_ha_state_distribution_rejections_total{{reason=\"{}\"}} {count}",
+                        escape_label_value(reason)
+                    );
+                }
+            }
+        }
+
+        out.push_str("# HELP sito_ha_state_distribution_capability_missing_total Peers that did not advertise ha_state_distribution_v1\n");
+        out.push_str("# TYPE sito_ha_state_distribution_capability_missing_total counter\n");
+        let _ = writeln!(
+            out,
+            "sito_ha_state_distribution_capability_missing_total {}",
+            self.ha_state_distribution_capability_missing
+                .load(Ordering::Relaxed)
+        );
+    }
+
     /// Build metadata.
     fn render_build_info(&self, out: &mut String) {
         // 21. sito_build_info
@@ -2180,6 +2329,43 @@ fn bounded_promotion_op(value: &str) -> &'static str {
         "renew" => "renew",
         _ => "other",
     }
+}
+
+/// Bounded distribution result labels.
+fn bounded_distribution_result(value: &str) -> &'static str {
+    match value {
+        "sent" => "sent",
+        "installed" => "installed",
+        "rejected" => "rejected",
+        "fallback_manual" => "fallback_manual",
+        _ => "other",
+    }
+}
+
+/// Bounded distribution rejection reasons (ADR-0010 update).
+fn bounded_distribution_reason(value: &str) -> &'static str {
+    const REASONS: &[&str] = &[
+        "state_distribution_binding_mismatch",
+        "state_distribution_signature_invalid",
+        "state_distribution_expired",
+        "state_distribution_stale",
+        "state_distribution_forked",
+        "state_distribution_identity_mismatch",
+        "state_distribution_secret_present",
+        "state_distribution_cert_mismatch",
+        "state_distribution_invalid_payload",
+        "state_distribution_invalid_baseline",
+        "state_distribution_no_active_bundle",
+        "state_distribution_no_baseline",
+        "state_distribution_pending_baseline",
+        "state_distribution_install_failed",
+        "state_distribution_unsupported_mode",
+    ];
+    REASONS
+        .iter()
+        .find(|reason| **reason == value)
+        .copied()
+        .unwrap_or("other")
 }
 
 /// Bounded promotion/fence reason labels from ADR-0010.

@@ -272,7 +272,7 @@ pub struct MasterCoordinator {
     /// Bounded per-slave ACK history, keyed by the stable slave instance name.
     ack_history: Arc<Mutex<HashMap<String, VecDeque<SlaveAckRecord>>>>,
     /// Bytes currently queued per slave session.
-    queued_bytes: Arc<Mutex<HashMap<SessionKey, usize>>>,
+    pub(crate) queued_bytes: Arc<Mutex<HashMap<SessionKey, usize>>>,
     /// Most recent publish failure, surfaced through HA readiness.
     last_publish_error: Arc<Mutex<Option<String>>>,
     /// True while a background publish retry is already scheduled.
@@ -333,8 +333,16 @@ pub struct MasterCoordinator {
     /// the process lifetime: no push is queued for a latched slave and it is
     /// never overwritten. The operator resolves the fork manually.
     latched_slaves: Arc<Mutex<HashSet<String>>>,
+    /// Phase-1 automatic public state/certificate distribution settings.
+    ///
+    /// `None` unless promotion is enabled and
+    /// `ha.promotion.state_distribution` selects an automatic mode.
+    distribution: Arc<Mutex<Option<Arc<crate::distribution::MasterDistribution>>>>,
+    /// Last distribution offer time per slave session (rate limit).
+    distribution_last_sent: Arc<Mutex<HashMap<SessionKey, Instant>>>,
 }
 
+mod distribution;
 mod message;
 mod publish;
 mod server;

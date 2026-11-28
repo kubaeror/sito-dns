@@ -286,7 +286,9 @@ schema also fails the fixture test.
   (default `24`, range `1`–`168`), `web.idempotency_max_entries` (default
   `10000`, range `100`–`100000`), `stats.watermark_skip` (default `false`),
   `ha.promotion.state_distribution` (default `"manual"`; allowed
-  `"manual"`/`"public_artifacts"`/`"encrypted_key"`) and the raw
+  `"manual"`/`"public_artifacts"`/`"encrypted_key"`; `public_artifacts`
+  enables phase-1 public state/certificate distribution and the reserved phase-2
+  `encrypted_key` value still uses phase 1 until T10b lands) and the raw
   `clients.entries[].upstream_weights` table (target → `1`–`100`, empty table
   allowed). They load, validate and serialize, but no runtime path reads them
   in 2.0.
