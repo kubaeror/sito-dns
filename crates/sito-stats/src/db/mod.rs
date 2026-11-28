@@ -382,11 +382,14 @@ pub struct QueryLogFilter {
     pub qtype: Option<u16>,
     pub from: Option<i64>,
     pub to: Option<i64>,
-    /// Opaque cursor from the previous page's [`QueryLogPage::next_cursor`].
+    /// Opaque, server-keyed v2 cursor from the previous page's
+    /// [`QueryLogPage::next_cursor`].
     ///
-    /// The string is bound to the other filter fields: replaying it with a
-    /// different filter set is rejected with [`StatsError::InvalidCursor`].
-    /// Its wire format is internal and may change between releases.
+    /// Tamper-evident: an HMAC-SHA256 tag covers the version, position and
+    /// filter binding, so a changed position or filter set is rejected with
+    /// [`StatsError::InvalidCursor`]. The string is bound to the other filter
+    /// fields: replaying it with a different filter set is rejected. Its wire
+    /// format is internal and may change between releases.
     pub cursor: Option<String>,
     /// Page size. Clamped to `1..=`[`MAX_QUERYLOG_LIMIT`]; defaults to
     /// [`DEFAULT_QUERYLOG_LIMIT`]. Not part of the cursor's filter binding.
@@ -398,7 +401,8 @@ pub struct QueryLogFilter {
 pub struct QueryLogPage {
     /// Rows for this page, ordered by `(ts, id)` descending.
     pub items: Vec<QueryLogEntry>,
-    /// Cursor for the next page, or `None` when this is the last page.
+    /// Opaque, server-keyed v2 cursor for the next page, or `None` when this
+    /// is the last page.
     pub next_cursor: Option<String>,
 }
 

@@ -3827,7 +3827,7 @@
           {
             "name": "cursor",
             "in": "query",
-            "description": "Opaque cursor from the previous response's `next_cursor`.\n\nBound to the other filter parameters: reusing it with a different\nfilter set returns `400 Bad Request`.",
+            "description": "Opaque, server-keyed v2 cursor from the previous response's\n`next_cursor`.\n\nTamper-evident: the version, position and filter binding are covered by\nan HMAC-SHA256 tag. Bound to the other filter parameters: reusing it\nwith a different filter set returns `400 Bad Request`. Treat it as an\nuninterpreted string; its internal format may change.",
             "required": false,
             "schema": {
               "type": [
@@ -7005,7 +7005,7 @@
               "string",
               "null"
             ],
-            "description": "Opaque cursor from the previous page's [`QueryLogPage::next_cursor`].\n\nThe string is bound to the other filter fields: replaying it with a\ndifferent filter set is rejected with [`StatsError::InvalidCursor`].\nIts wire format is internal and may change between releases."
+            "description": "Opaque, server-keyed v2 cursor from the previous page's\n[`QueryLogPage::next_cursor`].\n\nTamper-evident: an HMAC-SHA256 tag covers the version, position and\nfilter binding, so a changed position or filter set is rejected with\n[`StatsError::InvalidCursor`]. The string is bound to the other filter\nfields: replaying it with a different filter set is rejected. Its wire\nformat is internal and may change between releases."
           },
           "domain": {
             "type": [
@@ -7070,7 +7070,7 @@
               "string",
               "null"
             ],
-            "description": "Cursor for the next page, or `None` when this is the last page."
+            "description": "Opaque, server-keyed v2 cursor for the next page, or `None` when this\nis the last page."
           }
         }
       },

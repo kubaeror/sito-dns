@@ -553,11 +553,16 @@ async fn cli_db_migrate_restores_ownership_of_created_files() {
     let (dir, config_path) = fixture("ownership");
     let db_path = dir.join("stats.db");
     legacy_db(&db_path).await;
+    let key_path = dir.join("querylog_cursor.key");
+    // The fixture DB was created by `StatsDb::open`; remove the key so this
+    // migration has to create it and ownership restoration is exercised.
+    std::fs::remove_file(&key_path).unwrap();
 
     // As root (CI containers), hand the whole fixture to an unprivileged
-    // uid/gid so a root-owned `-wal`/`-shm`/salt/backup is actually detected.
-    // As the normal test user the chown is refused; the assertions then still
-    // pin the invariant that every created file keeps the database's owner.
+    // uid/gid so a root-owned `-wal`/`-shm`/salt/key/backup is actually
+    // detected. As the normal test user the chown is refused; the assertions
+    // then still pin the invariant that every created file keeps the
+    // database's owner.
     let fixture_paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -583,12 +588,17 @@ async fn cli_db_migrate_restores_ownership_of_created_files() {
         stderr_of(&output)
     );
 
+    assert!(
+        key_path.exists(),
+        "migration must create the query-log cursor key"
+    );
     let mut checked = 0;
+    let mut key_checked = false;
     let mut candidates = vec![
         db_path.clone(),
         backup_path(&db_path, 1),
         dir.join("stats-salt"),
-        dir.join("querylog_cursor.key"),
+        key_path.clone(),
     ];
     candidates.push(dir.join("stats.db-wal"));
     candidates.push(dir.join("stats.db-shm"));
@@ -603,11 +613,58 @@ async fn cli_db_migrate_restores_ownership_of_created_files() {
             "'{}' must keep the database owner",
             path.display()
         );
+        key_checked |= path == key_path;
         checked += 1;
     }
     assert!(
-        checked >= 2,
-        "the database and its backup must both be checked"
+        key_checked,
+        "the cursor key must be restored in the ownership sweep"
+    );
+    assert!(
+        checked >= 3,
+        "the database, backup and cursor key must all be checked"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_db_migrate_refuses_a_symlinked_cursor_key() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, config_path) = fixture("cursor_key_symlink");
+    let db_path = dir.join("stats.db");
+    legacy_db(&db_path).await;
+
+    let key_path = dir.join("querylog_cursor.key");
+    let target = dir.join("outside-cursor.key");
+    std::fs::remove_file(&key_path).unwrap();
+    std::fs::write(&target, [0x42u8; 32]).unwrap();
+    symlink(&target, &key_path).unwrap();
+
+    let output = migrate(&config_path, &[]);
+
+    assert!(
+        !output.status.success(),
+        "a symlinked cursor key must refuse the migration"
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("refusing to use symlinked query-log cursor key"),
+        "the refusal must name the symlinked key: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        [0x42u8; 32],
+        "the symlink target must not be read as the cursor key"
+    );
+    assert!(
+        std::fs::symlink_metadata(&key_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the refused symlink must not be replaced"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

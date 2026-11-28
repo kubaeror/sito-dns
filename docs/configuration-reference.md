@@ -692,8 +692,8 @@ key before any retention task starts.
 > SQLite runs with `secure_delete=ON`. Rollup client IPs are keyed BLAKE3
 > hashes using `<data_dir>/stats-salt` (0600). Query-log cursors are
 > tamper-evident with HMAC-SHA256 keyed by `<data_dir>/querylog_cursor.key`
-> (0600); deleting or replacing that key invalidates all outstanding cursors,
-> and clients restart from the first page. Client names are omitted unless
+> (0600); deleting or replacing that key invalidates all outstanding cursors
+> on the next start, and clients restart from the first page. Client names are omitted unless
 > `rollup_client_names = true`. Switching `rollup_client_names` from `true` to
 > `false` scrubs names from existing rollups immediately on a live config
 > apply (the scrub runs in one `BEGIN IMMEDIATE` transaction, so it waits for

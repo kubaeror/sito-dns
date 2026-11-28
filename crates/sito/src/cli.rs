@@ -959,13 +959,8 @@ pub async fn run_clear_query_log(
     })?;
     let config = Config::from_toml_str(&content)
         .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
-    let access = begin_reset(
-        &config.server.data_dir,
-        "clear the query log",
-        force,
-        CLEAR_QUERY_LOG_FORCE_HINT,
-    )?;
-    let db_path = config.server.data_dir.join("stats.db");
+    let data_dir = &config.server.data_dir;
+    let db_path = data_dir.join("stats.db");
     if !db_path.is_file() {
         anyhow::bail!(
             "Stats database '{}' does not exist (nothing to clear)",
@@ -973,8 +968,46 @@ pub async fn run_clear_query_log(
         );
     }
 
+    // Capture the owner before anything is created: a `sudo` run must not
+    // leave root-owned WAL/SHM sidecars, salt or cursor key for the service.
+    let owner = file_owner(&db_path).or_else(|| file_owner(data_dir));
+
+    let access = begin_reset(
+        data_dir,
+        "clear the query log",
+        force,
+        CLEAR_QUERY_LOG_FORCE_HINT,
+    )?;
+    // The lease may have been created by this (possibly root) process.
+    restore_ownership(
+        &[data_dir.join(crate::service_lock::SERVICE_LOCK_FILE)],
+        owner,
+    )?;
+
     let stats = config.get_stats_config();
-    let db = StatsDb::open_with_rollup_client_names(&db_path, stats.rollup_client_names).await?;
+    let owned_paths = migration_created_paths(&db_path, data_dir, None);
+    let _owner_guard = OwnershipGuard::new(owned_paths.clone(), owner);
+    let open_result =
+        StatsDb::open_with_rollup_client_names(&db_path, stats.rollup_client_names).await;
+    let ownership = restore_ownership(&owned_paths, owner);
+    let db = match open_result {
+        Ok(db) => {
+            ownership?;
+            db
+        }
+        Err(e) => {
+            let ownership_note = match ownership {
+                Ok(()) => String::new(),
+                Err(ownership_error) => {
+                    format!(" Restoring file ownership also failed: {ownership_error}")
+                }
+            };
+            anyhow::bail!(
+                "Failed to open stats database '{}' for clearing: {e}.{ownership_note}",
+                db_path.display()
+            );
+        }
+    };
     let deleted = db
         .delete_query_logs_with_policy(keep_aggregates, stats.rollup_client_names)
         .await?;
@@ -2407,6 +2440,54 @@ mod tests {
             }) => assert!(!keep_aggregates),
             other => panic!("expected clear-query-log, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_clear_query_log_restores_cursor_key_ownership() {
+        use std::os::unix::fs::{MetadataExt, chown};
+
+        let (dir, config_path) = reset_admin_fixture();
+        let db_path = dir.join("stats.db");
+        {
+            let db = StatsDb::open(&db_path).await.unwrap();
+            db.pool().close().await;
+        }
+
+        // Remove the key so this command has to create it, and hand the
+        // fixture to an unprivileged uid/gid when running as root. A `sudo`
+        // clear-query-log must not leave a root-owned cursor key behind.
+        let key_path = dir.join("querylog_cursor.key");
+        std::fs::remove_file(&key_path).unwrap();
+        let chowned = chown(&dir, Some(65534), Some(65534)).is_ok();
+        if chowned {
+            for name in ["stats.db", "stats-salt", "config.toml"] {
+                chown(dir.join(name), Some(65534), Some(65534)).unwrap();
+            }
+        }
+        let before = std::fs::metadata(&db_path).unwrap();
+        let expected = if chowned {
+            (65534, 65534)
+        } else {
+            (before.uid(), before.gid())
+        };
+
+        let deleted = run_clear_query_log(&config_path, false, false)
+            .await
+            .expect("clearing an empty log must succeed");
+        assert_eq!(deleted, 0);
+        assert!(
+            key_path.exists(),
+            "opening the stats database must recreate the cursor key"
+        );
+        let meta = std::fs::metadata(&key_path).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            expected,
+            "clear-query-log must restore the cursor key to the database owner"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
