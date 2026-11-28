@@ -2366,6 +2366,7 @@ async fn test_ui_client_delete_removes_shared_secret() {
         ignore_stats: false,
         use_global_upstreams: true,
         upstreams: None,
+        upstream_weights: Default::default(),
         trusted: false,
     });
     clients_cfg
@@ -2821,6 +2822,7 @@ async fn test_clients_page_hides_unidentified_for_viewer() {
         ignore_stats: false,
         use_global_upstreams: true,
         upstreams: None,
+        upstream_weights: Default::default(),
         trusted: false,
     });
     let mut new_cfg = (**ctx.config.load()).clone();

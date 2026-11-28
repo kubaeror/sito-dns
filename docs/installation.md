@@ -436,10 +436,14 @@ and each `[[upstream.per_domain]]` rule, including that rule's own `weights`
 (editable with add/edit/delete; Viewers see them read-only). In the REST DTO
 an omitted `per_domain` field preserves the stored rules so older clients keep
 working, while `[]` clears them. Per-client `clients.entries[].upstreams`
-scopes have no weight field: they are always unweighted (round-robin) and
-never inherit `upstream.weights`, so a global weight change does not reweight
-them. The HA bundle carries both weight lists; per-node client secrets remain
-local.
+scopes support `entries.upstream_weights`: an explicit per-target entry wins,
+otherwise a server that also appears in the global `upstream.servers` list
+inherits that matching global weight, otherwise the weight is `1`. A weight
+must name a target in that client's own `upstreams`; `0` and values above
+`100` are rejected. Weights are supported in the configuration file and the
+`/api/v2/clients` DTO; the 2.0 web-UI client form has no weight editor. The HA
+bundle carries global, per-domain and per-client weights; per-node client
+secrets remain local.
 
 ### 2.5 Install Systemd Unit
 The canonical unit is [`contrib/systemd/sito.service`](../contrib/systemd/sito.service);

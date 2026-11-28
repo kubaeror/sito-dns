@@ -386,6 +386,7 @@ async fn test_m7_anti_doh_bypass_filter_and_pipeline() {
         ignore_stats: false,
         use_global_upstreams: true,
         upstreams: None,
+        upstream_weights: Default::default(),
         trusted: true,
     });
     let client_registry = Arc::new(ClientRegistry::new(clients_cfg));

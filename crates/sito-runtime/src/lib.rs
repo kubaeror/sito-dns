@@ -44,18 +44,21 @@ use std::sync::{Arc, Mutex};
 /// `[upstream]` setting that affects manager construction, not just the server
 /// list: a reload that only changes the bootstrap, timeout, strategy, pool size
 /// or `allow_private_targets` must not keep the stale manager (and its old SSRF
-/// policy) alive.
+/// policy) alive. The resolved weight list is part of the key too: two clients
+/// may share a server list but configure different weights, and inherited
+/// weights change when the global list changes.
 ///
 /// Keeping this in one place is deliberate. The builder and the query path
 /// previously formatted keys independently, so the production map was keyed by
 /// a fingerprint while lookups used a plain `servers.join(",")`; every scoped
 /// client silently fell back to the global upstreams.
 #[must_use]
-pub fn scoped_upstream_key(config: &Config, servers: &[String]) -> String {
+pub fn scoped_upstream_key(config: &Config, servers: &[String], weights: &[u32]) -> String {
     let up = &config.upstream;
     format!(
-        "{}|bootstrap={:?}|timeout_ms={}|strategy={:?}|pool_size={}|allow_private_targets={}",
+        "{}|weights={:?}|bootstrap={:?}|timeout_ms={}|strategy={:?}|pool_size={}|allow_private_targets={}",
         servers.join(","),
+        weights,
         up.bootstrap,
         up.timeout_ms,
         up.strategy,

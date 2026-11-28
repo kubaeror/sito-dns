@@ -1,7 +1,7 @@
 //! Client and group policy configuration structures per section 9.1.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::safe_search::YouTubeSafeSearchMode;
 use crate::schedule::Schedule;
@@ -209,6 +209,14 @@ pub struct ClientEntryConfig {
     pub use_global_upstreams: bool,
     #[serde(default)]
     pub upstreams: Option<Vec<String>>,
+    /// Optional per-client upstream weights for the scoped `upstreams` list.
+    ///
+    /// Keys are exact upstream target strings from this entry's `upstreams`
+    /// list; values are `1`–`100`. An explicit entry wins, otherwise the
+    /// matching global `upstream.servers` weight is inherited, otherwise the
+    /// weight is the default `1`. Absent/empty means no explicit weights.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_weights: BTreeMap<String, u32>,
     #[serde(default)]
     pub trusted: bool,
 }

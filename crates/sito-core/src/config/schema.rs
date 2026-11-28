@@ -1234,6 +1234,37 @@ impl UpstreamConfig {
         effective_weight(&self.weights, index)
     }
 
+    /// Resolves the weights for one per-client scoped upstream list.
+    ///
+    /// Precedence is deterministic and exact-match by target string:
+    /// 1. an explicit `explicit` entry for the target wins;
+    /// 2. otherwise, if the target also appears in the global `servers` list,
+    ///    the global weight at that position is inherited (including the
+    ///    expanded default when `weights` is absent);
+    /// 3. otherwise the weight is [`DEFAULT_UPSTREAM_WEIGHT`].
+    ///
+    /// The returned vector is index-aligned with `servers`, which is what
+    /// `UpstreamConfig::weights` expects when the scope manager is built.
+    #[must_use]
+    pub fn resolve_client_weights(
+        &self,
+        servers: &[String],
+        explicit: &std::collections::BTreeMap<String, u32>,
+    ) -> Vec<u32> {
+        servers
+            .iter()
+            .map(|server| {
+                if let Some(weight) = explicit.get(server) {
+                    return *weight;
+                }
+                if let Some(index) = self.servers.iter().position(|global| global == server) {
+                    return self.effective_weight(index);
+                }
+                DEFAULT_UPSTREAM_WEIGHT
+            })
+            .collect()
+    }
+
     /// Checks every optional weight list before target validation so an
     /// index-alignment error is reported against the weight field instead of a
     /// confusing server-target error.

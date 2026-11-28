@@ -996,6 +996,35 @@ impl UpstreamManager {
         self.inner.store(Arc::new(prepared.inner));
     }
 
+    /// Creates a new manager from a prepared set without publishing it into an
+    /// existing manager.
+    ///
+    /// This lets the scoped-upstream builder replace a manager whose reuse key
+    /// changed (for example after a weight edit) while carrying the health
+    /// state that [`Self::prepare`] transferred by server name.
+    #[must_use]
+    pub fn from_prepared(prepared: PreparedUpstream) -> Self {
+        Self {
+            inner: arc_swap::ArcSwap::new(Arc::new(prepared.inner)),
+            rr_counter: AtomicUsize::new(0),
+            weight_rng: AtomicU64::new(random_weight_seed()),
+        }
+    }
+
+    /// Configured upstream names in manager order (per-domain rules excluded).
+    ///
+    /// The scoped builder uses this to find a previous manager for the same
+    /// server list when only the weights changed.
+    #[must_use]
+    pub fn server_names(&self) -> Vec<String> {
+        self.inner
+            .load()
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
     /// Hot-reloads upstream manager dynamically with updated servers, strategy, and domain rules.
     ///
     /// Health state is carried over for upstreams that keep the same name so a

@@ -374,10 +374,12 @@ impl Config {
                 None
             };
 
-            // Optional per-client upstream weights are reserved for a later
-            // 2.0 feature; the runtime does not read them yet. Validate the
-            // table shape, target syntax and bounds so a typo is rejected now
-            // rather than silently ignored when the feature lands.
+            // Per-client scoped upstream weights. The runtime resolves an
+            // explicit entry, then a matching global `upstream.weights`
+            // entry, then the default 1. Validate shape, target syntax, bounds
+            // and that every weighted target is actually part of this
+            // client's scope: a weight for a server the client never uses is
+            // a typo that would otherwise be silently ignored.
             if let Some(weights) = entry.get("upstream_weights") {
                 let weights = weights.as_table().ok_or_else(|| {
                     ConfigError::validation(
@@ -394,6 +396,21 @@ impl Config {
                             ),
                         )
                     })?;
+                    let in_scope = upstreams.as_ref().is_some_and(|scope| {
+                        scope
+                            .iter()
+                            .filter_map(toml::Value::as_str)
+                            .any(|server| server == target)
+                    });
+                    if !in_scope {
+                        return Err(ConfigError::cross_section(
+                            format!("clients.entries[{index}].upstream_weights"),
+                            format!(
+                                "upstream_weights target '{target}' is not in client '{name}' upstreams; \
+                                 add it to the per-client upstreams list or remove the weight"
+                            ),
+                        ));
+                    }
                     let weight = weight.as_integer().ok_or_else(|| {
                         ConfigError::validation(
                             format!("clients.entries[{index}].upstream_weights"),

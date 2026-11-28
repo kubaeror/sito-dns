@@ -187,13 +187,6 @@ LEGACY_RAW_ROOTS = ("clients", "rewrites", "ha", "integrations")
 # key is preserved. This is an explicit, reviewed allowlist: any other
 # documented key that is absent from both the struct and the map fails.
 MAP_ONLY_DOC_KEYS: dict[int, dict[str, str]] = {
-    9: {
-        "entries.upstream_weights": (
-            "Reserved raw per-client upstream weights (target -> 1..=100). "
-            "Core validates the raw table; the typed ClientsConfig does not "
-            "model it and the runtime does not read it in 2.0."
-        ),
-    },
     10: {
         "entries.id": (
             "Stable rewrite identifier: the admin rewrite API preserves it and "

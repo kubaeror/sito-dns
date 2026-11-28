@@ -126,10 +126,12 @@ pub async fn run_server_with_lease(
     filter_engine.set_group_rules(sito_runtime::group_rule_sets(&clients_config));
 
     // Build per-client upstream managers for entries that opt out of the globals.
+    let scoped =
+        build_scoped_upstreams(&config, &clients_config, &ScopedUpstreams::default()).await?;
     let scoped_upstreams: Arc<ArcSwap<HashMap<String, Arc<UpstreamManager>>>> =
-        Arc::new(ArcSwap::from(Arc::new(
-            build_scoped_upstreams(&config, &clients_config, &HashMap::new()).await?,
-        )));
+        Arc::new(ArcSwap::from_pointee(scoped.managers));
+    let scoped_upstream_clients: Arc<ArcSwap<HashMap<String, String>>> =
+        Arc::new(ArcSwap::from_pointee(scoped.client_keys));
 
     let client_registry = Arc::new(sito_clients::ClientRegistry::new(clients_config));
 
@@ -349,6 +351,7 @@ pub async fn run_server_with_lease(
         dnssec: dnssec_swap.clone(),
         dnssec_chain_cache: dnssec_chain_cache.clone(),
         scoped_upstreams: scoped_upstreams.clone(),
+        scoped_upstream_clients: scoped_upstream_clients.clone(),
         rate_limiters: rate_limiters.clone(),
         listener_manager: listener_manager.clone(),
         listener_acceptors: listener_acceptors.clone(),

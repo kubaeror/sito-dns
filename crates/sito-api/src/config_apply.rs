@@ -1678,6 +1678,7 @@ mod tests {
                     .map(|upstream| (*upstream).to_string())
                     .collect()
             }),
+            upstream_weights: Default::default(),
             trusted: false,
         }
     }
@@ -2573,6 +2574,7 @@ acme_enabled = false
                     ignore_stats: false,
                     use_global_upstreams: None,
                     upstreams: None,
+                    upstream_weights: None,
                     trusted: None,
                     has_secret: false,
                     secret_hint: None,
@@ -2642,6 +2644,7 @@ acme_enabled = false
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             });
             seed.clients = Some(toml::Value::try_from(&clients).unwrap());
@@ -2693,6 +2696,7 @@ acme_enabled = false
                     ignore_stats: false,
                     use_global_upstreams: None,
                     upstreams: None,
+                    upstream_weights: None,
                     trusted: None,
                     has_secret: false,
                     secret_hint: None,

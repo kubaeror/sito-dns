@@ -656,6 +656,7 @@ async fn test_safe_search_rewrite_is_limited_to_address_and_https_qtypes() {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }],
         groups: HashMap::from([(
@@ -946,6 +947,7 @@ async fn test_group_only_filter_configuration_resolves_end_to_end() {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }],
         groups: HashMap::from([(
@@ -1036,6 +1038,7 @@ async fn test_cname_target_group_rewrite_does_not_suppress_global_block_end_to_e
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -1046,6 +1049,7 @@ async fn test_cname_target_group_rewrite_does_not_suppress_global_block_end_to_e
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -1056,6 +1060,7 @@ async fn test_cname_target_group_rewrite_does_not_suppress_global_block_end_to_e
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
         ],
@@ -1279,6 +1284,7 @@ async fn test_group_rule_does_not_mask_failed_global_source_end_to_end() {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }],
         groups: HashMap::from([(
@@ -1337,6 +1343,7 @@ fn policy_entry(name: &str, ip: &str, group: &str) -> sito_clients::ClientEntryC
         ignore_stats: false,
         use_global_upstreams: true,
         upstreams: None,
+        upstream_weights: Default::default(),
         trusted: false,
     }
 }
@@ -2384,6 +2391,7 @@ async fn test_ignore_stats_gates_all_per_query_metric_families() {
                 ignore_stats: true,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -2394,6 +2402,7 @@ async fn test_ignore_stats_gates_all_per_query_metric_families() {
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
         ],
@@ -2996,6 +3005,7 @@ async fn test_ignore_stats_gates_dnssec_bogus_per_upstream() {
                 ignore_stats: true,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -3006,6 +3016,7 @@ async fn test_ignore_stats_gates_dnssec_bogus_per_upstream() {
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
         ],

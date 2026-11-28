@@ -135,6 +135,7 @@ pub async fn clients_add_handler(
         ignore_stats: false,
         use_global_upstreams: true,
         upstreams: None,
+        upstream_weights: Default::default(),
         trusted: false,
     });
 

@@ -229,6 +229,7 @@ fn test_clients_upstream_weights_are_an_optional_v2_field() {
         "{TEST_BASE}[clients]\n\
          [[clients.entries]]\n\
          name = \"phone\"\n\
+         upstreams = [\"1.1.1.1\", \"dns.quad9.net\"]\n\
          [clients.entries.upstream_weights]\n\
          \"1.1.1.1\" = 50\n\
          \"dns.quad9.net\" = 100\n"
@@ -254,24 +255,38 @@ fn test_clients_upstream_weights_are_an_optional_v2_field() {
     );
     Config::from_toml_str(&document).expect("the serialized weights config re-parses");
 
-    // Invalid targets, non-integer/non-table shapes and out-of-range weights
-    // are rejected with the field named.
+    // Invalid targets, targets outside the client's scope, non-integer or
+    // non-table shapes and out-of-range weights are rejected with the field
+    // named.
     for (label, body) in [
         (
             "invalid target",
-            "[clients.entries.upstream_weights]\n\"not a target!\" = 50\n",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"not a target!\" = 50\n",
+        ),
+        (
+            "target not in the client scope",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"9.9.9.9\" = 50\n",
+        ),
+        (
+            "weight without an upstreams list",
+            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = 50\n",
         ),
         (
             "non-integer weight",
-            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = \"high\"\n",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"1.1.1.1\" = \"high\"\n",
         ),
         (
             "zero weight",
-            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = 0\n",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"1.1.1.1\" = 0\n",
         ),
         (
             "weight above the bound",
-            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = 101\n",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"1.1.1.1\" = 101\n",
         ),
         ("non-table", "upstream_weights = 5\n"),
     ] {
@@ -284,6 +299,19 @@ fn test_clients_upstream_weights_are_an_optional_v2_field() {
             "{label}: expected upstream_weights in {err}"
         );
     }
+
+    // A duplicate key is rejected by the TOML parser rather than letting the
+    // last value win silently.
+    let duplicate = Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+         upstreams = [\"1.1.1.1\"]\n\
+         [clients.entries.upstream_weights]\n\"1.1.1.1\" = 10\n\"1.1.1.1\" = 20\n"
+    ))
+    .expect_err("duplicate upstream_weights keys must be rejected");
+    assert!(
+        duplicate.to_string().contains("1.1.1.1"),
+        "the duplicate key must be named: {duplicate}"
+    );
 }
 
 #[test]
