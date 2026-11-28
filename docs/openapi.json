@@ -5314,15 +5314,10 @@
             ],
             "description": "Per-client upstream weights keyed by an exact entry from `upstreams`.\nOnly changed when present; an empty map clears explicit weights.",
             "additionalProperties": {
-              "type": "integer",
-              "format": "int32",
-              "maximum": 100,
-              "minimum": 1
+              "$ref": "#/components/schemas/UpstreamWeight"
             },
             "propertyNames": {
-              "type": "string",
-              "maximum": 100,
-              "minimum": 1
+              "type": "string"
             }
           },
           "upstreams": {
@@ -7128,15 +7123,10 @@
               "null"
             ],
             "additionalProperties": {
-              "type": "integer",
-              "format": "int32",
-              "maximum": 100,
-              "minimum": 1
+              "$ref": "#/components/schemas/UpstreamWeight"
             },
             "propertyNames": {
-              "type": "string",
-              "maximum": 100,
-              "minimum": 1
+              "type": "string"
             }
           },
           "upstreams": {
@@ -7428,6 +7418,13 @@
             }
           }
         }
+      },
+      "UpstreamWeight": {
+        "type": "integer",
+        "format": "int32",
+        "description": "Schema-only representation of one per-client upstream weight.\n\nThe DTO stores plain `u32` values; a distinct schema type keeps the\n`1..=100` bounds on the map's `additionalProperties` instead of leaking\nnumeric constraints onto the string `propertyNames` schema.",
+        "maximum": 100,
+        "minimum": 1
       },
       "UserDto": {
         "type": "object",

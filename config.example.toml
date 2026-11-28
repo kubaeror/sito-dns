@@ -169,8 +169,9 @@ anonymize_querylog = false
 # ids = ["192.168.1.20"]
 # group = "kids"
 # Resolve only through these upstreams. Optional weights are keyed by an exact
-# target above; an explicit weight wins, then a matching global upstream name,
-# then 1. Config-file/REST only: the 2.0 web UI has no client-weight editor.
+# target from `upstreams`; an explicit weight wins, then a matching global
+# upstream name, then 1. Config-file/REST only: the 2.0 web UI has no
+# client-weight editor.
 # use_global_upstreams = false
 # upstreams = ["1.1.1.1", "9.9.9.9"]
 # [clients.entries.upstream_weights]

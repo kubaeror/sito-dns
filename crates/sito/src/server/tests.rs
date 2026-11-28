@@ -146,7 +146,7 @@ async fn test_scoped_upstream_reload_rebuilds_on_allow_private_targets_change() 
     config.upstream.servers = vec!["1.1.1.1".to_string()];
     let clients = scoped_clients(&["udp://127.0.0.1:53"]);
 
-    let first = build_scoped_upstreams(&config, &clients, &HashMap::new())
+    let first = build_scoped_upstreams(&config, &clients, &ScopedUpstreams::default())
         .await
         .expect("first scope must build");
     assert_eq!(first.len(), 1);
@@ -183,7 +183,7 @@ async fn test_scoped_upstreams_resolve_explicit_and_inherited_weights() {
         .upstream_weights
         .insert("udp://127.0.0.1:53".to_string(), 7);
 
-    let first = build_scoped_upstreams(&config, &clients, &HashMap::new())
+    let first = build_scoped_upstreams(&config, &clients, &ScopedUpstreams::default())
         .await
         .expect("scoped upstreams must build");
     assert_eq!(first.len(), 1);
@@ -220,7 +220,7 @@ async fn test_scoped_upstreams_resolve_explicit_and_inherited_weights() {
     other.entries[0]
         .upstream_weights
         .insert("udp://127.0.0.2:53".to_string(), 50);
-    let third = build_scoped_upstreams(&config, &other, &HashMap::new())
+    let third = build_scoped_upstreams(&config, &other, &ScopedUpstreams::default())
         .await
         .expect("weighted scope must build");
     assert_ne!(third.keys().next().unwrap(), &second_key);
@@ -231,7 +231,7 @@ async fn test_scoped_upstreams_resolve_explicit_and_inherited_weights() {
 /// distribution end to end through the manager built by `build_scoped_upstreams`.
 #[tokio::test]
 async fn test_scoped_upstream_weights_distribute_load_balance() {
-    const SAMPLES: u32 = 400;
+    const SAMPLES: u32 = 4_000;
     let (heavy, heavy_calls) = spawn_scoped_udp_upstream().await;
     let (light, light_calls) = spawn_scoped_udp_upstream().await;
 
@@ -241,7 +241,7 @@ async fn test_scoped_upstream_weights_distribute_load_balance() {
     let mut clients = scoped_clients(&[&heavy, &light]);
     clients.entries[0].upstream_weights.insert(heavy.clone(), 3);
 
-    let scoped = build_scoped_upstreams(&config, &clients, &HashMap::new())
+    let scoped = build_scoped_upstreams(&config, &clients, &ScopedUpstreams::default())
         .await
         .expect("weighted scoped upstreams must build");
     let manager = scoped.values().next().unwrap().clone();
@@ -258,7 +258,7 @@ async fn test_scoped_upstream_weights_distribute_load_balance() {
     assert_eq!(heavy + light, SAMPLES, "one scoped candidate per query");
     let share = f64::from(heavy) / f64::from(SAMPLES);
     assert!(
-        (0.70..=0.80).contains(&share),
+        (0.72..=0.78).contains(&share),
         "scoped weights 3:1 must select the heavy upstream ~75% (got {share})"
     );
 }
@@ -273,13 +273,13 @@ async fn test_scoped_weight_rebuild_carries_health_and_skips_down() {
 
     let mut config = Config::default();
     config.upstream.strategy = sito_core::config::UpstreamStrategy::LoadBalance;
-    config.upstream.timeout_ms = 20;
+    config.upstream.timeout_ms = 100;
     let mut clients = scoped_clients(&[&dead, &live]);
     clients.entries[0]
         .upstream_weights
         .insert(dead.clone(), 100);
 
-    let first = build_scoped_upstreams(&config, &clients, &HashMap::new())
+    let first = build_scoped_upstreams(&config, &clients, &ScopedUpstreams::default())
         .await
         .expect("scoped upstreams must build");
     let first_key = first.keys().next().unwrap().clone();
@@ -341,6 +341,96 @@ async fn test_scoped_weight_rebuild_carries_health_and_skips_down() {
         live_calls.load(Ordering::SeqCst),
         live_before + 10,
         "every query must use the live scoped upstream"
+    );
+}
+
+/// F1 regression: two clients may share a server list with different weights.
+/// A weight-only rebuild for one client must carry that client's health, not
+/// another client's manager chosen by map iteration order.
+#[tokio::test]
+async fn test_scoped_weight_rebuild_uses_client_specific_health_source() {
+    let (dead, _dead_calls) = spawn_scoped_blackhole_upstream().await;
+    let (live, _live_calls) = spawn_scoped_udp_upstream().await;
+
+    let mut config = Config::default();
+    config.upstream.strategy = sito_core::config::UpstreamStrategy::LoadBalance;
+    config.upstream.timeout_ms = 100;
+    let mut clients = scoped_clients(&[&dead, &live]);
+    clients.entries[0].name = "alpha".to_string();
+    clients.entries[0]
+        .upstream_weights
+        .insert(dead.clone(), 100);
+
+    // Same servers, different weights => a distinct manager/key.
+    let mut beta = clients.entries[0].clone();
+    beta.name = "beta".to_string();
+    beta.upstream_weights.clear();
+    beta.upstream_weights.insert(live.clone(), 100);
+    clients.entries.push(beta);
+
+    let first = build_scoped_upstreams(&config, &clients, &ScopedUpstreams::default())
+        .await
+        .expect("two scoped clients must build");
+    let alpha_key = first.client_keys.get("alpha").unwrap().clone();
+    let beta_key = first.client_keys.get("beta").unwrap().clone();
+    assert_ne!(alpha_key, beta_key, "different weights must be distinct");
+    let alpha = first.managers.get(&alpha_key).unwrap().clone();
+    let beta = first.managers.get(&beta_key).unwrap().clone();
+
+    // Drive only alpha until its blackhole is Down; beta stays healthy.
+    for id in 0..15 {
+        alpha
+            .resolve(&scoped_test_query(id))
+            .await
+            .expect("live fallback answers");
+    }
+    assert_eq!(
+        alpha
+            .statuses()
+            .await
+            .iter()
+            .find(|(name, _)| name == &dead)
+            .map(|(_, status)| *status),
+        Some(sito_upstream::HealthStatus::Down)
+    );
+    assert_eq!(
+        beta.statuses()
+            .await
+            .iter()
+            .find(|(name, _)| name == &dead)
+            .map(|(_, status)| *status),
+        Some(sito_upstream::HealthStatus::Healthy),
+        "the other client's manager must stay untouched"
+    );
+
+    // Rebuild alpha with a new weight; beta is unchanged.
+    clients.entries[0].upstream_weights.insert(dead.clone(), 1);
+    let second = build_scoped_upstreams(&config, &clients, &first)
+        .await
+        .expect("weighted rebuild must build");
+    let new_alpha_key = second.client_keys.get("alpha").unwrap().clone();
+    assert_ne!(new_alpha_key, alpha_key, "alpha's weight changed");
+    assert_eq!(
+        second.client_keys.get("beta"),
+        Some(&beta_key),
+        "beta's unchanged scope must reuse its key"
+    );
+    assert!(
+        Arc::ptr_eq(second.managers.get(&beta_key).unwrap(), &beta),
+        "beta's manager must be reused unchanged"
+    );
+    assert_eq!(
+        second
+            .managers
+            .get(&new_alpha_key)
+            .unwrap()
+            .statuses()
+            .await
+            .iter()
+            .find(|(name, _)| name == &dead)
+            .map(|(_, status)| *status),
+        Some(sito_upstream::HealthStatus::Down),
+        "alpha must inherit its own Down state, not beta's healthy state"
     );
 }
 
@@ -1108,6 +1198,7 @@ async fn test_scoped_upstream_construction_failure_aborts_prepare() {
         )))),
         dnssec_chain_cache: Arc::new(sito_dnssec::ChainCache::new(None)),
         scoped_upstreams: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+        scoped_upstream_clients: Arc::new(ArcSwap::from_pointee(HashMap::new())),
         rate_limiters: Arc::new(Mutex::new(Vec::new())),
         listener_manager: Arc::new(tokio::sync::Mutex::new(None)),
         listener_acceptors: Arc::new(tokio::sync::Mutex::new(None)),

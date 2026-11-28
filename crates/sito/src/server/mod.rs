@@ -44,6 +44,7 @@ mod startup;
 mod tls;
 mod watcher;
 
+pub(crate) use common::ScopedUpstreams;
 #[allow(clippy::wildcard_imports)]
 pub use common::*;
 #[cfg(feature = "ha")]

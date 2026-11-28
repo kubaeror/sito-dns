@@ -203,6 +203,16 @@ pub struct UnidentifiedClientsResponse {
     pub retention_hours: u64,
 }
 
+/// Schema-only representation of one per-client upstream weight.
+///
+/// The DTO stores plain `u32` values; a distinct schema type keeps the
+/// `1..=100` bounds on the map's `additionalProperties` instead of leaking
+/// numeric constraints onto the string `propertyNames` schema.
+#[derive(ToSchema)]
+#[schema(value_type = u32, minimum = 1, maximum = 100)]
+#[allow(dead_code)]
+pub struct UpstreamWeight(u32);
+
 /// Client configuration record.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ClientDto {
@@ -235,7 +245,7 @@ pub struct ClientDto {
     /// Per-client upstream weights keyed by an exact entry from `upstreams`.
     /// Only changed when present; an empty map clears explicit weights.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(maximum = 100, minimum = 1)]
+    #[schema(value_type = Option<BTreeMap<String, UpstreamWeight>>)]
     pub upstream_weights: Option<BTreeMap<String, u32>>,
     /// Whether the client is a trusted resolver; only changed when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,7 +286,7 @@ pub struct UpdateClientRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstreams: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(maximum = 100, minimum = 1)]
+    #[schema(value_type = Option<BTreeMap<String, UpstreamWeight>>)]
     pub upstream_weights: Option<BTreeMap<String, u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<bool>,

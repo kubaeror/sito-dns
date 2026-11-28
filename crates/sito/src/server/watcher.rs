@@ -21,6 +21,10 @@ pub(super) struct ServerApplyHooks {
     /// hot reload must not forget that a zone was proven signed/unsigned.
     pub(super) dnssec_chain_cache: Arc<sito_dnssec::ChainCache>,
     pub(super) scoped_upstreams: Arc<ArcSwap<HashMap<String, Arc<UpstreamManager>>>>,
+    /// Stable client → scoped-manager-key association used to carry health
+    /// across a weight-only rebuild without confusing clients that share a
+    /// server list.
+    pub(super) scoped_upstream_clients: Arc<ArcSwap<HashMap<String, String>>>,
     pub(super) rate_limiters: Arc<std::sync::Mutex<Vec<Arc<sito_transport::RateLimiter>>>>,
     pub(super) listener_manager: Arc<tokio::sync::Mutex<Option<DnsListenerManager>>>,
     pub(super) listener_acceptors: Arc<tokio::sync::Mutex<Option<ListenerAcceptors>>>,
@@ -38,6 +42,7 @@ pub(super) struct PreparedServerComponents {
     pub(super) config: Config,
     pub(super) dnssec_validator: Arc<DnssecValidator>,
     pub(super) scoped_upstreams: HashMap<String, Arc<UpstreamManager>>,
+    pub(super) scoped_upstream_clients: HashMap<String, String>,
 }
 
 impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
@@ -61,7 +66,10 @@ impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
             // is unchanged. Built here so a bad scope fails the apply before
             // anything is published.
             let scoped_upstreams = {
-                let existing = self.scoped_upstreams.load_full();
+                let existing = ScopedUpstreams {
+                    managers: (*self.scoped_upstreams.load_full()).clone(),
+                    client_keys: (*self.scoped_upstream_clients.load_full()).clone(),
+                };
                 build_scoped_upstreams(cfg, clients, &existing)
                     .await
                     .map_err(|e| {
@@ -80,7 +88,8 @@ impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
                 commit: Box::new(PreparedServerComponents {
                     config: cfg.clone(),
                     dnssec_validator: validator,
-                    scoped_upstreams,
+                    scoped_upstreams: scoped_upstreams.managers,
+                    scoped_upstream_clients: scoped_upstreams.client_keys,
                 }),
             })
         })
@@ -167,6 +176,8 @@ impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
             self.dnssec.store(prepared.dnssec_validator);
             self.scoped_upstreams
                 .store(Arc::new(prepared.scoped_upstreams));
+            self.scoped_upstream_clients
+                .store(Arc::new(prepared.scoped_upstream_clients));
             {
                 let limiters = sito_core::sync::lock_or_recover(&self.rate_limiters);
                 for limiter in limiters.iter() {
