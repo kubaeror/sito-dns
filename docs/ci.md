@@ -400,12 +400,14 @@ gh workflow run bench.yml -f update_baseline=true
 gh run download <run_id> -n bench-<run_id>   # then commit benches/baseline.json
 ```
 
-The committed baseline was generated on 2026-11-12. It has **not** been
-regenerated for the load-robust timing change below, and no local measurement
-was used to edit it; a new baseline requires the `update_baseline=true`
-GitHub-hosted run. The new `filter_compile::wildcard_set_3_batches` benchmark is
-therefore reported as informational (`new ... not in the baseline`) until that
-regeneration, not thresholded.
+The committed baseline was regenerated on 2026-11-27 from GitHub-hosted run
+45992573047 (34 benchmarks, including
+`filter_compile::wildcard_set_3_batches`) and committed in `ec66274`; no local
+measurement was used to edit it. Retry-once and the documented noise entry
+followed in `7cb9775`/`ec66274`, and the final runner-variance tolerance was
+committed in `119e98b`. The 2.0.0 pre-tag comparison then passed on `119e98b`
+(run 45998874503, attempt 1, 50% tolerance with the documented noise entry), so
+the wildcard benchmark is thresholded, not informational.
 
 ### Load-robust compile timing
 

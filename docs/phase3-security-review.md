@@ -57,7 +57,8 @@ The review used the following evidence sources:
   `scripts/test-verify-release-gate.sh`, `scripts/test-release-workflow.sh`,
   `scripts/test-release-attestation-gate.sh`).
 - `cargo deny check` and `cargo tree` for the two suppressions.
-- The controller-recorded frozen full gate on `39ba6da`: fmt, clippy
+- The controller-recorded frozen full gate is green on `39ba6da` and on the final
+  `ec66274` (runtime code unchanged; version `a8ac3a3`): fmt, clippy
   all-features/all-targets `-D warnings`,
   `cargo test --workspace --all-features --locked` (65 suites, **2,469 passed /
   0 failed / 5 ignored**), `cargo test --workspace --locked` (**2,229 passed /
@@ -505,8 +506,11 @@ These checks were green in the frozen gate; H4 reran the catalog check and
 **Residual risk.** Image scanning fails only on **fixed** HIGH/CRITICAL
 findings; unfixed findings are reported but do not block (R-4). The H1 24-hour
 fuzz campaign is green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash
-artifacts); the H2 7-day live soak is in progress and is not claimed (R-2).
-The root-gated HA certificate-ownership lane remains a manual/weekly workflow.
+artifacts); the H2 live soak is in progress (458/458 probes healthy, 0 error
+lines, 0 restarts; operator selected the 3-day minimum, due about
+`2026-11-30T09:38Z`) and is not claimed (R-2). The GitHub-hosted E4 scan and E5
+root lane remain tag-time H10 evidence; the local Gate 11 root lane is green
+(see [release verification § HA ownership](release-verification.md#ha-certificate-ownership-evidence-root-gated-lane)).
 The Compose images stay pinned to `1.9.5` until the release manager moves them
 at the final tag (H10); this is a release step, not a security gap.
 
@@ -891,13 +895,26 @@ verifying the graph; both suppressions remain in place.
 
 ## 12. Verification evidence
 
-Run on `39ba6da` on 2026-11-27. The controller-recorded frozen full gate on this
-same SHA is green: fmt; clippy all-features/all-targets `-D warnings`;
-`cargo test --workspace --all-features --locked` 65 suites, **2,469 passed / 0
-failed / 5 ignored**; `cargo test --workspace --locked` **2,229 passed / 0
-failed / 5 ignored**; `cargo deny check`; catalog check and the
+Run on `39ba6da` on 2026-11-27. The final controller-recorded frozen full gate
+ran on `ec66274` (runtime code frozen at `39ba6da`; version bump `a8ac3a3`;
+later `119e98b` is benchmark policy only) and is green: fmt; clippy
+all-features/all-targets `-D warnings`; `cargo test --workspace
+--all-features --locked` 65 suites, **2,469 passed / 0 failed / 5 ignored**;
+`cargo test --workspace --locked` **2,229 passed / 0 failed / 5 ignored**;
+`cargo deny check`; catalog check and the
 docs/config/migration/test-matrix/fuzz/bench checks. H4 did not rerun the full
 workspace suite.
+
+Post-review release gates recorded green (not rerun by H4): H3 DNAME acceptance
+(`test_dname_unknown_rdata_fails_closed` rerun ok), H6 version (`a8ac3a3`,
+`sito 2.0.0`), H7 binary upgrade/rollback (`sito 2.0.0`,
+`/api/v2/status version=2.0.0`), H8 Docker upgrade/rollback
+(`sito:1.9.5 → sito:2.0.0 → rollback`), installer E2E, archived-installer E2E,
+the local Gate 11 root lane (exactly one passing
+`test_m8_root_owned_key_chown_activates_ha`) and the thresholded benchmark
+comparison (run 45998874503 on `119e98b`, 34 benchmarks, attempt 1). The H2 soak
+remains in progress (3-day minimum due about `2026-11-30T09:38Z`); H10, the
+GitHub-hosted E4/E5 runs and the image signature/live smoke remain pending.
 
 Focused H4/H5 reruns:
 
@@ -939,7 +956,7 @@ Focused H4/H5 reruns:
 | ID | Residual | Severity | Disposition |
 |---|---|---|---|
 | R-1 | DNAME decoded as `RData::Unknown`; validate/strict returns SERVFAIL, log-only returns AD=0 | P1 (availability/compatibility) | **Open P1, accepted for 2.0.0**; fail-closed test required; owner DNSSEC maintainer; re-review by 2027-01-31 or hickory upgrade |
-| R-2 | The H1 24-hour fuzz campaign is green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts). The H2 7-day live soak started `2026-11-27T10:38+01:00` and is in progress; it is not recorded as complete for this SHA | Release evidence | H1 closed; soak remains an open release-checklist item; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
+| R-2 | The H1 24-hour fuzz campaign is green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts). The H2 live soak started `2026-11-27T10:38+01:00` and is in progress (458/458 probes healthy, 0 error lines, 0 restarts; operator selected the 3-day minimum, due about `2026-11-30T09:38Z`); it is not recorded as complete for this SHA | Release evidence | H1 closed; soak remains an open release-checklist item; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
 | R-3 | Installer/container `config.toml` auto-migration remains deferred; config v1→v2 and the SQLite schema/PII migration are delivered | Migration scope | Documented product scope; owner ops; the config migration command is the supported path |
 | R-4 | Image scan fails only on **fixed** HIGH/CRITICAL findings and depends on the scanner/runner | Release evidence | Accepted; owner release manager; unfixed findings are visible but non-blocking |
 | R-5 | DNS ACL typed default is `allow`; only fresh wizard installs write `deny`; `dns.bind` defaults to wildcard | Exposure | Accepted compatibility trade-off; owner security reviewer; firewall/bind restriction is defense in depth |

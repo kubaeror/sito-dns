@@ -8,21 +8,31 @@ candidate at which it must be green; the sections after it hold the exact
 commands and expected output. Releases are triggered by pushing a `v*` tag;
 `workflow_dispatch` publishing is intentionally not supported.
 
-## Current 2.0.0 evidence status (2026-11-27)
+## Current 2.0.0 evidence status (2026-11-28)
 
 | Evidence | Status | Record |
 |---|---|---|
-| Frozen workspace gate | **GREEN** at `39ba6da` | all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**; fmt, clippy `-D warnings`, `cargo deny check`, docs/config/migration/test-matrix/catalog checks clean |
+| Final frozen workspace gate | **GREEN** at `ec66274` | all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**; fmt, clippy `-D warnings`, `cargo deny check`, docs/config/migration/test-matrix/catalog/bench/fuzz checks clean. Runtime code is frozen at `39ba6da`; the gate tree also contains the `2.0.0` version bump (`a8ac3a3`) and benchmark-policy/docs/Python/baseline changes. The later `119e98b` commit changes only benchmark policy. |
 | H1 24-hour fuzz | **GREEN** at `39ba6da` | [run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501): 25/25 fuzz jobs success, each shard `Done ... in 17281 second(s)`, zero crash artifacts; corpus in [Fuzz evidence](#fuzz-evidence-24-hour-release-checklist) |
-| H2 7-day live soak | **IN PROGRESS — not passed** | started `2026-11-27T10:38+01:00` on `sito-soak:39ba6da` (container `sito-soak-39ba6da`); minimum 3 days, target 7 days (~`2026-12-04T09:38Z`); evidence `/home/ubuntu/sito-soak/evidence/soak.csv` |
-| H10 tagged release workflow | **PENDING — not run** | no `v2.0.0` tag has been pushed; the workspace reports `2.0.0`; `latest` remains on 1.9.5 |
-| Thresholded benchmark gate | **PENDING — not recorded** | release-checklist row 13; one green `bench.yml` comparison against `benches/baseline.json` on GitHub-hosted `ubuntu-24.04` is still required before the final tag |
-| E4 per-architecture image scan | **Implemented; tag-time run pending** | workflow and policy test are in the tree; the real release run is part of H10 |
-| E5 root-gated HA ownership lane | **Implemented; tag-time run pending** | `ha-ownership.yml` and its fail-closed policy test are in the tree; a real GitHub-hosted run is required on the final commit |
+| H2 live soak | **IN PROGRESS — not passed** | started `2026-11-27T10:38+01:00` on `sito-soak:39ba6da` (container `sito-soak-39ba6da`); operator selected the minimum **3 days**, so final evidence is due ~`2026-11-30T09:38Z`; latest evidence 458/458 probes healthy, 0 error lines, 0 restarts; target 7 days (~`2026-12-04T09:38Z`); evidence `/home/ubuntu/sito-soak/evidence/soak.csv` |
+| H3 DNAME acceptance | **GREEN — accepted fail-closed** | P1-1 accepted; `test_dname_unknown_rdata_fails_closed` rerun ok; owner DNSSEC maintainer, re-review by 2027-01-31 or a hickory upgrade |
+| H4 security review | **GREEN** at `39ba6da` | docs commit `6ebabbc`: no open P0; only R-1 DNAME accepted P1 (owner/date 2027-01-31); sign-off in [2.0.0 security review](phase3-security-review.md) |
+| H6 version bump | **GREEN** at `a8ac3a3` | workspace/Cargo.lock/OpenAPI `2.0.0`; `sito --version` = `sito 2.0.0`; no tag, publish or stable-pin move |
+| H7 upgrade E2E | **GREEN** | `scripts/test-migration-1.9.5.sh` PASS (transcript `sito 2.0.0`, `/api/v2/status version=2.0.0`); rc.2 → 2.0.0 → rc.2 Docker PASS (v2 config/schema, 2.0.0 no-op DB check, rollback answers) |
+| H8 Docker upgrade E2E | **GREEN** | `sito:1.9.5 → sito:2.0.0 → rollback` PASS, including `SITO_NO_MIGRATE` fail-closed and conflicting-switch fail-closed |
+| Installer E2E (gate 6) | **GREEN** | `bash contrib/tests/test-installer.sh` PASS (`installer E2E OK`) |
+| Archived installer E2E (gate 7b) | **GREEN** | `SITO_ARCHIVE_E2E=1 SITO_NEW_BIN=... bash scripts/test-installer-archive-1.9.5.sh` PASS, ending `PASS: real archived 1.9.5 installer upgrade, migration and rollback` |
+| Root-gated HA ownership (gate 11, local) | **GREEN — local lane** | local `sudo bash scripts/test-ha-ownership-root.sh` PASS, exactly 1 test (`test_m8_root_owned_key_chown_activates_ha`); the GitHub-hosted E5 lane is still pending |
+| Thresholded benchmark gate | **GREEN** at `119e98b` | [run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503): 34 benchmarks, 50% tolerance, `+100%` noise for one contended benchmark, **attempt 1** passed “all benchmarks are within tolerance”; baseline [run 45992573047](https://github.com/kubaeror/sito-dns/actions/runs/45992573047) |
+| H10 tagged release workflow | **PENDING — not run** | no `v2.0.0` tag has been pushed; the workspace reports `2.0.0`; the tagged `release.yml` run has not happened |
+| E4 per-architecture image scan | **Implemented; tag-time run pending** | workflow and policy test are in the tree; the real per-architecture scan runs in the tagged `docker-build-push` job (H10) |
+| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** | `ha-ownership.yml` and its fail-closed policy test are in the tree; the local lane above is green, but a real GitHub-hosted run is still required on the final commit |
+| Image signature/SBOM/attestation and live image smoke | **PENDING — not run** | produced only by the tagged `docker-build-push` job (H10); no 2.0 image is published |
+| `latest` pointer | **UNCHANGED — `v1.9.5`** | no `v2.0.0` tag exists and `latest` is still `v1.9.5`; only the final tag may move it |
 
-The evidence above is the frozen-tree hand-off. Do not mark H2, H10, the
-benchmark gate or the tag-time E4/E5 runs as complete until their transcripts
-are recorded here.
+The evidence above is the final pre-tag hand-off. Do not mark H2, H10, the
+tag-time E4/E5 hosted runs, image publication/signature or the `latest` move as
+complete until their transcripts are recorded here.
 
 ## Release gate order
 
@@ -116,6 +126,27 @@ tag-push row leaves the release as a draft and blocks publication.
 The E4 per-architecture scan, E5 root HA lane and E6 release-gate fallback are
 linked to their own policy tests and lanes above; this page records their
 release evidence rather than redefining their internals.
+
+### Recorded pre-tag gate evidence (2026-11-27/28)
+
+Rows 1, 2, 9, 10 and 14 are tag-push checks produced only by the tagged run;
+they remain pending with H10. The pre-tag rows now have this evidence:
+
+| # | Gate | Recorded evidence |
+|---|------|-------------------|
+| 3 | All-features and default test suites | Final frozen gate at `ec66274`: all-features 65 suites **2,469 passed / 0 failed / 5 ignored**, default **2,229 / 0 / 5**, no-HA `sito-api` **371 passed**. Runtime code frozen at `39ba6da`; version bump `a8ac3a3`; later `119e98b` is benchmark policy only. |
+| 4 | Dependency policy | `cargo deny check` clean: `advisories ok, bans ok, licenses ok, sources ok`, with only the expected `advisory-not-detected` warning for the two reviewed suppressions. |
+| 5 | Docs truth | Link, config-reference, migration, test-matrix and catalog checks plus their self-tests pass on the frozen tree. |
+| 6 | Installer E2E | `bash contrib/tests/test-installer.sh` PASS (`installer E2E OK`). |
+| 7 | 1.9.5 → 2.0 migration and rollback | `scripts/test-migration-1.9.5.sh` PASS; transcript reported `sito 2.0.0` and `/api/v2/status version=2.0.0`. The rc.2 → 2.0.0 → rc.2 Docker run also passed. |
+| 7b | Archived installer E2E | Real archived 1.9.5 installer run PASS, ending `PASS: real archived 1.9.5 installer upgrade, migration and rollback`. |
+| 8 | Docker upgrade E2E | `sito:1.9.5 → sito:2.0.0 → rollback` PASS, including `SITO_NO_MIGRATE` fail-closed and conflicting-switch fail-closed. |
+| 11 | Root-gated HA ownership (local) | `sudo bash scripts/test-ha-ownership-root.sh` PASS with exactly `running 1 test` / `test result: ok. 1 passed` for `test_m8_root_owned_key_chown_activates_ha`. The GitHub-hosted E5 lane is still pending. |
+| 12 | 24-hour fuzz | [Run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501) on `39ba6da`: 25/25 fuzz jobs success, 17,281 s per shard, zero crash artifacts. |
+| 13 | Thresholded benchmark | [Run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503) on `119e98b`: 34 benchmarks, 50% tolerance, `+100%` noise for one contended benchmark, attempt 1 passed `all benchmarks are within tolerance`; baseline run 45992573047. |
+| 15 | Security review | H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. |
+| 16 | `latest` still on 1.9.5 | No `v2.0.0` tag exists and `latest` remains `v1.9.5`. The final digest/latest-release comparison is still required immediately before tagging. |
+| 17 | Catalog release-bound integrity | `python3 scripts/generate-catalog.py --check` passes; catalog-focused tests and the CI catalog check are green. |
 
 ### Catalog release-bound integrity (F2e)
 
@@ -475,6 +506,21 @@ evidence.
 A failed or missing transcript blocks the release. Record the command, commit
 SHA, date and transcript path for all four runs.
 
+**Recorded results (2026-11-27/28).** All four lanes are green on the `2.0.0`
+candidate:
+
+- Installer E2E: `bash contrib/tests/test-installer.sh` → `installer E2E OK`.
+- H7 binary migration and rollback: `scripts/test-migration-1.9.5.sh` → PASS;
+  the transcript reported `sito 2.0.0` and `/api/v2/status version=2.0.0` with
+  the v1 user/TOTP/stats data intact. The rc.2 → 2.0.0 → rc.2 Docker run also
+  passed (v2 config/schema, 2.0.0 no-op DB check, rollback answers).
+- H8 Docker upgrade E2E: `sito:1.9.5 → sito:2.0.0 → rollback` → PASS, including
+  `SITO_NO_MIGRATE` fail-closed without a backup and the conflicting-switch
+  fail-closed rejection.
+- Archived installer E2E: real archived 1.9.5 run → PASS, ending
+  `PASS: real archived 1.9.5 installer upgrade, migration and rollback`
+  (failed-health rollback plus exact v1 config/DB pairing).
+
 ## Live DNS, health, API and schema smoke (E8)
 
 The `Smoke-test the published image` step in `docker-build-push` starts the
@@ -565,6 +611,13 @@ A red or missing run blocks the 2.0 release. Locally the same check is
 `sudo bash scripts/test-ha-ownership-root.sh`; the workflow itself cannot be
 executed without a root-capable runner.
 
+**Recorded local result (2026-11-27).** `sudo bash
+scripts/test-ha-ownership-root.sh` passed with exactly `running 1 test` and
+`test result: ok. 1 passed` for `test_m8_root_owned_key_chown_activates_ha`
+(target `/tmp/sito-root-target`). Dispatching `ha-ownership.yml` on GitHub
+returns 404 until the workflow is on `main`, so the hosted E5 run remains
+pending and is H10 evidence; the local lane is the current Gate 11 evidence.
+
 ## Fuzz evidence (24-hour release checklist)
 
 The nightly `fuzz.yml` smoke is not release evidence. Before publishing a 2.0
@@ -621,13 +674,15 @@ H2 is a live runtime soak, separate from the gated B6 1M-row/90-day database
 capacity test. It runs the frozen image on a local host and probes DNS rewrite,
 `/health`, memory/CPU, restarts and error logs every 60 s.
 
-**Status as of 2026-11-27: IN PROGRESS — not passed.**
+**Status as of 2026-11-28: IN PROGRESS — not passed.**
 
 - Start: `2026-11-27T10:38+01:00` (`09:38Z`).
 - Image/container: `sito-soak:39ba6da` / `sito-soak-39ba6da` (restart count 0,
   healthy at the last check).
 - Evidence: `/home/ubuntu/sito-soak/evidence/soak.csv`.
-- Minimum acceptance: 3 days. Target: 7 days, about `2026-12-04T09:38Z`.
+- Latest evidence: 458/458 probes healthy, 0 error lines, 0 restarts.
+- Acceptance: the operator selected the **minimum 3 days**, so final evidence is
+  due ~`2026-11-30T09:38Z`. The target remains 7 days (~`2026-12-04T09:38Z`).
 
 Pass condition: the container stays healthy with no unexpected restart, the DNS
 rewrite and `/health` probes keep succeeding, and the CSV shows no sustained
@@ -658,6 +713,17 @@ it). The checker fails closed on an environment mismatch. A `REGRESSION` line
 above the tolerance fails the job (after one retry) and blocks the release
 until it is fixed or explicitly re-baselined on GitHub-hosted `ubuntu-24.04`
 with a reviewed reason. The checklist records the baseline environment.
+
+**Recorded result (2026-11-27).** [Run
+45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503)
+on `119e98b` passed on **attempt 1** with `all benchmarks are within tolerance`:
+34 benchmarks, `BENCH_TOLERANCE=0.50`, and the baseline `noise` entry (`+100%`)
+for `metrics_contended::observe_query_duration_4_threads`. The committed
+baseline was generated by GitHub-hosted [run
+45992573047](https://github.com/kubaeror/sito-dns/actions/runs/45992573047).
+The benchmark policy is fixed by `7cb9775` (retry-once), `ec66274` (noise
+allowance and refreshed baseline) and `119e98b` (runner-variance tolerance);
+those commits do not change runtime code.
 
 ## Docs and migration evidence
 
@@ -707,6 +773,14 @@ Re-run the Phase 3 review against the final commit and record:
 - confirmation that the 2.0 claim matrix
   ([`docs/2.0-claim-matrix.md`](2.0-claim-matrix.md)) matches the final tree,
   including anything still deferred.
+
+**Recorded result (2026-11-27).** H4 signed off at `39ba6da` (docs commit
+`6ebabbc`): no open P0 and only R-1 (DNAME) accepted as an open P1 with owner
+DNSSEC maintainer and a 2027-01-31 review date. `cargo deny check` is clean.
+The H3 DNAME acceptance, H6 version bump, H7/H8 upgrade E2E, installer and
+archived-installer E2E, local Gate 11 root lane and the thresholded benchmark
+gate are green as recorded above. The H2 soak and the H10 tag-time
+E4/E5/image-signature/live-smoke runs remain pending.
 
 An open P0, an unowned P1, or a claim that no longer matches the tree blocks the
 release.

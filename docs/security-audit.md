@@ -132,7 +132,9 @@ referenced modules are the implementation of record.
 
 ## 3. Verification
 
-The frozen full gate on `39ba6da` is green: fmt, clippy all-features/all-targets
+The frozen full gate is green on `39ba6da` and on the final `ec66274` (runtime
+code still `39ba6da`; version `a8ac3a3`): fmt, clippy
+all-features/all-targets
 `-D warnings`, `cargo test --workspace --all-features --locked` (65 suites,
 **2,469 passed / 0 failed / 5 ignored**), `cargo test --workspace --locked`
 (**2,229 passed / 0 failed / 5 ignored**), `cargo deny check`, catalog check,
@@ -162,8 +164,13 @@ Results are recorded in the [review §12](phase3-security-review.md#12-verificat
 `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`,
 with the expected `advisory-not-detected` warning for the two reviewed
 suppressions. The H1 24-hour fuzz campaign is green at `39ba6da` (run
-45922217501, 25/25 fuzz jobs, zero crash artifacts); the H2 7-day live soak is
-release-checklist evidence still in progress and is not claimed by this review.
+45922217501, 25/25 fuzz jobs, zero crash artifacts); the H2 live soak is
+release-checklist evidence still in progress (458/458 probes healthy, 0 error
+lines, 0 restarts; operator selected the 3-day minimum, due about
+`2026-11-30T09:38Z`) and is not claimed by this review. The H3 DNAME
+acceptance, H6 version bump, H7/H8 upgrade E2E, installer and archived-installer
+E2E, local Gate 11 root lane and the thresholded benchmark gate (run 45998874503
+on `119e98b`, attempt 1) are green as recorded in the release checklist.
 
 ---
 
@@ -256,9 +263,12 @@ release-checklist evidence still in progress and is not claimed by this review.
   `benches/baseline.json` and fails above the stored tolerance (the 2.0.0
   release baseline stores 50% because shared runner hosts varied by 20–35%;
   the default is 10%, with one retry). The checker fails closed on an
-  environment mismatch.
+  environment mismatch. The 2.0.0 release comparison passed on `119e98b`
+  (run 45998874503, 34 benchmarks, attempt 1).
 * The H1 24-hour fuzz campaign (five targets × five shards × 17,280 s) is green
   at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash artifacts). The H2
-  7-day live soak started `2026-11-27T10:38+01:00` and is in progress; it is
-  release-checklist evidence with an owner, and this review does not claim a
-  completed soak before the accepted window is recorded.
+  live soak started `2026-11-27T10:38+01:00` and is in progress (458/458 probes
+  healthy, 0 error lines, 0 restarts; operator selected the 3-day minimum, due
+  about `2026-11-30T09:38Z`); it is release-checklist evidence with an owner,
+  and this review does not claim a completed soak before the accepted window is
+  recorded.

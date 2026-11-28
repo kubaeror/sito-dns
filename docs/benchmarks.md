@@ -32,8 +32,9 @@ Current performance gates:
   while removing the flake from concurrent builds on the host; the nightly
   Criterion run adds `filter_compile::wildcard_set_3_batches` for the same
   compile workload. See [docs/ci.md](ci.md#load-robust-compile-timing).
-- The H1 24-hour fuzz run is recorded green at `39ba6da`; a green thresholded
-  benchmark comparison remains a release-checklist item, not a PR gate. See
+- The H1 24-hour fuzz run is recorded green at `39ba6da`, and the 2.0.0
+  thresholded comparison is green on `119e98b` (run 45998874503, 34 benchmarks,
+  attempt 1). The nightly gate remains active. See
   [docs/release-verification.md](release-verification.md#fuzz-evidence-24-hour-release-checklist)
   and the [benchmark evidence](release-verification.md#benchmark-evidence-thresholded-gate).
 

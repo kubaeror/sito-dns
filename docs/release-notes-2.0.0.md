@@ -5,7 +5,8 @@ been created).
 
 **Status: final release-notes text for the frozen 2.0.0 tree; the `v2.0.0` tag
 is not created and no 2.0.0 stable artifact is published by this document.**
-The code is frozen at `39ba6da`; the workspace version is `2.0.0`. The tagged
+The runtime code is frozen at `39ba6da`; the workspace version is `2.0.0`
+(`a8ac3a3`) and the final full workspace gate ran at `ec66274`. The tagged
 release workflow and `latest` move are the H10 step. The published stable line
 remains **1.9.5** until that tag is published.
 
@@ -146,19 +147,29 @@ The frozen-tree hand-off is recorded in
 
 | Evidence | Status |
 |---|---|
-| Frozen workspace gate at `39ba6da` | **GREEN** — all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**; fmt, clippy `-D warnings`, `cargo deny`, docs/config/migration/test-matrix/catalog checks clean |
+| Final frozen workspace gate at `ec66274` | **GREEN** — runtime code frozen at `39ba6da`; version `a8ac3a3`; all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**; fmt, clippy `-D warnings`, `cargo deny`, docs/config/migration/test-matrix/catalog/bench/fuzz checks clean; later `119e98b` changes benchmark policy only |
 | H1 24-hour fuzz at `39ba6da` | **GREEN** — [run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), 25/25 fuzz jobs success, each shard `Done ... in 17281 second(s)`, zero crash artifacts; per-target corpus in [release verification](release-verification.md#recorded-h1-result-2026-11-27) |
-| H2 7-day live soak | **IN PROGRESS — not passed** — started `2026-11-27T10:38+01:00` on `sito-soak:39ba6da`; minimum 3 days, target 7 days (~`2026-12-04T09:38Z`); evidence `/home/ubuntu/sito-soak/evidence/soak.csv` |
+| H3 DNAME acceptance | **GREEN — accepted fail-closed** — P1-1 accepted; `test_dname_unknown_rdata_fails_closed` rerun ok; owner DNSSEC maintainer, re-review by 2027-01-31 |
+| H4 security review at `39ba6da` | **GREEN** — docs commit `6ebabbc`; no open P0; only R-1 DNAME accepted P1 (owner/date 2027-01-31); full sign-off in [the 2.0.0 review](phase3-security-review.md) |
+| H6 version bump | **GREEN** — `a8ac3a3`: workspace/OpenAPI `2.0.0`; `sito --version` = `sito 2.0.0` |
+| H7 upgrade E2E | **GREEN** — `scripts/test-migration-1.9.5.sh` PASS (transcript `sito 2.0.0`, `/api/v2/status version=2.0.0`); rc.2 → 2.0.0 → rc.2 Docker PASS |
+| H8 Docker upgrade E2E | **GREEN** — `sito:1.9.5 → sito:2.0.0 → rollback` PASS, including `SITO_NO_MIGRATE` and conflicting-switch fail-closed |
+| Installer E2E | **GREEN** — `bash contrib/tests/test-installer.sh` PASS (`installer E2E OK`) |
+| Archived installer E2E | **GREEN** — real archived 1.9.5 installer PASS, ending `PASS: real archived 1.9.5 installer upgrade, migration and rollback` |
+| Root-gated HA ownership (local Gate 11) | **GREEN — local lane** — `sudo bash scripts/test-ha-ownership-root.sh` PASS, exactly 1 test (`test_m8_root_owned_key_chown_activates_ha`); GitHub-hosted E5 run pending |
+| Thresholded benchmark gate | **GREEN** — [run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503) on `119e98b`: 34 benchmarks, 50% tolerance, `+100%` noise for one contended benchmark, attempt 1 passed `all benchmarks are within tolerance`; baseline run 45992573047 |
+| H2 7-day live soak | **IN PROGRESS — not passed** — started `2026-11-27T10:38+01:00` on `sito-soak:39ba6da`; operator selected the 3-day minimum, final evidence due ~`2026-11-30T09:38Z`; 458/458 probes healthy, 0 error lines, 0 restarts; target 7 days (~`2026-12-04T09:38Z`); evidence `/home/ubuntu/sito-soak/evidence/soak.csv` |
 | H10 tagged release workflow | **PENDING — not run** — no `v2.0.0` tag, no stable 2.0 image/release, `latest` still 1.9.5 |
-| Thresholded benchmark gate | **PENDING — not recorded** — one green `bench.yml` comparison against `benches/baseline.json` on GitHub-hosted `ubuntu-24.04` is still required before the final tag |
-| E4 per-architecture image scan | Implemented and policy-tested; the real scan runs in the tagged `docker-build-push` job (H10) |
-| E5 root-gated HA ownership lane | Implemented and policy-tested; a real GitHub-hosted run is required on the final commit (H10) |
+| E4 per-architecture image scan | **Implemented and policy-tested; tag-time run pending** — the real scan runs in the tagged `docker-build-push` job (H10) |
+| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** — local Gate 11 lane is green; the hosted run is required on the final commit (H10) |
+| Image signature/SBOM/attestation and live image smoke | **PENDING — not run** — produced only by the tagged `docker-build-push` job (H10) |
 | OpenAPI snapshot | Committed `docs/openapi.json` reports `info.version = 2.0.0` and matches the router; `SITO_UPDATE_OPENAPI=1 cargo test -p sito-api --features ha test_export_openapi_json` produced the version update and a normal rerun produced no diff |
 | Docs truth checks | Internal link check, config reference (188 keys), 12 BC IDs, 821 test-matrix names and the catalog check pass |
 
-A crash or timeout in H2, a red H10 release workflow, a missing E4/E5 run, a
-red or missing thresholded benchmark comparison, or any stale claim above is a
-release blocker. Do not move `latest` or publish 2.0.0 before those rows pass.
+A crash or timeout in H2, a red H10 release workflow, a missing E4/E5 hosted
+run or image signature/live smoke, or any stale claim above is a release
+blocker. The benchmark gate is green. Do not move `latest` or publish 2.0.0
+before the remaining rows pass.
 
 ## Known issues and accepted residuals
 
@@ -193,8 +204,9 @@ release blocker. Do not move `latest` or publish 2.0.0 before those rows pass.
   lock file in the data directory (`UpdateLock::acquire`), and both the API and
   CLI `apply_update` acquire it before network work. A concurrent apply gets
   `UpdateInProgress`/`409`; the CLI is serialized against a running server.
-- **The H2 soak is still running.** This note does not claim a clean soak, the
-  `v2.0.0` tag, the published image, or the tagged release workflow.
+- **The H2 soak is still running.** The operator selected the 3-day minimum
+  (final evidence due ~`2026-11-30T09:38Z`). This note does not claim a clean
+  soak, the `v2.0.0` tag, the published image, or the tagged release workflow.
 
 ## Monitoring
 
