@@ -91,6 +91,20 @@ pub struct WebConfig {
     /// A trusted reverse proxy terminates TLS in front of the admin UI.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tls_terminated_by_proxy: bool,
+    /// Reserved for idempotent API writes (2.0 feature; no behavior yet).
+    ///
+    /// When enabled, write requests may carry an idempotency key so a retried
+    /// request is processed once. The field is loaded, validated and
+    /// serialized in 2.0 but is not read by any runtime path.
+    #[serde(default = "default_idempotency_enabled")]
+    pub idempotency_enabled: bool,
+    /// Reserved idempotency-key lifetime in hours (default 24, range 1–168).
+    #[serde(default = "default_idempotency_ttl_hours")]
+    pub idempotency_ttl_hours: u32,
+    /// Reserved maximum number of stored idempotency records (default 10000,
+    /// range 100–100000).
+    #[serde(default = "default_idempotency_max_entries")]
+    pub idempotency_max_entries: usize,
 
     // Deprecated v1 aliases, accepted for one 2.0 alpha. The migration moves
     // them into typed `[acme]`; new configuration must use `[acme]`.
@@ -113,6 +127,18 @@ fn is_false(value: &bool) -> bool {
 
 fn default_metrics_auth() -> bool {
     true
+}
+
+fn default_idempotency_enabled() -> bool {
+    true
+}
+
+fn default_idempotency_ttl_hours() -> u32 {
+    24
+}
+
+fn default_idempotency_max_entries() -> usize {
+    10_000
 }
 
 fn default_web_enabled() -> bool {
@@ -140,6 +166,9 @@ impl Default for WebConfig {
             metrics_auth: default_metrics_auth(),
             public_url: None,
             tls_terminated_by_proxy: false,
+            idempotency_enabled: default_idempotency_enabled(),
+            idempotency_ttl_hours: default_idempotency_ttl_hours(),
+            idempotency_max_entries: default_idempotency_max_entries(),
             acme_enabled: false,
             acme_email: None,
             acme_domains: Vec::new(),
@@ -168,6 +197,18 @@ impl WebConfig {
                     format!("public_url '{url}' must start with http:// or https://"),
                 ));
             }
+        }
+        if !(1..=168).contains(&self.idempotency_ttl_hours) {
+            return Err(ConfigError::validation(
+                "web.idempotency_ttl_hours",
+                "idempotency_ttl_hours must be between 1 and 168 hours",
+            ));
+        }
+        if !(100..=100_000).contains(&self.idempotency_max_entries) {
+            return Err(ConfigError::validation(
+                "web.idempotency_max_entries",
+                "idempotency_max_entries must be between 100 and 100000",
+            ));
         }
         // Deprecated [web] acme_* aliases share the typed [acme] rules.
         if self.acme_enabled || !self.acme_domains.is_empty() || self.acme_email.is_some() {
@@ -206,6 +247,10 @@ pub struct StatsConfig {
     /// long-lived aggregates do not retain identifiable device labels.
     #[serde(default)]
     pub rollup_client_names: bool,
+    /// Reserved for watermark-based rollup skipping (2.0 feature; no behavior
+    /// yet). Loaded, validated and serialized in 2.0 but not read at runtime.
+    #[serde(default)]
+    pub watermark_skip: bool,
 }
 
 fn default_retention_days() -> u32 {
@@ -222,6 +267,7 @@ impl Default for StatsConfig {
             retention_days: default_retention_days(),
             rollup_retention_days: default_rollup_retention_days(),
             rollup_client_names: false,
+            watermark_skip: false,
         }
     }
 }

@@ -26,6 +26,10 @@ fn default_promotion_backend() -> String {
     "witness".to_string()
 }
 
+fn default_state_distribution() -> String {
+    "manual".to_string()
+}
+
 fn default_lease_ttl_secs() -> u64 {
     30
 }
@@ -220,6 +224,12 @@ pub struct PromotionConfig {
     #[serde(default = "default_promotion_backend")]
     pub backend: String,
 
+    /// Reserved distributed-state mode for a promoted node. One of `"manual"`,
+    /// `"public_artifacts"` or `"encrypted_key"`; default `"manual"`. Validated
+    /// always, like `backend`, but inert in 2.0 (no distribution behavior).
+    #[serde(default = "default_state_distribution")]
+    pub state_distribution: String,
+
     /// Witness-side lease lifetime in seconds.
     #[serde(default = "default_lease_ttl_secs")]
     pub lease_ttl_secs: u64,
@@ -254,6 +264,7 @@ impl Default for PromotionConfig {
             cluster_id: None,
             node_id: None,
             backend: default_promotion_backend(),
+            state_distribution: default_state_distribution(),
             lease_ttl_secs: default_lease_ttl_secs(),
             renew_interval_secs: default_renew_interval_secs(),
             heartbeat_timeout_secs: None,
@@ -285,6 +296,18 @@ impl PromotionConfig {
                 reason: format!(
                     "unsupported_lease_backend: '{}' is not supported; only \"witness\" is available in 2.0",
                     self.backend
+                ),
+            });
+        }
+        if !matches!(
+            self.state_distribution.as_str(),
+            "manual" | "public_artifacts" | "encrypted_key"
+        ) {
+            return Err(HaError::Validation {
+                field: "ha.promotion.state_distribution".to_string(),
+                reason: format!(
+                    "unsupported_state_distribution: '{}' is not supported; use \"manual\", \"public_artifacts\" or \"encrypted_key\"",
+                    self.state_distribution
                 ),
             });
         }
@@ -1183,6 +1206,7 @@ pinned_slave_fingerprints = ["blake3:11223344"]
         assert_eq!(promotion.cluster_id, None);
         assert_eq!(promotion.node_id, None);
         assert_eq!(promotion.backend, "witness");
+        assert_eq!(promotion.state_distribution, "manual");
         assert_eq!(promotion.lease_ttl_secs, 30);
         assert_eq!(promotion.renew_interval_secs, 10);
         assert_eq!(promotion.heartbeat_timeout_secs, None);
@@ -1215,6 +1239,7 @@ candidate = true
 cluster_id = "home-dns"
 node_id = "sito-node-a"
 backend = "witness"
+state_distribution = "public_artifacts"
 lease_ttl_secs = 30
 renew_interval_secs = 10
 heartbeat_timeout_secs = 90
@@ -1236,6 +1261,36 @@ token_file = "/etc/sito/witness.token"
             Some("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
         );
         parsed.validate("slave", 15).unwrap();
+    }
+
+    #[test]
+    fn promotion_state_distribution_is_validated_even_when_disabled() {
+        // The default is the inert "manual" mode.
+        assert_eq!(PromotionConfig::default().state_distribution, "manual");
+
+        // Every documented value is accepted; the field is inert in 2.0.
+        for value in ["manual", "public_artifacts", "encrypted_key"] {
+            let cfg = PromotionConfig {
+                state_distribution: value.to_string(),
+                ..Default::default()
+            };
+            cfg.validate("master", 15)
+                .unwrap_or_else(|error| panic!("{value} must be accepted: {error:?}"));
+        }
+
+        // An unknown value is rejected even when the feature is disabled,
+        // matching the always-validated `backend` rule.
+        let cfg = PromotionConfig {
+            state_distribution: "cloud".to_string(),
+            ..Default::default()
+        };
+        match cfg.validate("master", 15) {
+            Err(HaError::Validation { field, reason }) => {
+                assert_eq!(field, "ha.promotion.state_distribution");
+                assert!(reason.contains("state_distribution"), "{reason}");
+            }
+            other => panic!("expected a state_distribution validation error, got {other:?}"),
+        }
     }
 
     #[test]

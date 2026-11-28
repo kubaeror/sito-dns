@@ -281,6 +281,15 @@ schema also fails the fixture test.
   may match `$client`/rewrite-exception policy even when no entry lists it. ARP
   hostnames and other attributes stay untrusted; see
   [`docs/configuration-reference.md`](configuration-reference.md).
+- The 2.0 reserved fields are optional and inert until their feature lands:
+  `web.idempotency_enabled` (default `true`), `web.idempotency_ttl_hours`
+  (default `24`, range `1`–`168`), `web.idempotency_max_entries` (default
+  `10000`, range `100`–`100000`), `stats.watermark_skip` (default `false`),
+  `ha.promotion.state_distribution` (default `"manual"`; allowed
+  `"manual"`/`"public_artifacts"`/`"encrypted_key"`) and the raw
+  `clients.entries[].upstream_weights` table (target → `1`–`100`, empty table
+  allowed). They load, validate and serialize, but no runtime path reads them
+  in 2.0.
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including
   `/api/v2/config/restart-required`.

@@ -414,6 +414,18 @@ path = "web.tls_terminated_by_proxy"
 status = "kept"
 
 [[field]]
+path = "web.idempotency_enabled"
+status = "kept"
+
+[[field]]
+path = "web.idempotency_ttl_hours"
+status = "kept"
+
+[[field]]
+path = "web.idempotency_max_entries"
+status = "kept"
+
+[[field]]
 path = "web.acme_enabled"
 status = "deprecated"
 to = "acme.enabled"
@@ -493,6 +505,10 @@ status = "kept"
 path = "stats.rollup_client_names"
 status = "kept"
 
+[[field]]
+path = "stats.watermark_skip"
+status = "kept"
+
 # ---------------------------------------------------------------------------
 # [clients]
 # ---------------------------------------------------------------------------
@@ -554,6 +570,10 @@ status = "kept"
 
 [[field]]
 path = "clients.entries[].upstreams"
+status = "kept"
+
+[[field]]
+path = "clients.entries[].upstream_weights.*"
 status = "kept"
 
 [[field]]
@@ -728,6 +748,10 @@ status = "kept"
 
 [[field]]
 path = "ha.promotion.backend"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.state_distribution"
 status = "kept"
 
 [[field]]

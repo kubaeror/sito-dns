@@ -347,7 +347,7 @@ jobs:
       - name: Check for unused dependencies (Cargo.toml)
         run: cargo machete
       - name: Check for unused dependencies (compiled targets)
-        run: cargo +nightly-2026-11-04 udeps --workspace --all-targets
+        run: cargo +nightly-2026-11-04 udeps --workspace --all-targets --all-features
 
   coverage:
     name: coverage

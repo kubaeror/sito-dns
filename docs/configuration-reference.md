@@ -443,7 +443,8 @@ IPv4-mapped IPv6 source is evaluated with the IPv4 rules.
 | `entries.ignore_query_log` | boolean | `false` | Exclude this client's queries from the detailed query log. |
 | `entries.ignore_stats` | boolean | `false` | Exclude this client from Prometheus counters. |
 | `entries.use_global_upstreams` | boolean | `true` | Resolve through `upstream.servers`. Set to `false` to use the per-client `upstreams` list only. |
-| `entries.upstreams` | array of strings | `None` | Per-client upstream targets. Mandatory and non-empty when `use_global_upstreams = false`; config validation rejects a missing/empty list instead of falling back to the global upstreams. Answers bypass the shared cache. These scopes have no weight field: they are unweighted (round-robin) and never inherit `upstream.weights`. |
+| `entries.upstreams` | array of strings | `None` | Per-client upstream targets. Mandatory and non-empty when `use_global_upstreams = false`; config validation rejects a missing/empty list instead of falling back to the global upstreams. Answers bypass the shared cache. The scope remains unweighted (round-robin) in 2.0 and never inherits `upstream.weights`; the optional `entries.upstream_weights` map is reserved and not read yet. |
+| `entries.upstream_weights` | table (upstream target → integer) | `None` | Reserved per-client upstream weights; no 2.0 behavior yet. Keys are upstream targets validated with the same rules as `entries.upstreams`; values must be `1`–`100`. An empty table is allowed and an absent table means no explicit per-client weights. The runtime still treats per-client upstream scopes as unweighted. |
 | `entries.trusted` | boolean | `false` | Mark the client as trusted for policy decisions that distinguish trusted clients. |
 
 ### `[clients.groups.<name>]`
@@ -560,6 +561,9 @@ api_rate_limit_per_minute = 600 # 0 = no per-account API ceiling
 | `web.trusted_proxies`| array of IP addresses | `[]` | Individual proxy IPs trusted to supply `X-Forwarded-For`/`X-Forwarded-Proto` (CIDR is **not** supported here). |
 | `web.public_url` | string | `None` | Explicit external admin URL. The scheme (`http://` or `https://`) decides Secure cookies/HSTS and whether a declared TLS reverse proxy suppresses the plaintext warning. |
 | `web.tls_terminated_by_proxy` | boolean | `false` | Declare that a trusted reverse proxy terminates TLS in front of the admin UI. Used only for the exposure warning when `public_url` is unset. |
+| `web.idempotency_enabled` | boolean | `true` | Reserved for idempotent write requests; no 2.0 behavior yet. The field loads, validates and serializes, but no runtime path reads it until the idempotency feature lands. |
+| `web.idempotency_ttl_hours` | integer | `24` | Reserved idempotency-key lifetime in hours, range `1`–`168`; no 2.0 behavior yet. |
+| `web.idempotency_max_entries` | integer | `10000` | Reserved maximum number of stored idempotency records, range `100`–`100000`; no 2.0 behavior yet. |
 | `web.acme_enabled` | boolean | `false` | Deprecated v1 alias for `acme.enabled`; migrated to `[acme]`. |
 | `web.acme_email` | string | `None` | Deprecated v1 alias for `acme.email`. |
 | `web.acme_domains` | array of strings | `[]` | Deprecated v1 alias for `acme.domains`. |
@@ -650,6 +654,7 @@ anonymize_querylog = false
 | `stats.retention_days` | integer | `90` | Days to keep detailed per-query records before automated pruning and hourly aggregation (must be ≥ 1; alias: `query_log_retention_days`). |
 | `stats.rollup_retention_days` | integer | `365` | Days to keep hourly rollups (aggregate totals, top domains and keyed-hash client identifiers) before deleting them (must be ≥ 1). |
 | `stats.rollup_client_names` | boolean | `false` | Include client display names in hourly rollups. Off by default; raw client IPs are never stored in rollups (keyed BLAKE3 hashes are used). |
+| `stats.watermark_skip` | boolean | `false` | Reserved for watermark-based rollup skipping; no 2.0 behavior yet. The field loads, validates and serializes, but the production retention path still reads and aggregates every row. |
 | `privacy.anonymize_querylog` | boolean | `false` | Mask client IPs (/24 for IPv4, /56 for IPv6) before persisting to database and before live-tail broadcast. IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`) IPv6 spellings use the embedded IPv4 `/24`; the `::` and `::1` special addresses keep the IPv6 `/56` mask. |
 
 `[stats]` and `[privacy]` are typed sections parsed with `deny_unknown_fields`;
@@ -927,8 +932,9 @@ uses TLS with CA verification, an optional BLAKE3 pin of the DER server
 certificate, and a shared bearer token from a `0600` file. There is no
 plaintext or unauthenticated fallback. When `enabled = false` no witness client,
 promotion thread, readiness gate or new file is created, and every other key in
-this table is inert except `backend`, whose value is always validated. All
-promotion keys are startup/restart-only and are not hot-reloaded.
+this table is inert except `backend` and `state_distribution`, whose values are
+always validated. All promotion keys are startup/restart-only and are not
+hot-reloaded.
 
 ```toml
 [ha.promotion]
@@ -958,6 +964,7 @@ token_file = "/etc/sito/witness.token"  # 0600, one shared cluster token
 | `promotion.cluster_id` | string | `None` | Stable cluster identifier, 1–64 characters from `[A-Za-z0-9._-]`; must match the witness. Required when enabled. |
 | `promotion.node_id` | string | `None` | Stable per-node identifier, 1–64 characters from `[A-Za-z0-9._-]`; unique per node. Required when enabled. |
 | `promotion.backend` | string | `"witness"` | Lease backend. Only `"witness"` is supported in 2.0; any other value is rejected as `unsupported_lease_backend` even when disabled. |
+| `promotion.state_distribution` | string | `"manual"` | Reserved distributed-state mode for a promoted node; no 2.0 behavior yet. Allowed values are `"manual"`, `"public_artifacts"` and `"encrypted_key"`; any other value is a validation error naming the key, even when promotion is disabled. The field loads, validates and serializes but no distribution path reads it until the feature lands. |
 | `promotion.lease_ttl_secs` | integer | `30` | Witness-side lease lifetime, 5–300 seconds and at least `3 * renew_interval_secs`. |
 | `promotion.renew_interval_secs` | integer | `10` | Lease renewal period, 1–`lease_ttl_secs / 3` seconds. |
 | `promotion.heartbeat_timeout_secs` | integer | — | Candidate wait before inspecting or acquiring the lease. Omitted derives `max(45, 3 * ha.ping_interval_secs)`; an explicit value must be at least `3 * ha.ping_interval_secs` and at least 1. There is no upper bound. |

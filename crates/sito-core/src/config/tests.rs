@@ -1621,6 +1621,9 @@ trusted_proxies = ["10.0.0.1"]
 metrics_auth = true
 public_url = "https://dns.example.com"
 tls_terminated_by_proxy = true
+idempotency_enabled = true
+idempotency_ttl_hours = 24
+idempotency_max_entries = 10000
 acme_enabled = true
 acme_email = "legacy@example.com"
 acme_domains = ["legacy.example.com"]
@@ -1639,6 +1642,7 @@ api_rate_limit_per_minute = 600
 retention_days = 90
 rollup_retention_days = 365
 rollup_client_names = false
+watermark_skip = false
 
 [clients]
 timezone = "UTC"
@@ -1661,6 +1665,9 @@ ignore_stats = false
 use_global_upstreams = true
 upstreams = ["1.1.1.1"]
 trusted = false
+
+[clients.entries.upstream_weights]
+"2001:db8::1" = 10
 
 [clients.groups.kids]
 description = "children"
@@ -1716,6 +1723,7 @@ candidate = false
 cluster_id = "home-dns"
 node_id = "sito-node-a"
 backend = "witness"
+state_distribution = "manual"
 lease_ttl_secs = 30
 renew_interval_secs = 10
 heartbeat_timeout_secs = 90

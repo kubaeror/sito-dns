@@ -2654,6 +2654,107 @@ mod tests {
     }
 
     #[test]
+    fn test_check_config_accepts_reserved_optional_fields() {
+        let dir = temp_config_dir("check_config_reserved_fields");
+        let path = dir.join("config.toml");
+
+        // Explicit values for the reserved [web] idempotency fields, the
+        // [stats] watermark flag and per-client upstream weights.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [web]\n\
+             idempotency_enabled = false\n\
+             idempotency_ttl_hours = 12\n\
+             idempotency_max_entries = 500\n\
+             [stats]\n\
+             watermark_skip = true\n\
+             [clients]\n\
+             [[clients.entries]]\n\
+             name = \"phone\"\n\
+             [clients.entries.upstream_weights]\n\
+             \"1.1.1.1\" = 50\n\
+             \"dns.quad9.net\" = 100\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("reserved optional fields must pass check-config");
+
+        // Defaults and an empty weights table stay valid.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [web]\n\
+             [stats]\n\
+             [clients]\n\
+             [[clients.entries]]\n\
+             name = \"phone\"\n\
+             [clients.entries.upstream_weights]\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("empty/default reserved fields must pass check-config");
+
+        // Field-level ranges are enforced by the real loader.
+        for (label, body, expected) in [
+            (
+                "ttl below the range",
+                "[web]\nidempotency_ttl_hours = 0\n",
+                "idempotency_ttl_hours",
+            ),
+            (
+                "ttl above the range",
+                "[web]\nidempotency_ttl_hours = 169\n",
+                "idempotency_ttl_hours",
+            ),
+            (
+                "entries below the range",
+                "[web]\nidempotency_max_entries = 99\n",
+                "idempotency_max_entries",
+            ),
+            (
+                "entries above the range",
+                "[web]\nidempotency_max_entries = 100001\n",
+                "idempotency_max_entries",
+            ),
+            (
+                "weight zero",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+                 [clients.entries.upstream_weights]\n\"1.1.1.1\" = 0\n",
+                "upstream_weights",
+            ),
+            (
+                "weight above the bound",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+                 [clients.entries.upstream_weights]\n\"1.1.1.1\" = 101\n",
+                "upstream_weights",
+            ),
+            (
+                "invalid target",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+                 [clients.entries.upstream_weights]\n\"not a target!\" = 10\n",
+                "upstream_weights",
+            ),
+        ] {
+            std::fs::write(
+                &path,
+                format!("config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\n{body}"),
+            )
+            .unwrap();
+            let err = run_check_config(&path)
+                .expect_err(&format!("{label} must be rejected by check-config"));
+            assert!(
+                err.to_string().contains(expected),
+                "{label}: expected '{expected}' in {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_check_config_accepts_and_rejects_upstream_weights() {
         let dir = temp_config_dir("check_config_upstream_weights");
         let path = dir.join("config.toml");
@@ -2799,6 +2900,7 @@ mod tests {
          cluster_id = \"home-dns\"\n\
          node_id = \"sito-node-a\"\n\
          backend = \"witness\"\n\
+         state_distribution = \"manual\"\n\
          lease_ttl_secs = 30\n\
          renew_interval_secs = 10\n\
          heartbeat_timeout_secs = 90\n\
@@ -2843,6 +2945,35 @@ mod tests {
         )
         .unwrap();
         run_check_config(&path).expect("the derived heartbeat must load with ping = 30");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_check_config_validates_promotion_state_distribution() {
+        let dir = temp_config_dir("check_config_promotion_state_distribution");
+        let path = dir.join("config.toml");
+
+        // The default ("manual") is accepted when the key is absent.
+        std::fs::write(
+            &path,
+            ha_promotion_document("[ha.promotion]\nenabled = false\n"),
+        )
+        .unwrap();
+        run_check_config(&path).expect("an absent state_distribution defaults to manual");
+
+        // Every documented value is accepted, including while disabled.
+        for value in ["manual", "public_artifacts", "encrypted_key"] {
+            std::fs::write(
+                &path,
+                ha_promotion_document(&format!(
+                    "[ha.promotion]\nenabled = false\nstate_distribution = \"{value}\"\n"
+                )),
+            )
+            .unwrap();
+            run_check_config(&path).expect("a documented promotion state_distribution must load");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3017,6 +3148,11 @@ mod tests {
                 "unsupported backend",
                 "[ha.promotion]\nenabled = false\nbackend = \"etcd\"\n".to_string(),
                 "unsupported_lease_backend",
+            ),
+            (
+                "unsupported state distribution",
+                "[ha.promotion]\nenabled = false\nstate_distribution = \"cloud\"\n".to_string(),
+                "state_distribution",
             ),
             (
                 "plaintext url",

@@ -374,6 +374,43 @@ impl Config {
                 None
             };
 
+            // Optional per-client upstream weights are reserved for a later
+            // 2.0 feature; the runtime does not read them yet. Validate the
+            // table shape, target syntax and bounds so a typo is rejected now
+            // rather than silently ignored when the feature lands.
+            if let Some(weights) = entry.get("upstream_weights") {
+                let weights = weights.as_table().ok_or_else(|| {
+                    ConfigError::validation(
+                        format!("clients.entries[{index}].upstream_weights"),
+                        "clients.entries[].upstream_weights must be a table of upstream target -> weight",
+                    )
+                })?;
+                for (target, weight) in weights {
+                    upstream_target_host(target).map_err(|reason| {
+                        ConfigError::validation(
+                            format!("clients.entries[{index}].upstream_weights"),
+                            format!(
+                                "invalid upstream target '{target}' in upstream_weights: {reason}"
+                            ),
+                        )
+                    })?;
+                    let weight = weight.as_integer().ok_or_else(|| {
+                        ConfigError::validation(
+                            format!("clients.entries[{index}].upstream_weights"),
+                            format!("weight for upstream target '{target}' must be an integer"),
+                        )
+                    })?;
+                    if !(1..=100).contains(&weight) {
+                        return Err(ConfigError::validation(
+                            format!("clients.entries[{index}].upstream_weights"),
+                            format!(
+                                "weight for upstream target '{target}' must be between 1 and 100"
+                            ),
+                        ));
+                    }
+                }
+            }
+
             // Fail closed: a client that opts out of the global upstreams must
             // carry its own usable scope. Previously a missing or empty list
             // reached the runtime, was skipped when the scoped map was built,

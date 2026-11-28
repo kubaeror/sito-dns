@@ -149,6 +149,144 @@ fn test_clients_trust_arp_is_an_optional_v2_field() {
 }
 
 #[test]
+fn test_web_idempotency_fields_are_optional_v2_fields() {
+    // Explicit values pass the real loader and are visible through the typed
+    // getter.
+    let explicit = Config::from_toml_str(&format!(
+        "{TEST_BASE}[web]\n\
+         idempotency_enabled = false\n\
+         idempotency_ttl_hours = 12\n\
+         idempotency_max_entries = 500\n"
+    ))
+    .expect("web idempotency fields must pass the real v2 loader");
+    let web = explicit.get_web_config();
+    assert!(!web.idempotency_enabled);
+    assert_eq!(web.idempotency_ttl_hours, 12);
+    assert_eq!(web.idempotency_max_entries, 500);
+
+    // Absent keys keep the documented defaults and are not fabricated in the
+    // raw section.
+    let default = Config::from_toml_str(TEST_BASE).expect("omitting the keys stays valid");
+    let web = default.get_web_config();
+    assert!(web.idempotency_enabled);
+    assert_eq!(web.idempotency_ttl_hours, 24);
+    assert_eq!(web.idempotency_max_entries, 10000);
+    assert!(default.web.is_none());
+
+    // Explicit values must serialize and re-parse.
+    let document = toml::to_string_pretty(&explicit).expect("serialize config");
+    for expected in [
+        "idempotency_enabled = false",
+        "idempotency_ttl_hours = 12",
+        "idempotency_max_entries = 500",
+    ] {
+        assert!(
+            document.contains(expected),
+            "explicit web field '{expected}' must survive serialization: {document}"
+        );
+    }
+    Config::from_toml_str(&document).expect("the serialized idempotency config re-parses");
+
+    // The documented ranges are enforced by the real loader.
+    for (field, value) in [
+        ("idempotency_ttl_hours", "0"),
+        ("idempotency_ttl_hours", "169"),
+        ("idempotency_max_entries", "99"),
+        ("idempotency_max_entries", "100001"),
+    ] {
+        let err = Config::from_toml_str(&format!("{TEST_BASE}[web]\n{field} = {value}\n"))
+            .expect_err("out-of-range idempotency values must be rejected");
+        assert!(
+            err.to_string().contains(field),
+            "the loader error must name '{field}': {err}"
+        );
+    }
+}
+
+#[test]
+fn test_stats_watermark_skip_is_an_optional_v2_field() {
+    let explicit = Config::from_toml_str(&format!("{TEST_BASE}[stats]\nwatermark_skip = true\n"))
+        .expect("stats.watermark_skip = true must pass the real v2 loader");
+    assert!(explicit.get_stats_config().watermark_skip);
+
+    let default = Config::from_toml_str(TEST_BASE).expect("omitting the key stays valid");
+    assert!(!default.get_stats_config().watermark_skip);
+    assert!(default.stats.is_none());
+
+    let document = toml::to_string_pretty(&explicit).expect("serialize config");
+    assert!(
+        document.contains("watermark_skip = true"),
+        "watermark_skip must survive serialization: {document}"
+    );
+    Config::from_toml_str(&document).expect("the serialized watermark config re-parses");
+}
+
+#[test]
+fn test_clients_upstream_weights_are_an_optional_v2_field() {
+    // Explicit weights pass the real loader; an IPv4 literal and a hostname
+    // exercise both key shapes.
+    let explicit = Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n\
+         [[clients.entries]]\n\
+         name = \"phone\"\n\
+         [clients.entries.upstream_weights]\n\
+         \"1.1.1.1\" = 50\n\
+         \"dns.quad9.net\" = 100\n"
+    ))
+    .expect("clients.entries[].upstream_weights must pass the real v2 loader");
+
+    // Empty table and absent table both stay valid.
+    Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+         [clients.entries.upstream_weights]\n"
+    ))
+    .expect("an empty upstream_weights table is valid");
+    Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n"
+    ))
+    .expect("an absent upstream_weights table is valid");
+
+    // The raw table round-trips through config serialization.
+    let document = toml::to_string_pretty(&explicit).expect("serialize config");
+    assert!(
+        document.contains("upstream_weights"),
+        "upstream_weights must survive serialization: {document}"
+    );
+    Config::from_toml_str(&document).expect("the serialized weights config re-parses");
+
+    // Invalid targets, non-integer/non-table shapes and out-of-range weights
+    // are rejected with the field named.
+    for (label, body) in [
+        (
+            "invalid target",
+            "[clients.entries.upstream_weights]\n\"not a target!\" = 50\n",
+        ),
+        (
+            "non-integer weight",
+            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = \"high\"\n",
+        ),
+        (
+            "zero weight",
+            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = 0\n",
+        ),
+        (
+            "weight above the bound",
+            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = 101\n",
+        ),
+        ("non-table", "upstream_weights = 5\n"),
+    ] {
+        let err = Config::from_toml_str(&format!(
+            "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n{body}"
+        ))
+        .expect_err("invalid upstream_weights must be rejected");
+        assert!(
+            err.to_string().contains("upstream_weights"),
+            "{label}: expected upstream_weights in {err}"
+        );
+    }
+}
+
+#[test]
 fn test_auth_api_rate_limit_is_a_hot_applied_v2_field() {
     // The key is registered in the v1→v2 map, so the real loader accepts it.
     let ctx = Config::from_toml_str(&format!(
