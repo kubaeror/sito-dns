@@ -1833,10 +1833,15 @@ ping_interval_secs = 15
 [ha.promotion]
 enabled = false
 candidate = false
+candidate_node_id = "sito-node-b"
+candidate_fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 cluster_id = "home-dns"
 node_id = "sito-node-a"
 backend = "witness"
 state_distribution = "manual"
+distribution_recipient = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+distribution_identity_file = "/etc/sito/ha_age_identity"
+revoked_distribution_recipients = ["age1rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"]
 lease_ttl_secs = 30
 renew_interval_secs = 10
 heartbeat_timeout_secs = 90

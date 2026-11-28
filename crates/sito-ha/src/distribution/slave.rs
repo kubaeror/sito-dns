@@ -1,6 +1,5 @@
 //! Candidate-side verification and atomic install of a public distribution.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sito_ha_types::bundle::AppliedWatermark;
 pub use sito_ha_types::distribution::{
     DISTRIBUTION_METADATA_FILE, DISTRIBUTION_PENDING_FILE, DISTRIBUTION_SCHEMA,
-    StateDistributionManifest, StateDistributionPayload,
+    EncryptedKeyEnvelope, StateDistributionManifest, StateDistributionPayload,
 };
 use sito_ha_types::status::PublicationState;
 
@@ -18,6 +17,7 @@ use crate::bundle::{build_and_sign_push, push_payload_hash, signing_key_fingerpr
 use crate::crypto::Ed25519SigningKey;
 use crate::promotion::state::{HaStateStore, LoadedState, write_atomic_private};
 
+use super::envelope::{UnwrappedSigningKey, unwrap_signing_key};
 use super::manifest::{blake3_prefixed, normalize_fingerprint, pem_der, verify_manifest_signature};
 use super::{CAPABILITY, DistributionMode, SlaveDistributionConfig};
 
@@ -149,6 +149,9 @@ pub struct StagedDistribution {
     pub manifest: StateDistributionManifest,
     /// Base64 payload exactly as received.
     pub payload_b64: String,
+    /// Phase-2 encrypted envelope exactly as received (ciphertext only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<EncryptedKeyEnvelope>,
     /// Unix milliseconds at which the offer was staged.
     pub staged_unix_ms: i64,
 }
@@ -168,7 +171,17 @@ struct DistributionMetadata {
     state_hash: String,
     payload_hash: String,
     cert_fingerprint: String,
+    #[serde(default = "default_phase")]
+    phase: u32,
+    #[serde(default)]
+    envelope_id: String,
+    #[serde(default)]
+    signing_key_fingerprint: String,
     installed_unix_ms: i64,
+}
+
+const fn default_phase() -> u32 {
+    sito_ha_types::distribution::DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS
 }
 
 /// Candidate-side distribution runtime attached to the slave tracker.
@@ -181,11 +194,15 @@ pub struct SlaveDistribution {
     master_pubkey: [u8; 32],
     configured_key: Option<PathBuf>,
     witness_ca: Option<PathBuf>,
+    distribution_identity_file: Option<PathBuf>,
+    revoked_recipients: Vec<String>,
     server_name: Option<String>,
     phase: Mutex<InstallPhase>,
     install_lock: Mutex<()>,
     #[cfg(test)]
     fail_after_cert_write: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_after_key_write: std::sync::atomic::AtomicBool,
 }
 
 impl SlaveDistribution {
@@ -197,6 +214,14 @@ impl SlaveDistribution {
                 "manual distribution has no runtime",
             ));
         }
+        let revoked_recipients = config
+            .revoked_recipients
+            .iter()
+            .map(|recipient| {
+                super::envelope::normalize_recipient(recipient)
+                    .map_err(|error| DistributionError::new(error.code(), error.detail()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let runtime = Self {
             mode: config.mode,
             cluster_id: config.cluster_id,
@@ -205,11 +230,15 @@ impl SlaveDistribution {
             master_pubkey: config.master_pubkey,
             configured_key: config.configured_key,
             witness_ca: config.witness_ca,
+            distribution_identity_file: config.distribution_identity_file,
+            revoked_recipients,
             server_name: config.server_name,
             phase: Mutex::new(InstallPhase::Idle),
             install_lock: Mutex::new(()),
             #[cfg(test)]
             fail_after_cert_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_after_key_write: std::sync::atomic::AtomicBool::new(false),
         };
         // Resume a durable pending install after a cold restart. If backup
         // files exist with a pending offer, the previous process died in the
@@ -240,6 +269,7 @@ impl SlaveDistribution {
         let paths = vec![
             self.state_path(),
             self.metadata_path(),
+            self.signing_key_path(),
             self.cert_dir().join("master_leaf.pem"),
             self.cert_dir().join("ca.pem"),
             self.cert_dir().join("witness-ca.pem"),
@@ -268,6 +298,14 @@ impl SlaveDistribution {
     pub(crate) fn clear_install_failure(&self) {
         self.fail_after_cert_write
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.fail_after_key_write
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_after_key_write(&self) {
+        self.fail_after_key_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Current durable install phase.
@@ -352,14 +390,26 @@ impl SlaveDistribution {
         payload_b64: &str,
         watermark: Option<&AppliedWatermark>,
     ) -> Result<Option<StagedDistribution>, DistributionError> {
+        self.stage_offer_with_envelope(manifest, payload_b64, None, watermark)
+    }
+
+    /// Verifies an offer including an optional phase-2 envelope and stages it.
+    pub fn stage_offer_with_envelope(
+        &self,
+        manifest: &StateDistributionManifest,
+        payload_b64: &str,
+        envelope: Option<&EncryptedKeyEnvelope>,
+        watermark: Option<&AppliedWatermark>,
+    ) -> Result<Option<StagedDistribution>, DistributionError> {
         let _install_guard = sito_core::sync::lock_or_recover(&self.install_lock);
-        let verified = self.verify(manifest, payload_b64, watermark)?;
+        let verified = self.verify(manifest, payload_b64, envelope, watermark)?;
         if verified.already_installed {
             return Ok(None);
         }
         let staged = StagedDistribution {
             manifest: manifest.clone(),
             payload_b64: payload_b64.to_string(),
+            envelope: envelope.cloned(),
             staged_unix_ms: now_unix_ms(),
         };
         let bytes = serde_json::to_vec_pretty(&staged).map_err(|error| {
@@ -395,7 +445,12 @@ impl SlaveDistribution {
         };
         self.set_phase(InstallPhase::Installing);
         let result = (|| -> Result<InstallOutcome, DistributionError> {
-            let verified = self.verify(&staged.manifest, &staged.payload_b64, watermark)?;
+            let verified = self.verify(
+                &staged.manifest,
+                &staged.payload_b64,
+                staged.envelope.as_ref(),
+                watermark,
+            )?;
             if verified.already_installed {
                 return Ok(InstallOutcome::AlreadyInstalled {
                     distribution_id: staged.manifest.distribution_id.clone(),
@@ -403,7 +458,7 @@ impl SlaveDistribution {
                     version: staged.manifest.version,
                 });
             }
-            self.install_staged_inner(&staged)
+            self.install_staged_inner(&staged, verified.unwrapped.as_ref())
         })();
 
         match result {
@@ -461,7 +516,22 @@ impl SlaveDistribution {
         payload_b64: &str,
         watermark: Option<&AppliedWatermark>,
     ) -> Result<InstallOutcome, DistributionError> {
-        if let Some(_staged) = self.stage_offer(manifest, payload_b64, watermark)? {
+        self.handle_offer_with_envelope(manifest, payload_b64, None, watermark)
+    }
+
+    /// Verifies and durably stages an offer carrying an optional phase-2
+    /// envelope. The normal session path never installs directly: the
+    /// supervisor's barrier decides when it is safe.
+    pub fn handle_offer_with_envelope(
+        &self,
+        manifest: &StateDistributionManifest,
+        payload_b64: &str,
+        envelope: Option<&EncryptedKeyEnvelope>,
+        watermark: Option<&AppliedWatermark>,
+    ) -> Result<InstallOutcome, DistributionError> {
+        if let Some(_staged) =
+            self.stage_offer_with_envelope(manifest, payload_b64, envelope, watermark)?
+        {
             return Ok(InstallOutcome::Pending {
                 distribution_id: manifest.distribution_id.clone(),
                 term: manifest.term,
@@ -479,6 +549,7 @@ impl SlaveDistribution {
     fn install_staged_inner(
         &self,
         staged: &StagedDistribution,
+        unwrapped: Option<&UnwrappedSigningKey>,
     ) -> Result<InstallOutcome, DistributionError> {
         let payload_bytes = BASE64_STANDARD
             .decode(&staged.payload_b64)
@@ -499,33 +570,28 @@ impl SlaveDistribution {
 
         let state_path = self.state_path();
         let metadata_path = self.metadata_path();
-        let state_backup = backup_path(&state_path);
-        let metadata_backup = backup_path(&metadata_path);
-        let cert_backups = self.certificate_backups()?;
-        let had_state = state_path.exists();
+        let key_path = self.signing_key_path();
 
         // Take every backup before the first live write. A backup failure must
-        // not leave an already-written certificate behind.
-        let backup_result = (|| -> Result<(), DistributionError> {
-            if had_state {
-                copy_private(&state_path, &state_backup).map_err(Self::io)?;
+        // not leave an already-written certificate behind. `copy_private` is
+        // atomic, so a partial backup is never published as a restore source.
+        let mut backups = vec![
+            BackupEntry::new(state_path.clone()),
+            BackupEntry::new(metadata_path.clone()),
+            BackupEntry::new(key_path.clone()),
+        ];
+        for path in self.certificate_paths() {
+            backups.push(BackupEntry::new(path));
+        }
+        for entry in &mut backups {
+            if let Err(error) = entry.capture() {
+                rollback_backups(&backups);
+                return Err(Self::io(error));
             }
-            if metadata_path.exists() {
-                copy_private(&metadata_path, &metadata_backup).map_err(Self::io)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = backup_result {
-            restore_backup(&state_path, &state_backup, had_state);
-            restore_backup(&metadata_path, &metadata_backup, metadata_backup.exists());
-            for (path, backup, existed) in &cert_backups {
-                restore_backup(path, backup, *existed);
-            }
-            return Err(error);
         }
 
         let result = (|| -> Result<(), DistributionError> {
-            // All writes (certificates, state, metadata) run inside one
+            // All writes (certificates, state, key, metadata) run inside one
             // rollback guard; an early cert/copy failure restores every backup.
             self.write_certificates(&payload)?;
             write_atomic_private(&state_path, payload.state_json.as_bytes()).map_err(Self::io)?;
@@ -539,6 +605,23 @@ impl SlaveDistribution {
                     "injected failure after certificate write",
                 ));
             }
+            if let Some(unwrapped) = unwrapped {
+                // Phase 2: the plaintext key is written directly to its final
+                // 0600 path (no named temp file), then fsynced. The pending
+                // marker and the backups make a partial write recoverable.
+                write_signing_key_private(&key_path, unwrapped.key.pkcs8_bytes())
+                    .map_err(Self::io)?;
+                #[cfg(test)]
+                if self
+                    .fail_after_key_write
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(DistributionError::new(
+                        "state_distribution_install_failed",
+                        "injected failure after key write",
+                    ));
+                }
+            }
             let metadata = DistributionMetadata {
                 schema: DISTRIBUTION_SCHEMA,
                 distribution_id: staged.manifest.distribution_id.clone(),
@@ -551,6 +634,9 @@ impl SlaveDistribution {
                 state_hash: staged.manifest.state_hash.clone(),
                 payload_hash: staged.manifest.payload_hash.clone(),
                 cert_fingerprint: staged.manifest.cert_fingerprint.clone(),
+                phase: staged.manifest.phase,
+                envelope_id: staged.manifest.envelope_id.clone().unwrap_or_default(),
+                signing_key_fingerprint: staged.manifest.signing_key_fingerprint.clone(),
                 installed_unix_ms: now_unix_ms(),
             };
             let bytes = serde_json::to_vec_pretty(&metadata).map_err(|error| {
@@ -567,11 +653,7 @@ impl SlaveDistribution {
             // Restore the previous state, metadata and certificate set; a
             // partial install must never leave the candidate claiming a
             // baseline or a certificate it did not fully verify and write.
-            restore_backup(&state_path, &state_backup, had_state);
-            restore_backup(&metadata_path, &metadata_backup, metadata_backup.exists());
-            for (path, backup, existed) in &cert_backups {
-                restore_backup(path, backup, *existed);
-            }
+            rollback_backups(&backups);
             if let Err(cleanup) = std::fs::remove_file(self.pending_path())
                 && cleanup.kind() != std::io::ErrorKind::NotFound
             {
@@ -580,11 +662,7 @@ impl SlaveDistribution {
             return Err(error);
         }
 
-        cleanup_backup(&state_backup);
-        cleanup_backup(&metadata_backup);
-        for (_, backup, _) in &cert_backups {
-            cleanup_backup(backup);
-        }
+        self.retain_previous_backups(&backups);
         if let Err(cleanup) = std::fs::remove_file(self.pending_path())
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
@@ -616,6 +694,7 @@ impl SlaveDistribution {
         &self,
         manifest: &StateDistributionManifest,
         payload_b64: &str,
+        envelope: Option<&EncryptedKeyEnvelope>,
         watermark: Option<&AppliedWatermark>,
     ) -> Result<Verified, DistributionError> {
         if self.mode == DistributionMode::Manual {
@@ -630,6 +709,15 @@ impl SlaveDistribution {
                 format!("manifest signature did not verify: {error}"),
             )
         })?;
+
+        let phase_two =
+            manifest.phase == sito_ha_types::distribution::DISTRIBUTION_PHASE_ENCRYPTED_KEY;
+        if let (DistributionMode::PublicArtifacts, true) = (self.mode, phase_two) {
+            return Err(DistributionError::new(
+                "state_distribution_phase_unsupported",
+                "this candidate is configured for public artifacts only; refusing an encrypted signing-key envelope",
+            ));
+        }
 
         if manifest.cluster_id != self.cluster_id {
             return Err(DistributionError::new(
@@ -673,6 +761,44 @@ impl SlaveDistribution {
             ));
         }
 
+        let unwrapped = if phase_two {
+            let envelope = envelope.ok_or_else(|| {
+                DistributionError::new(
+                    "state_distribution_key_unavailable",
+                    "phase-2 distribution is missing its encrypted signing-key envelope",
+                )
+            })?;
+            self.verify_envelope_binding(manifest, envelope)?;
+            let identity_file = self.distribution_identity_file.as_deref().ok_or_else(|| {
+                DistributionError::new(
+                    "state_distribution_key_unavailable",
+                    "distribution_identity_file is not configured on this candidate",
+                )
+            })?;
+            Some(unwrap_signing_key(
+                envelope,
+                identity_file,
+                &self.revoked_recipients,
+                now,
+            )?)
+        } else {
+            if envelope.is_some() {
+                return Err(DistributionError::new(
+                    "state_distribution_phase_unsupported",
+                    "phase-1 distribution must not carry an encrypted key envelope",
+                ));
+            }
+            None
+        };
+        if let Some(unwrapped) = unwrapped.as_ref() {
+            tracing::info!(
+                distribution_id = %manifest.distribution_id,
+                envelope_id = %envelope.map(|envelope| envelope.envelope_id.as_str()).unwrap_or_default(),
+                signing_key_fingerprint = %unwrapped.fingerprint,
+                "ha.state_distribution.key_unwrapped: verified the encrypted signing key (no key material logged)"
+            );
+        }
+
         let payload_bytes = BASE64_STANDARD.decode(payload_b64).map_err(|error| {
             DistributionError::new(
                 "state_distribution_invalid_payload",
@@ -710,7 +836,7 @@ impl SlaveDistribution {
         }
 
         self.verify_certificates(manifest, &payload)?;
-        self.verify_identity(manifest, &payload)?;
+        self.verify_identity(manifest, &payload, unwrapped.as_ref())?;
 
         let state: crate::master::coordinator::PersistedMasterState =
             serde_json::from_str(&payload.state_json).map_err(|error| {
@@ -719,17 +845,89 @@ impl SlaveDistribution {
                     format!("public state projection is not valid: {error}"),
                 )
             })?;
-        self.verify_state(manifest, &state)?;
+        self.verify_state(manifest, &state, unwrapped.as_ref())?;
 
         self.check_monotonicity(manifest, watermark)?;
         if self.metadata_matches(manifest)? {
             return Ok(Verified {
                 already_installed: true,
+                unwrapped,
             });
         }
         Ok(Verified {
             already_installed: false,
+            unwrapped,
         })
+    }
+
+    /// Binds the envelope to the signed manifest and checks recipient policy.
+    fn verify_envelope_binding(
+        &self,
+        manifest: &StateDistributionManifest,
+        envelope: &EncryptedKeyEnvelope,
+    ) -> Result<(), DistributionError> {
+        let manifest_envelope_id = manifest.envelope_id.as_deref().unwrap_or_default();
+        let manifest_envelope_hash = manifest.envelope_hash.as_deref().unwrap_or_default();
+        if manifest_envelope_id.is_empty() || manifest_envelope_hash.is_empty() {
+            return Err(DistributionError::new(
+                "state_distribution_envelope_binding_mismatch",
+                "phase-2 manifest does not bind an envelope id/hash",
+            ));
+        }
+        if manifest_envelope_id != envelope.envelope_id {
+            return Err(DistributionError::new(
+                "state_distribution_envelope_binding_mismatch",
+                "envelope id does not match the signed manifest",
+            ));
+        }
+        let bytes = envelope.canonical_bytes().map_err(|error| {
+            DistributionError::new(
+                "state_distribution_invalid_payload",
+                format!("envelope cannot be canonicalized: {error}"),
+            )
+        })?;
+        let actual_hash = blake3_prefixed(&bytes);
+        if !fingerprints_equal(manifest_envelope_hash, &actual_hash).map_err(Self::binding)? {
+            return Err(DistributionError::new(
+                "state_distribution_envelope_binding_mismatch",
+                "envelope hash does not match the signed manifest",
+            ));
+        }
+        if envelope.distribution_id != manifest.distribution_id
+            || envelope.cluster_id != manifest.cluster_id
+            || envelope.node_id != manifest.node_id
+            || envelope.term != manifest.term
+            || envelope.version != manifest.version
+            || !fingerprints_equal(&envelope.bundle_hash, &manifest.bundle_hash)
+                .map_err(Self::binding)?
+        {
+            return Err(DistributionError::new(
+                "state_distribution_envelope_binding_mismatch",
+                "envelope metadata does not match the signed manifest",
+            ));
+        }
+        if !fingerprints_equal(&envelope.key_fingerprint, &manifest.signing_key_fingerprint)
+            .map_err(Self::binding)?
+        {
+            return Err(DistributionError::new(
+                "state_distribution_envelope_binding_mismatch",
+                "envelope key fingerprint does not match the signed manifest",
+            ));
+        }
+        if self
+            .revoked_recipients
+            .iter()
+            .any(|revoked| revoked.trim() == envelope.recipient.trim())
+        {
+            return Err(DistributionError::new(
+                "state_distribution_key_revoked",
+                "the envelope recipient is revoked",
+            ));
+        }
+        super::envelope::normalize_recipient(&envelope.recipient).map_err(|error| {
+            DistributionError::new("state_distribution_key_unavailable", error.detail())
+        })?;
+        Ok(())
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -816,7 +1014,45 @@ impl SlaveDistribution {
         &self,
         manifest: &StateDistributionManifest,
         payload: &StateDistributionPayload,
+        unwrapped: Option<&UnwrappedSigningKey>,
     ) -> Result<(), DistributionError> {
+        if let Some(unwrapped) = unwrapped {
+            let signed =
+                normalize_fingerprint(&manifest.signing_key_fingerprint).map_err(Self::binding)?;
+            if unwrapped.fingerprint != signed {
+                return Err(DistributionError::new(
+                    "state_distribution_identity_mismatch",
+                    "encrypted signing key does not match the distributed signing key",
+                ));
+            }
+            let state: crate::master::coordinator::PersistedMasterState =
+                serde_json::from_str(&payload.state_json).map_err(|error| {
+                    DistributionError::new(
+                        "state_distribution_invalid_payload",
+                        format!("public state projection is not valid: {error}"),
+                    )
+                })?;
+            let Some(recorded) = state.signing_key_pubkey.as_deref() else {
+                return Err(DistributionError::new(
+                    "state_distribution_identity_mismatch",
+                    "distributed state does not record a signing key",
+                ));
+            };
+            let recorded = crate::crypto::parse_public_key(recorded).map_err(|error| {
+                DistributionError::new(
+                    "state_distribution_identity_mismatch",
+                    format!("distributed state records an invalid signing key: {error}"),
+                )
+            })?;
+            if recorded != unwrapped.key.public_key() {
+                return Err(DistributionError::new(
+                    "state_distribution_identity_mismatch",
+                    "distributed state signing key does not match the decrypted key",
+                ));
+            }
+            return Ok(());
+        }
+
         let key_bytes = std::fs::read(self.signing_key_path()).map_err(|error| {
             DistributionError::new(
                 "state_distribution_identity_mismatch",
@@ -875,6 +1111,7 @@ impl SlaveDistribution {
         &self,
         manifest: &StateDistributionManifest,
         state: &crate::master::coordinator::PersistedMasterState,
+        unwrapped: Option<&UnwrappedSigningKey>,
     ) -> Result<(), DistributionError> {
         if state.protocol_version != crate::protocol::PROTOCOL_VERSION
             || state.bundle.protocol_version != crate::protocol::PROTOCOL_VERSION
@@ -923,20 +1160,30 @@ impl SlaveDistribution {
         }
 
         // The bundle hash is the signed-payload hash of the exact config
-        // bundle. Recompute it with the local key (which already matched the
-        // distributed signing key above) rather than trusting the field.
-        let key_bytes = std::fs::read(self.signing_key_path()).map_err(|error| {
-            DistributionError::new(
-                "state_distribution_identity_mismatch",
-                format!("cannot re-read the local signing key: {error}"),
-            )
-        })?;
-        let key = Ed25519SigningKey::from_pkcs8(&key_bytes).map_err(|error| {
-            DistributionError::new(
-                "state_distribution_identity_mismatch",
-                format!("cannot parse the local signing key: {error}"),
-            )
-        })?;
+        // bundle. Recompute it with the distributed key (verified above)
+        // rather than trusting the field. Phase 2 uses the decrypted key;
+        // phase 1 uses the local operator-provisioned key.
+        let key = if let Some(unwrapped) = unwrapped {
+            Ed25519SigningKey::from_pkcs8(unwrapped.key.pkcs8_bytes()).map_err(|error| {
+                DistributionError::new(
+                    "state_distribution_identity_mismatch",
+                    format!("cannot parse the decrypted signing key: {error}"),
+                )
+            })?
+        } else {
+            let key_bytes = std::fs::read(self.signing_key_path()).map_err(|error| {
+                DistributionError::new(
+                    "state_distribution_identity_mismatch",
+                    format!("cannot re-read the local signing key: {error}"),
+                )
+            })?;
+            Ed25519SigningKey::from_pkcs8(&key_bytes).map_err(|error| {
+                DistributionError::new(
+                    "state_distribution_identity_mismatch",
+                    format!("cannot parse the local signing key: {error}"),
+                )
+            })?
+        };
         let push = build_and_sign_push(&state.bundle, &key).map_err(|error| {
             DistributionError::new(
                 "state_distribution_invalid_payload",
@@ -1062,6 +1309,47 @@ impl SlaveDistribution {
         manifest: &StateDistributionManifest,
         metadata: &DistributionMetadata,
     ) -> Result<(), DistributionError> {
+        // A new signing key or an upgrade from phase 1 to phase 2 is a trust
+        // change and requires a strictly higher term/version. Re-wrapping the
+        // same key to a rotated recipient (same key fingerprint) is allowed at
+        // the same term/version.
+        if !metadata.signing_key_fingerprint.trim().is_empty()
+            && !fingerprints_equal(
+                &metadata.signing_key_fingerprint,
+                &manifest.signing_key_fingerprint,
+            )
+            .map_err(Self::binding)?
+        {
+            return Err(DistributionError::new(
+                "state_distribution_forked",
+                format!(
+                    "same term/version ({}, {}) carries a different signing-key fingerprint: a trust change requires a strictly higher term/version",
+                    manifest.term, manifest.version
+                ),
+            ));
+        }
+        if manifest.phase == sito_ha_types::distribution::DISTRIBUTION_PHASE_ENCRYPTED_KEY
+            && metadata.phase == sito_ha_types::distribution::DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS
+        {
+            return Err(DistributionError::new(
+                "state_distribution_forked",
+                format!(
+                    "same term/version ({}, {}) upgrades from public artifacts to an encrypted key: a trust change requires a strictly higher term/version",
+                    manifest.term, manifest.version
+                ),
+            ));
+        }
+        if manifest.phase == sito_ha_types::distribution::DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS
+            && metadata.phase == sito_ha_types::distribution::DISTRIBUTION_PHASE_ENCRYPTED_KEY
+        {
+            return Err(DistributionError::new(
+                "state_distribution_forked",
+                format!(
+                    "same term/version ({}, {}) downgrades from an encrypted key to public artifacts: a trust change requires a strictly higher term/version",
+                    manifest.term, manifest.version
+                ),
+            ));
+        }
         let pairs = [
             ("state hash", &metadata.state_hash, &manifest.state_hash),
             (
@@ -1124,6 +1412,12 @@ impl SlaveDistribution {
         Ok(metadata.distribution_id == manifest.distribution_id
             && metadata.term == manifest.term
             && metadata.version == manifest.version
+            && metadata.phase == manifest.phase
+            && optional_fingerprint_matches(
+                &metadata.signing_key_fingerprint,
+                &manifest.signing_key_fingerprint,
+            )
+            .map_err(Self::binding)?
             && fingerprints_equal(&metadata.bundle_hash, &manifest.bundle_hash)
                 .map_err(Self::binding)?
             && fingerprints_equal(&metadata.state_hash, &manifest.state_hash)
@@ -1168,30 +1462,64 @@ impl SlaveDistribution {
         Ok(())
     }
 
-    fn certificate_backups(&self) -> Result<Vec<(PathBuf, PathBuf, bool)>, DistributionError> {
-        let paths = vec![
+    fn certificate_paths(&self) -> Vec<PathBuf> {
+        vec![
             self.cert_dir().join("master_leaf.pem"),
             self.cert_dir().join("ca.pem"),
             self.cert_dir().join("witness-ca.pem"),
             self.cert_dir().join("pinned-slave-fingerprints.json"),
-        ];
-        let mut backups = Vec::with_capacity(paths.len());
-        for path in paths {
-            if !path.exists() {
-                let backup = backup_path(&path);
-                backups.push((path, backup, false));
-                continue;
-            }
-            let backup = backup_path(&path);
-            if let Err(error) = copy_private(&path, &backup) {
-                for (_, created, _) in &backups {
-                    cleanup_backup(created);
-                }
-                return Err(Self::io(error));
-            }
-            backups.push((path, backup, true));
+        ]
+    }
+
+    fn previous_dir(&self) -> PathBuf {
+        self.data_dir.join("ha_distribution.previous")
+    }
+
+    /// Retains complete post-success backups under a timestamped `0700`
+    /// directory. The live files are already installed; the previous state, key
+    /// and certificate set stay available for the documented operator rollback.
+    fn retain_previous_backups(&self, backups: &[BackupEntry]) {
+        if !backups.iter().any(|backup| backup.created) {
+            return;
         }
-        Ok(backups)
+        let dir =
+            self.previous_dir()
+                .join(format!("{}-{:08x}", now_unix_ms(), rand::random::<u32>()));
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %error,
+                "Failed to create the timestamped distribution backup directory; complete backups were left in place"
+            );
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(error) =
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!(
+                    path = %dir.display(),
+                    error = %error,
+                    "Failed to restrict the distribution backup directory to 0700"
+                );
+            }
+        }
+        for backup in backups.iter().filter(|backup| backup.created) {
+            let Some(name) = backup.backup.file_name() else {
+                continue;
+            };
+            let target = dir.join(name);
+            if let Err(error) = std::fs::rename(&backup.backup, &target) {
+                tracing::warn!(
+                    from = %backup.backup.display(),
+                    to = %target.display(),
+                    error = %error,
+                    "Failed to move a complete backup into the timestamped distribution backup directory"
+                );
+            }
+        }
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -1205,26 +1533,69 @@ impl SlaveDistribution {
 
 struct Verified {
     already_installed: bool,
+    unwrapped: Option<UnwrappedSigningKey>,
 }
 
-fn restore_backup(path: &Path, backup: &Path, existed: bool) {
-    if existed && backup.exists() {
-        if let Err(error) = std::fs::rename(backup, path) {
-            tracing::warn!(path = %path.display(), error = %error, "Failed to restore a distribution backup");
+/// One live artifact and its complete, atomically created backup.
+struct BackupEntry {
+    path: PathBuf,
+    backup: PathBuf,
+    existed: bool,
+    created: bool,
+}
+
+impl BackupEntry {
+    fn new(path: PathBuf) -> Self {
+        let existed = path.exists();
+        let backup = backup_path(&path);
+        Self {
+            path,
+            backup,
+            existed,
+            created: false,
         }
-    } else if !existed
-        && let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = %error, "Failed to remove a partial distribution file");
+    }
+
+    /// Copies the live file to its backup atomically. A failure never exposes a
+    /// partial `.bak` as a restore source.
+    fn capture(&mut self) -> std::io::Result<()> {
+        if !self.existed {
+            return Ok(());
+        }
+        copy_private(&self.path, &self.backup)?;
+        self.created = true;
+        Ok(())
+    }
+
+    /// Restores a completed backup, or removes a newly written file that had no
+    /// previous version. A live file whose backup failed is left untouched.
+    fn restore(&self) {
+        if self.created {
+            if self.backup.exists()
+                && let Err(error) = std::fs::rename(&self.backup, &self.path)
+            {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "Failed to restore a distribution backup"
+                );
+            }
+        } else if !self.existed
+            && let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %error,
+                "Failed to remove a partial distribution file"
+            );
+        }
     }
 }
 
-fn cleanup_backup(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = %error, "Failed to remove a distribution backup");
+fn rollback_backups(backups: &[BackupEntry]) {
+    for entry in backups {
+        entry.restore();
     }
 }
 
@@ -1234,30 +1605,99 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
-    let bytes = std::fs::read(from)?;
-    if let Some(parent) = to.parent() {
+/// Writes the decrypted signing key directly to its final `0600` path.
+///
+/// No named temporary file is used, so plaintext key bytes never exist under a
+/// predictable temp name. A crash mid-write leaves the backup and the durable
+/// pending offer, and the next startup restores the backup before retrying.
+fn write_signing_key_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     #[cfg(unix)]
     {
+        use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        // Reject a symlink and tighten an existing file *before* truncating or
+        // writing: the key is never observable with wider permissions.
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write the signing key through a symlink",
+                ));
+            }
+            if metadata.is_file() {
+                let mut permissions = metadata.permissions();
+                if permissions.mode() & 0o777 != 0o600 {
+                    permissions.set_mode(0o600);
+                    std::fs::set_permissions(path, permissions)?;
+                }
+            }
+        }
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(to)?;
-        file.write_all(&bytes)?;
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_mode(0o600);
+        file.set_permissions(permissions)?;
     }
     #[cfg(not(unix))]
     {
-        let mut file = std::fs::File::create(to)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        std::fs::write(path, bytes)?;
     }
     Ok(())
+}
+
+/// Copies `from` to `to` through a same-directory `0600` temporary and an
+/// atomic rename. A partial copy never becomes a restore source and a failed
+/// copy never truncates an existing complete backup.
+fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(from)?;
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = sibling_temp_path(to);
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, to)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+fn sibling_temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
 }
 
 fn fingerprints_equal(left: &str, right: &str) -> Result<bool, crate::error::HaError> {

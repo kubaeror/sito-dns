@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use crate::error::HaError;
 
 pub use crate::distribution::{
-    CAPABILITY_STATE_DISTRIBUTION, StateDistributionManifest, StateDistributionPayload,
+    CAPABILITY_STATE_DISTRIBUTION, EncryptedKeyEnvelope, StateDistributionManifest,
+    StateDistributionPayload,
 };
 
 /// Current HA wire/state protocol version.
@@ -71,6 +72,10 @@ pub enum AckConflict {
 }
 
 /// High-level protocol messages exchanged over the WebSocket replication channel.
+// Wire messages are short-lived and deserialized at the session boundary;
+// boxing the distribution manifest would complicate every match site for no
+// runtime benefit in this control plane.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum HaMessage {
@@ -198,6 +203,9 @@ pub enum HaMessage {
         manifest: StateDistributionManifest,
         /// Base64 of the canonical serialized [`StateDistributionPayload`].
         payload_b64: String,
+        /// Phase-2 encrypted signing-key envelope; `None` in phase 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<Box<EncryptedKeyEnvelope>>,
     },
 
     /// Candidate acknowledges verification/install of a distribution.
@@ -390,6 +398,7 @@ mod tests {
             payload_hash: "34".repeat(32),
             phase: DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS,
             envelope_id: None,
+            envelope_hash: None,
             created_unix_ms: 1,
             expires_unix_ms: 2,
             signature: "ed25519:00".to_string(),
@@ -397,6 +406,7 @@ mod tests {
         let frame = HaMessage::StateDistribution {
             manifest,
             payload_b64: "cGF5bG9hZA==".to_string(),
+            envelope: None,
         };
         let json = frame.to_json().unwrap();
         assert!(json.contains("\"type\":\"state_distribution\""));

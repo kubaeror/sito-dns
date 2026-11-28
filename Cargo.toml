@@ -38,6 +38,8 @@ clap = { version = "4.6", features = ["derive"] }
 tokio = { version = "1.54", default-features = false, features = ["rt"] }
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 arc-swap = "1.9"
+age = { version = "0.11", default-features = false }
+zeroize = "1.8"
 dashmap = "6.2"
 moka = { version = "0.12", features = ["future"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

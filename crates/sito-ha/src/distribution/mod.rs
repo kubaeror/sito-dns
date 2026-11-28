@@ -6,6 +6,7 @@
 //! part of a payload. Distribution never grants authority: the candidate still
 //! acquires the lease, quiesces and reconciles before publishing.
 
+pub mod envelope;
 pub mod identity;
 pub mod manifest;
 pub mod slave;
@@ -20,6 +21,10 @@ use sito_ha_types::distribution::CAPABILITY_STATE_DISTRIBUTION;
 
 use crate::error::HaError;
 
+pub use envelope::{
+    EnvelopeBinding, UnwrappedSigningKey, is_valid_recipient, normalize_recipient,
+    read_identity_file, recipient_for_identity, seal_signing_key, unwrap_signing_key,
+};
 pub use identity::{
     certificate_ders, verify_leaf_chain_and_san, verify_private_key_pairs_with_leaf,
     verify_witness_ca,
@@ -69,15 +74,16 @@ impl DistributionMode {
         !matches!(self, Self::Manual)
     }
 
-    /// Phase implemented by this build for the mode. Phase 2 is not implemented
-    /// here (T10b); `encrypted_key` still performs phase 1.
+    /// Phase implemented by this build for the mode. `encrypted_key` implements
+    /// phase 2 (phase 1 plus the encrypted signing-key envelope).
     #[must_use]
     pub const fn phase(self) -> u32 {
         match self {
             Self::Manual => 0,
-            Self::PublicArtifacts | Self::EncryptedKey => {
+            Self::PublicArtifacts => {
                 sito_ha_types::distribution::DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS
             }
+            Self::EncryptedKey => sito_ha_types::distribution::DISTRIBUTION_PHASE_ENCRYPTED_KEY,
         }
     }
 
@@ -105,6 +111,10 @@ pub struct MasterDistribution {
     pub candidate_node_id: String,
     /// Authorized candidate client-certificate fingerprint (bare hex).
     pub candidate_fingerprint: String,
+    /// Phase-2 age/X25519 recipient for the candidate.
+    pub distribution_recipient: Option<String>,
+    /// Revoked phase-2 recipients.
+    pub revoked_recipients: Vec<String>,
     /// Public certificate bundle sent to a candidate.
     pub certificates: CertificateMaterial,
 }
@@ -164,12 +174,53 @@ impl MasterDistribution {
             ha_config.promotion.witness.ca.as_deref(),
             &ha_config.pinned_slave_fingerprints,
         )?;
+
+        let revoked_recipients = ha_config
+            .promotion
+            .revoked_distribution_recipients
+            .iter()
+            .map(|recipient| {
+                envelope::normalize_recipient(recipient).map_err(|error| HaError::Validation {
+                    field: "ha.promotion.revoked_distribution_recipients".to_string(),
+                    reason: error.to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let distribution_recipient = if mode == DistributionMode::EncryptedKey {
+            // A promoted candidate may not be configured as a future master
+            // distributor. Master-role startup validation still requires the
+            // recipient when this node is a master; here a missing recipient
+            // simply means "this node cannot distribute", not a promotion
+            // failure.
+            let Some(recipient) = ha_config.promotion.distribution_recipient.as_deref() else {
+                return Ok(None);
+            };
+            let recipient =
+                envelope::normalize_recipient(recipient).map_err(|error| HaError::Validation {
+                    field: "ha.promotion.distribution_recipient".to_string(),
+                    reason: error.to_string(),
+                })?;
+            if revoked_recipients
+                .iter()
+                .any(|revoked| revoked == &recipient)
+            {
+                return Err(HaError::Validation {
+                    field: "ha.promotion.distribution_recipient".to_string(),
+                    reason: "the configured candidate recipient is revoked".to_string(),
+                });
+            }
+            Some(recipient)
+        } else {
+            None
+        };
         Ok(Some(Self {
             mode,
             cluster_id,
             node_id,
             candidate_node_id,
             candidate_fingerprint,
+            distribution_recipient,
+            revoked_recipients,
             certificates,
         }))
     }
@@ -230,6 +281,10 @@ pub struct SlaveDistributionConfig {
     pub configured_ca: Option<PathBuf>,
     /// Local witness CA file, for fingerprint comparison when enabled.
     pub witness_ca: Option<PathBuf>,
+    /// Phase-2 age/X25519 identity file (absolute, mode `0600`).
+    pub distribution_identity_file: Option<PathBuf>,
+    /// Revoked phase-2 recipients; this candidate refuses its own if listed.
+    pub revoked_recipients: Vec<String>,
     /// Stable replication endpoint name (SAN) derived from `ha.master_url`.
     pub server_name: Option<String>,
 }

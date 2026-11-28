@@ -1319,8 +1319,8 @@ Operating notes:
   peer path and keeps the manual procedure. A rejected pending install blocks
   lease acquisition until the operator fixes it or the process restarts.
 - The candidate never publishes as a side effect of receiving a distribution.
-- Phase 2 (`encrypted_key`) adds the encrypted signing-key envelope in a
-  follow-up; until then it behaves as phase 1. A candidate that still lacks the
+- Phase 2 (`state_distribution = "encrypted_key"`) adds the encrypted
+  signing-key envelope described in §10. A candidate that still lacks the
   private signing key, the TLS private key or a matching TLS certificate is
   refused with `state_distribution_identity_mismatch` and stays read-only.
 
@@ -1329,3 +1329,166 @@ Inspect the result with the normal promotion status
 (`sito_ha_state_distribution_*`). A rejected offer logs only ids, term/version
 and a stable reason; payload bytes and certificate private material are never
 logged.
+
+## 10. Automatic encrypted signing-key distribution (phase 2)
+
+`ha.promotion.state_distribution = "encrypted_key"` enables phase 1 **and**
+phase 2: the master sends the candidate an age/X25519 encrypted envelope that
+contains the Ed25519 signing key (`ha_signing.key`, PKCS#8). The envelope is
+bound to the signed manifest (`distribution_id`, `term`, `version`, bundle hash
+and signing-key fingerprint). The candidate decrypts it in memory, verifies the
+key/fingerprint against the distributed state, and writes the key `0600` at its
+pre-acquisition install barrier. Plaintext key bytes are never sent over the
+wire, staged in `ha_distribution.pending.json`, logged, or exposed in metrics
+or status.
+
+Phase 2 is the step that makes the candidate a **master-equivalent trust
+domain**. A compromised candidate host or candidate recipient key can read the
+master signing key. Opt in only when the operational benefit (unattended
+failover) outweighs that blast radius.
+
+### 10.1 One-time setup
+
+On the **candidate**, generate the age identity as the service user:
+
+```bash
+age-keygen -o /etc/sito/ha_age_identity      # creates the file mode 0600
+chmod 0600 /etc/sito/ha_age_identity
+# age-keygen prints the public recipient: age1...
+```
+
+`age-keygen` writes `# created:`/`# public key:` header comments; the candidate
+skips comment and blank lines, so the file works unmodified. Keep the identity
+file on the candidate; never copy the private identity to the master. The
+master never needs it.
+
+On the **master**, add the candidate's public recipient and keep phase 1
+settings:
+
+```toml
+[ha.promotion]
+enabled = true
+candidate = false
+cluster_id = "home-dns"
+node_id = "sito-node-a"
+candidate_node_id = "sito-node-b"
+candidate_fingerprint = "blake3:<candidate-client-cert-fingerprint>"
+state_distribution = "encrypted_key"
+distribution_recipient = "age1..."     # the candidate's public recipient
+```
+
+On the **candidate**:
+
+```toml
+[ha.promotion]
+enabled = true
+candidate = true
+cluster_id = "home-dns"
+node_id = "sito-node-b"
+candidate_node_id = "sito-node-b"
+candidate_fingerprint = "blake3:<candidate-client-cert-fingerprint>"
+state_distribution = "encrypted_key"
+distribution_identity_file = "/etc/sito/ha_age_identity"
+```
+
+Restart both nodes; `[ha.promotion]` is startup/restart-only. `check-config`
+validates the recipient shape and that the candidate names an absolute identity
+file. The identity file's mode is checked when it is used (owner-only, `0600` or
+stricter).
+
+### 10.2 What the candidate verifies before installing
+
+- the manifest Ed25519 signature with the pinned `ha.master_pubkey`, the
+  cluster/node binding and expiry;
+- the canonical envelope hash against `manifest.envelope_hash` and the
+  envelope id against `manifest.envelope_id`;
+- envelope `distribution_id`/`cluster_id`/`node_id`/`term`/`version` and
+  signing-key fingerprint against the signed manifest;
+- that the envelope recipient matches the local identity and is not in
+  `revoked_distribution_recipients`; a missing, wrong, unreadable or revoked
+  identity is `state_distribution_key_unavailable`,
+  `state_distribution_key_recipient_mismatch` or
+  `state_distribution_key_revoked`, the node stays read-only and no key is
+  written;
+- age authenticated decryption (`state_distribution_key_unwrap_failed` on
+  tamper/wrong key), then the inner contents against the outer envelope;
+- the decrypted Ed25519 public key against the manifest fingerprint, the
+  distributed `ha_state.toml` `signing_key_pubkey`, and a rebuilt bundle hash;
+- the usual phase-1 state/certificate, watermark, replay and fork checks.
+
+The master refuses to build an envelope to a recipient listed as revoked. A
+phase-1 offer is still accepted by an `encrypted_key` candidate only when it
+already has a matching operator-provisioned signing key. Adding the private key
+at the same term/version is a trust change and is rejected
+(`state_distribution_forked`); it requires a strictly higher term/version.
+
+### 10.3 Rotation and revocation
+
+Envelope/recipient rotation (same signing key):
+
+1. `age-keygen -o /etc/sito/ha_age_identity.new` on the candidate.
+2. Point the candidate's `distribution_identity_file` at the new file (or
+   replace the file's contents) and restart the candidate.
+3. Set the master's `distribution_recipient` to the new public recipient and
+   restart the master.
+4. The candidate installs the new envelope. The old envelope is no longer
+   decryptable with the new identity and is rejected.
+
+Signing-key rotation (new Ed25519 key) follows §8 and requires a strictly
+higher term/version; the new envelope carries the new key fingerprint and the
+state must name the same public key. Never replace a key or CA at the same
+term/version.
+
+Revocation:
+
+1. Generate a replacement candidate key pair and update the candidate and master
+   as above.
+2. Add the retired recipient to `revoked_distribution_recipients` on both nodes
+   and restart.
+3. A candidate that still holds only a revoked identity fails closed
+   (`state_distribution_key_revoked`) and remains read-only. There is no
+   "use the old key anyway" fallback.
+
+### 10.4 Rollback and failure recovery
+
+An install is transactional: before any live write the candidate backs up
+`ha_state.toml`, `ha_signing.key`, the distribution metadata and the staged
+certificate set with the `.distribution.bak` suffix. Each backup is written to a
+`0600` same-directory temporary and atomically renamed, so a failed copy never
+truncates a live key or leaves a partial backup. If any write fails, only
+completed backups are restored, the pending offer is consumed, and the candidate
+stays read-only. A cold restart also restores complete `.distribution.bak` files
+before re-verifying a surviving pending offer.
+
+After a **successful** install the complete backups are moved to
+`<data_dir>/ha_distribution.previous/<timestamp>-<nonce>/` (directory mode
+`0700`, files `0600`). That timestamped directory is the supported rollback
+source for the previous state, signing key and certificate set; it is never
+loaded automatically. Keep it on local durable storage and protect it as
+sensitive material.
+
+Rollback after a successful rotation is an operator action: stop the candidate,
+restore the desired files from the timestamped directory, and use the
+witness/term decision from §2 (or `sito ha lease-admin set` in §8). Do not
+hand-edit a term or drive the witness below the current published baseline; a
+candidate that fails unwrap or identity verification stays read-only rather
+than publishing with a stale key. Inspect the result through
+`GET /api/v2/ha/status` and the `sito_ha_state_distribution_*` metrics.
+
+### 10.5 Security caveats
+
+- Treat the candidate as a master-equivalent trust domain. Its host compromise
+  exposes the signing key, exactly as master compromise does.
+- Keep the candidate identity file `0600`, owned by the service user, on local
+  durable storage. Do not put it in a world-readable backup or a config
+  repository.
+- The envelope is ciphertext at rest and in transit (inside the existing mTLS
+  WebSocket). There is no plaintext fallback and no downgrade path from
+  `encrypted_key` to phase 1 for a candidate without the key.
+- Audit/metrics never include key material: look for
+  `ha.state_distribution.key_unwrapped`,
+  `ha.state_distribution.key_unwrap_failed`,
+  `sito_ha_state_distribution_key_unwrap_failures_total` and the bounded
+  rejection-reason labels.
+- Phase 2 does **not** distribute the master TLS private key. That remains an
+  operator-provisioned file; keep the phase-1 certificate staging procedure.

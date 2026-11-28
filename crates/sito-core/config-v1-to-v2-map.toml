@@ -755,6 +755,26 @@ path = "ha.promotion.state_distribution"
 status = "kept"
 
 [[field]]
+path = "ha.promotion.candidate_node_id"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.candidate_fingerprint"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.distribution_recipient"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.distribution_identity_file"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.revoked_distribution_recipients"
+status = "kept"
+
+[[field]]
 path = "ha.promotion.lease_ttl_secs"
 status = "kept"
 

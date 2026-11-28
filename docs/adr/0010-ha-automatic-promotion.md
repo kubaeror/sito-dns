@@ -245,11 +245,10 @@ The decision is:
    publishes. An old master that has lost or been fenced from the lease must
    stop distributing. There is no "publish before lease" path.
 
-This update is a design decision, not a claim that distribution code already
-exists. Until the follow-up implementation lands, `state_distribution =
-"manual"` is the production behavior and the manual procedure above remains the
-shipped path. The tests and metrics below are requirements for that
-implementation, not evidence of delivered behavior.
+This update is a design decision; phase 1 (public state/certificates) and phase 2
+(encrypted signing-key envelope) are delivered in 2.0.0. `state_distribution =
+"manual"` remains the default and the shipped path for clusters that do not opt
+in. The tests and metrics below are the requirements implemented by that work.
 
 ### Configuration
 
@@ -330,6 +329,11 @@ by phase 2); distribution only removes the state/public-certificate copy step.
 
 ### Phase 2: encrypted signing-key envelope
 
+*Implementation status (2.0.0): delivered as `state_distribution =
+"encrypted_key"` using the age/X25519 baseline; see the HA runbook §10. A
+KMS-backed wrapper remains a documented alternative and is not implemented in
+this release.*
+
 Phase 2 is optional and is selected with
 `state_distribution = "encrypted_key"`, only after the operator has provisioned
 a recipient key for the candidate. It adds the master signing key to the
@@ -361,12 +365,12 @@ distribution payload inside an encrypted envelope:
   signing key itself may also be rotated by a normal master-key rotation; the
   distribution manifest must carry the new public key/fingerprint and a higher
   term/version, never a same-version replacement.
-- **Rollback.** Keep the previous encrypted envelope and the previous
-  `ha_state.toml`/certificate set as a `0600` backup with a timestamp. A
-  rollback restores the backup only together with a state/term decision from
-  the witness; it never restores key material below the current published
-  baseline. The runbook documents the restore order and the
-  `sito ha distribution status` check.
+- **Rollback.** Keep the previous state, signing key and certificate set as a
+  timestamped `0600`/`0700` backup under
+  `<data_dir>/ha_distribution.previous/`. A rollback restores the backup only
+  together with a state/term decision from the witness; it never restores key
+  material below the current published baseline. The runbook documents the
+  restore order and the `GET /api/v2/ha/status` check.
 
 ### Threat model
 

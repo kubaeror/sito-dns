@@ -976,6 +976,11 @@ renew_interval_secs = 10
 require_manual_confirmation = false
 reconcile_window_secs = 10
 
+# Phase 2 (state_distribution = "encrypted_key") only:
+# distribution_recipient = "age1..."            # master: candidate age recipient
+# distribution_identity_file = "/etc/sito/ha_age_identity"  # candidate: 0600 identity
+# revoked_distribution_recipients = []          # retired/compromised recipients
+
 [ha.promotion.witness]
 url = "https://witness.lan:8954"
 ca = "/etc/sito/certs/witness-ca.crt"
@@ -993,7 +998,10 @@ token_file = "/etc/sito/witness.token"  # 0600, one shared cluster token
 | `promotion.cluster_id` | string | `None` | Stable cluster identifier, 1–64 characters from `[A-Za-z0-9._-]`; must match the witness. Required when enabled. |
 | `promotion.node_id` | string | `None` | Stable per-node identifier, 1–64 characters from `[A-Za-z0-9._-]`; unique per node. Required when enabled. |
 | `promotion.backend` | string | `"witness"` | Lease backend. Only `"witness"` is supported in 2.0; any other value is rejected as `unsupported_lease_backend` even when disabled. |
-| `promotion.state_distribution` | string | `"manual"` | Automatic public state/certificate distribution over the authenticated replication channel. `"manual"` keeps the operator copy procedure. `"public_artifacts"` enables phase 1: a signed `ha_state.toml` projection plus public certificate/CA material; the private signing key and TLS private key remain operator-provisioned. `"encrypted_key"` selects phase 1 plus the reserved phase-2 encrypted signing-key envelope (not implemented in 2.0.0). Any other value is a validation error naming the key, even when promotion is disabled. Distribution is inert unless `ha.promotion.enabled = true` and this node is the candidate. |
+| `promotion.state_distribution` | string | `"manual"` | Automatic state/certificate/key distribution over the authenticated replication channel. `"manual"` keeps the operator copy procedure. `"public_artifacts"` enables phase 1: a signed `ha_state.toml` projection plus public certificate/CA material; the private signing key and TLS private key remain operator-provisioned. `"encrypted_key"` enables phase 1 plus the phase-2 encrypted Ed25519 signing-key envelope, addressed to the candidate's age/X25519 recipient. Any other value is a validation error naming the key, even when promotion is disabled. Distribution is inert unless `ha.promotion.enabled = true` and this node is the candidate. |
+| `promotion.distribution_recipient` | string | `None` | Phase-2 age/X25519 public recipient (`age1...`) of the candidate. Required on a **master** when `state_distribution = "encrypted_key"` and `candidate_node_id` names a different node; the master encrypts `ha_signing.key` to exactly this recipient. Provisioned by the operator, never generated silently. It must not be listed as revoked. A promoted candidate validating transiently as a master does not need it when its own `node_id` is the candidate. |
+| `promotion.distribution_identity_file` | string (path) | `None` | Absolute path to the candidate's age/X25519 identity file (`AGE-SECRET-KEY-1...`, mode `0600`). Required on the **candidate** when `state_distribution = "encrypted_key"`. The candidate decrypts the envelope in memory; a missing, wrong, unreadable or revoked identity fails closed and the node stays read-only. |
+| `promotion.revoked_distribution_recipients` | array of strings | `[]` | Revoked phase-2 age recipients (`age1...`). The master refuses to build an envelope to any of them, and the candidate fails closed (`state_distribution_key_revoked`) if its own recipient is listed. Use for key compromise/retirement; rotate the candidate key pair before re-enabling distribution. |
 | `promotion.lease_ttl_secs` | integer | `30` | Witness-side lease lifetime, 5–300 seconds and at least `3 * renew_interval_secs`. |
 | `promotion.renew_interval_secs` | integer | `10` | Lease renewal period, 1–`lease_ttl_secs / 3` seconds. |
 | `promotion.heartbeat_timeout_secs` | integer | — | Candidate wait before inspecting or acquiring the lease. Omitted derives `max(45, 3 * ha.ping_interval_secs)`; an explicit value must be at least `3 * ha.ping_interval_secs` and at least 1. There is no upper bound. |

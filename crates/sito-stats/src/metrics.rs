@@ -418,6 +418,7 @@ pub struct MetricsRegistry {
     ha_state_distribution_last_success_seconds: Arc<AtomicU64>,
     ha_state_distribution_rejections: Arc<Mutex<BTreeMap<String, u64>>>,
     ha_state_distribution_capability_missing: Arc<AtomicU64>,
+    ha_state_distribution_key_unwrap_failures: Arc<AtomicU64>,
     querylog_dropped: Arc<AtomicU64>,
     stats_retention_last_success_seconds: Arc<AtomicU64>,
     stats_retention_last_failure_seconds: Arc<AtomicU64>,
@@ -530,6 +531,7 @@ impl MetricsRegistry {
             ha_state_distribution_last_success_seconds: Arc::new(AtomicU64::new(0)),
             ha_state_distribution_rejections: Arc::new(Mutex::new(BTreeMap::new())),
             ha_state_distribution_capability_missing: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_key_unwrap_failures: Arc::new(AtomicU64::new(0)),
             querylog_dropped: Arc::new(AtomicU64::new(0)),
             stats_retention_last_success_seconds: Arc::new(AtomicU64::new(0)),
             stats_retention_last_failure_seconds: Arc::new(AtomicU64::new(0)),
@@ -958,6 +960,13 @@ impl MetricsRegistry {
     /// Counts a peer that lacked `ha_state_distribution_v1`.
     pub fn inc_ha_state_distribution_capability_missing(&self) {
         self.ha_state_distribution_capability_missing
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a failed phase-2 signing-key unwrap (missing, wrong, revoked or
+    /// tampered recipient key). Never records key material.
+    pub fn inc_ha_state_distribution_key_unwrap_failure(&self) {
+        self.ha_state_distribution_key_unwrap_failures
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -2239,6 +2248,15 @@ impl MetricsRegistry {
             }
         }
 
+        out.push_str("# HELP sito_ha_state_distribution_key_unwrap_failures_total Phase-2 signing-key unwrap failures (missing, wrong, revoked or tampered recipient key)\n");
+        out.push_str("# TYPE sito_ha_state_distribution_key_unwrap_failures_total counter\n");
+        let _ = writeln!(
+            out,
+            "sito_ha_state_distribution_key_unwrap_failures_total {}",
+            self.ha_state_distribution_key_unwrap_failures
+                .load(Ordering::Relaxed)
+        );
+
         out.push_str("# HELP sito_ha_state_distribution_capability_missing_total Peers that did not advertise ha_state_distribution_v1\n");
         out.push_str("# TYPE sito_ha_state_distribution_capability_missing_total counter\n");
         let _ = writeln!(
@@ -3057,6 +3075,7 @@ sito_build_info{version="1.0.0",commit="abc1234"} 1
         reg.set_ha_state_distribution_last_success_seconds(1_760_000_000);
         reg.inc_ha_state_distribution_rejection("state_distribution_forked");
         reg.inc_ha_state_distribution_capability_missing();
+        reg.inc_ha_state_distribution_key_unwrap_failure();
         let rendered = reg.render_prometheus();
         assert!(rendered.contains("sito_ha_state_distribution_enabled 1"));
         assert!(rendered.contains(r#"sito_ha_state_distribution_requests_total{result="sent"} 1"#));
@@ -3067,6 +3086,7 @@ sito_build_info{version="1.0.0",commit="abc1234"} 1
             rendered.contains("sito_ha_state_distribution_bytes_total{direction=\"sent\"} 123")
         );
         assert!(rendered.contains("sito_ha_state_distribution_capability_missing_total 1"));
+        assert!(rendered.contains("sito_ha_state_distribution_key_unwrap_failures_total 1"));
         for forbidden in [
             "PRIVATE KEY",
             "ed25519:",

@@ -128,7 +128,8 @@ pub(super) fn init_ha(
             Some(distribution) => {
                 info!(
                     mode = distribution_mode.as_str(),
-                    "Automatic public state/certificate distribution is enabled on this master"
+                    phase = distribution.phase(),
+                    "Automatic signed state distribution is enabled on this master"
                 );
                 coordinator.with_distribution(Some(Arc::new(distribution)))
             }
@@ -344,6 +345,14 @@ pub(super) fn init_ha(
                         configured_key: ha_config.key.clone(),
                         configured_ca: ha_config.ca.clone(),
                         witness_ca: ha_config.promotion.witness.ca.clone(),
+                        distribution_identity_file: ha_config
+                            .promotion
+                            .distribution_identity_file
+                            .clone(),
+                        revoked_recipients: ha_config
+                            .promotion
+                            .revoked_distribution_recipients
+                            .clone(),
                         server_name: ha_config
                             .master_url
                             .as_deref()
@@ -354,7 +363,8 @@ pub(super) fn init_ha(
                     })?;
                 info!(
                     mode = distribution_mode.as_str(),
-                    "Automatic public state/certificate distribution is enabled on this candidate"
+                    phase = distribution_mode.phase(),
+                    "Automatic signed state distribution is enabled on this candidate"
                 );
                 tracker.with_distribution(Arc::new(distribution))
             } else {
