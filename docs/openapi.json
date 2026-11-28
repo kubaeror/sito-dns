@@ -6221,6 +6221,43 @@
           }
         }
       },
+      "PerDomainUpstreamDto": {
+        "type": "object",
+        "description": "One per-domain upstream routing rule.",
+        "required": [
+          "domains",
+          "servers"
+        ],
+        "properties": {
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Domain suffixes routed by this rule. At least one non-empty entry is\nrequired; values are normalized as domains by core validation."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Upstream targets for the matching domains (same syntax and SSRF rules\nas the global `servers` list)."
+          },
+          "weights": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            },
+            "description": "Optional weights index-aligned with `servers`, each in `1..=100`.\n\n`None` (or an omitted field) means the default weight `1` for every\nserver, unless an update keeps the same domains and servers at the same\nindex, in which case the stored weights are preserved. An explicit `[]`\nclears the stored list. A non-empty list must contain exactly one value\nper server; `0` is rejected instead of silently disabling a server."
+          }
+        }
+      },
       "ProblemDetails": {
         "type": "object",
         "description": "RFC 7807 Problem Details response object.",
@@ -7260,6 +7297,16 @@
             "items": {
               "type": "string"
             }
+          },
+          "per_domain": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PerDomainUpstreamDto"
+            },
+            "description": "Per-domain routing rules.\n\n`None` on update preserves the stored rules (so older clients and\npartial updates do not delete them). `Some([])` explicitly clears every\nrule. A present list replaces the whole rule set 1:1, so rules are not\nsilently merged or dropped. Per-rule `weights` use the same bounds and\nindex alignment rules as the global list."
           },
           "pool_size": {
             "type": "integer",

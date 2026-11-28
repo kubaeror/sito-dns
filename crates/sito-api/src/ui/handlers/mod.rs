@@ -40,9 +40,10 @@ use crate::ui::templates::{
     AccountTemplate, BlockedServiceViewItem, CatalogServiceGroupViewItem, CatalogServiceViewItem,
     ClientDiscoveryViewItem, ClientGroupServicesViewItem, ClientViewItem, ClientsTemplate,
     DashboardStatsPartialTemplate, DashboardTemplate, FilteringTemplate, HtmlTemplate,
-    LoginTemplate, QueryLogRowItem, QueryLogRowsPartialTemplate, QueryLogTemplate, RewriteViewItem,
-    RewritesTemplate, SettingsTemplate, SystemTemplate, TokenViewItem, TotpSetupView,
-    UpstreamViewItem, UpstreamsTemplate, UserViewItem, UsersTemplate, WizardTemplate,
+    LoginTemplate, PerDomainUpstreamViewItem, QueryLogRowItem, QueryLogRowsPartialTemplate,
+    QueryLogTemplate, RewriteViewItem, RewritesTemplate, SettingsTemplate, SystemTemplate,
+    TokenViewItem, TotpSetupView, UpstreamViewItem, UpstreamsTemplate, UserViewItem, UsersTemplate,
+    WizardTemplate,
 };
 use sito_core::FilterEngine;
 use sito_core::config::{BlockingMode, Config, FilterListConfig, UpstreamStrategy};

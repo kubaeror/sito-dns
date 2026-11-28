@@ -2,14 +2,15 @@
 
 use axum::Json;
 use axum::extract::{Extension, State};
-use sito_core::config::{UpstreamConfig, UpstreamStrategy};
+use sito_core::config::{PerDomainUpstream, UpstreamConfig, UpstreamStrategy};
 use std::sync::Arc;
 
 use crate::auth::rbac::RequireOperator;
 use crate::config_apply::{ApplyHooks, FilterApply, apply_and_persist_config_locked};
 use crate::error::ProblemDetails;
 use crate::models::{
-    UpstreamConfigDto, UpstreamTestItem, UpstreamTestRequest, UpstreamTestResponse,
+    PerDomainUpstreamDto, UpstreamConfigDto, UpstreamTestItem, UpstreamTestRequest,
+    UpstreamTestResponse,
 };
 use crate::state::ServerContext;
 
@@ -44,6 +45,17 @@ pub async fn get_upstream_config(
         .map(std::string::ToString::to_string)
         .collect();
 
+    let per_domain = (!up.per_domain.is_empty()).then(|| {
+        up.per_domain
+            .iter()
+            .map(|rule| PerDomainUpstreamDto {
+                domains: rule.domains.clone(),
+                servers: rule.servers.clone(),
+                weights: (!rule.weights.is_empty()).then(|| rule.weights.clone()),
+            })
+            .collect()
+    });
+
     Json(UpstreamConfigDto {
         servers: up.servers.clone(),
         bootstrap: bootstrap_strs,
@@ -54,6 +66,9 @@ pub async fn get_upstream_config(
         // Omit the field when the config is unweighted so the response keeps
         // its pre-F1 shape for default deployments.
         weights: (!up.weights.is_empty()).then(|| up.weights.clone()),
+        // Same rule for per-domain rules: omitting an empty list keeps the
+        // response shape of unconfigured deployments stable.
+        per_domain,
     })
 }
 
@@ -104,6 +119,33 @@ pub async fn update_upstream_config(
         .weights
         .clone()
         .unwrap_or_else(|| new_config.upstream.weights.clone());
+    // Same legacy contract for per-domain rules: omitting the field preserves
+    // the stored list, while `[]` clears it. Within a submitted rule an
+    // omitted `weights` preserves the stored weights when the rule at the same
+    // index still has the same domains and servers; otherwise it is
+    // unweighted. An explicit `[]` always clears that rule's weights.
+    let existing_per_domain = new_config.upstream.per_domain.clone();
+    let per_domain = dto.per_domain.as_ref().map_or_else(
+        || existing_per_domain.clone(),
+        |rules| {
+            rules
+                .iter()
+                .enumerate()
+                .map(|(index, rule)| PerDomainUpstream {
+                    domains: rule.domains.clone(),
+                    servers: rule.servers.clone(),
+                    weights: rule.weights.clone().unwrap_or_else(|| {
+                        existing_per_domain
+                            .get(index)
+                            .filter(|existing| {
+                                existing.domains == rule.domains && existing.servers == rule.servers
+                            })
+                            .map_or_else(Vec::new, |existing| existing.weights.clone())
+                    }),
+                })
+                .collect()
+        },
+    );
     new_config.upstream = UpstreamConfig {
         servers: dto.servers.clone(),
         bootstrap: bootstrap_ips,
@@ -113,7 +155,7 @@ pub async fn update_upstream_config(
         pool_size: dto.pool_size,
         allow_private_targets: new_config.upstream.allow_private_targets,
         ecs: new_config.upstream.ecs,
-        per_domain: new_config.upstream.per_domain,
+        per_domain,
         weights,
     };
 
@@ -320,6 +362,7 @@ mod tests {
             probe_domain: "cloudflare.com".to_string(),
             pool_size: 4,
             weights: Some(vec![3]),
+            per_domain: None,
         };
 
         let res = update_upstream_config(
@@ -347,6 +390,7 @@ mod tests {
             probe_domain: "example.com".to_string(),
             pool_size: 2,
             weights: Some(vec![1]),
+            per_domain: None,
         };
 
         let bad_res = update_upstream_config(
@@ -370,6 +414,7 @@ mod tests {
             probe_domain: "cloudflare.com".to_string(),
             pool_size: 4,
             weights: Some(vec![0]),
+            per_domain: None,
         };
         let error = update_upstream_config(
             operator.clone(),
@@ -396,6 +441,7 @@ mod tests {
             probe_domain: "cloudflare.com".to_string(),
             pool_size: 4,
             weights: Some(vec![1]),
+            per_domain: None,
         };
         let error = update_upstream_config(
             operator,
@@ -464,6 +510,7 @@ mod tests {
             probe_domain: "example.com".to_string(),
             pool_size: 2,
             weights: Some(vec![5, 2]),
+            per_domain: None,
         };
         let _ = update_upstream_config(
             operator.clone(),
@@ -511,6 +558,7 @@ mod tests {
             probe_domain: "example.com".to_string(),
             pool_size: 2,
             weights: Some(Vec::new()),
+            per_domain: None,
         };
         let _ = update_upstream_config(
             operator,
@@ -521,5 +569,300 @@ mod tests {
         .await
         .expect("an explicit empty list must clear weights");
         assert_eq!(ctx.config.load().upstream.weights, Vec::<u32>::new());
+    }
+
+    /// WP-F: per-domain rules round-trip through the DTO, an omitted field
+    /// preserves the stored rules (legacy PUT), and `[]` clears them.
+    #[tokio::test]
+    async fn test_upstream_per_domain_api_round_trip_and_legacy_semantics() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito_upstream_per_domain_api_{}",
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let ctx = mock_context(&temp_dir).await;
+        let operator = RequireOperator(AuthUser {
+            username: "operator".to_string(),
+            role: Role::Operator,
+            token_id: None,
+            owner: None,
+        });
+
+        let payload: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
+            "servers": ["1.1.1.1:53"],
+            "bootstrap": ["9.9.9.9"],
+            "strategy": "load_balance",
+            "timeout_ms": 3000,
+            "probe_domain": "example.com",
+            "pool_size": 2,
+            "per_domain": [
+                {
+                    "domains": ["lan", "168.192.in-addr.arpa"],
+                    "servers": ["192.168.1.1:53", "192.168.1.2:53"],
+                    "weights": [4, 1]
+                },
+                {
+                    "domains": ["corp.example"],
+                    "servers": ["10.0.0.53:53"]
+                }
+            ]
+        }))
+        .expect("per-domain payload parses");
+        let _ = update_upstream_config(
+            operator.clone(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(payload),
+        )
+        .await
+        .expect("per-domain rules must apply");
+
+        let stored = ctx.config.load().upstream.per_domain.clone();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].weights, vec![4, 1]);
+        assert_eq!(stored[1].weights, Vec::<u32>::new());
+
+        let current = get_upstream_config(operator.clone(), State(ctx.clone())).await;
+        let rules = current.0.per_domain.expect("rules rendered");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].weights, Some(vec![4, 1]));
+        assert_eq!(rules[1].weights, None, "unweighted rules omit weights");
+
+        // A rule that omits `weights` but keeps the same domains and servers
+        // at the same index preserves the stored list.
+        let preserved: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
+            "servers": ["1.1.1.1:53"],
+            "bootstrap": ["9.9.9.9"],
+            "strategy": "load_balance",
+            "timeout_ms": 3000,
+            "probe_domain": "example.com",
+            "pool_size": 2,
+            "per_domain": [
+                {
+                    "domains": ["lan", "168.192.in-addr.arpa"],
+                    "servers": ["192.168.1.1:53", "192.168.1.2:53"]
+                },
+                {
+                    "domains": ["corp.example"],
+                    "servers": ["10.0.0.53:53"]
+                }
+            ]
+        }))
+        .expect("payload without rule weights");
+        let _ = update_upstream_config(
+            operator.clone(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(preserved),
+        )
+        .await
+        .expect("omitted rule weights must apply");
+        assert_eq!(
+            ctx.config.load().upstream.per_domain[0].weights,
+            vec![4, 1],
+            "unchanged rules keep their stored weights"
+        );
+
+        // Changing the rule (different servers) without weights drops the old
+        // alignment instead of applying it to the new server list.
+        let changed: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
+            "servers": ["1.1.1.1:53"],
+            "bootstrap": ["9.9.9.9"],
+            "strategy": "load_balance",
+            "timeout_ms": 3000,
+            "probe_domain": "example.com",
+            "pool_size": 2,
+            "per_domain": [{
+                "domains": ["lan"],
+                "servers": ["192.168.1.1:53"]
+            }]
+        }))
+        .expect("changed rule payload");
+        let _ = update_upstream_config(
+            operator.clone(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(changed),
+        )
+        .await
+        .expect("changed rule applies");
+        assert!(
+            ctx.config.load().upstream.per_domain[0].weights.is_empty(),
+            "a changed server list must not inherit stale weights"
+        );
+
+        // Restore the two-rule fixture for the legacy-preservation check.
+        let fixture: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
+            "servers": ["1.1.1.1:53"],
+            "bootstrap": ["9.9.9.9"],
+            "strategy": "load_balance",
+            "timeout_ms": 3000,
+            "probe_domain": "example.com",
+            "pool_size": 2,
+            "per_domain": [
+                {
+                    "domains": ["lan", "168.192.in-addr.arpa"],
+                    "servers": ["192.168.1.1:53", "192.168.1.2:53"],
+                    "weights": [4, 1]
+                },
+                {
+                    "domains": ["corp.example"],
+                    "servers": ["10.0.0.53:53"]
+                }
+            ]
+        }))
+        .expect("fixture payload");
+        let _ = update_upstream_config(
+            operator.clone(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(fixture),
+        )
+        .await
+        .expect("fixture applies");
+        let stored = ctx.config.load().upstream.per_domain.clone();
+
+        // Legacy client: no `per_domain` key at all preserves the stored rules.
+        let legacy: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
+            "servers": ["1.1.1.1:53"],
+            "bootstrap": ["9.9.9.9"],
+            "strategy": "load_balance",
+            "timeout_ms": 3000,
+            "probe_domain": "example.com",
+            "pool_size": 2
+        }))
+        .expect("legacy payload without per_domain");
+        assert!(legacy.per_domain.is_none());
+        let _ = update_upstream_config(
+            operator.clone(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(legacy),
+        )
+        .await
+        .expect("legacy payload must preserve rules");
+        assert_eq!(ctx.config.load().upstream.per_domain, stored);
+
+        // Explicit [] clears every rule.
+        let cleared: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
+            "servers": ["1.1.1.1:53"],
+            "bootstrap": ["9.9.9.9"],
+            "strategy": "load_balance",
+            "timeout_ms": 3000,
+            "probe_domain": "example.com",
+            "pool_size": 2,
+            "per_domain": []
+        }))
+        .expect("empty per_domain payload");
+        let _ = update_upstream_config(
+            operator.clone(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(cleared),
+        )
+        .await
+        .expect("explicit empty list must clear rules");
+        assert_eq!(
+            ctx.config.load().upstream.per_domain,
+            Vec::<sito_core::config::PerDomainUpstream>::new()
+        );
+        let current = get_upstream_config(operator, State(ctx.clone())).await;
+        assert!(
+            current.0.per_domain.is_none(),
+            "an empty rule list keeps the response field omitted"
+        );
+    }
+
+    /// WP-F: invalid per-domain input is rejected with field-addressed
+    /// Problem Details and leaves the live configuration untouched.
+    #[tokio::test]
+    async fn test_upstream_per_domain_api_rejects_invalid_rules() {
+        fn payload(rules: &serde_json::Value) -> UpstreamConfigDto {
+            serde_json::from_value(serde_json::json!({
+                "servers": ["1.1.1.1:53"],
+                "bootstrap": ["9.9.9.9"],
+                "strategy": "load_balance",
+                "timeout_ms": 3000,
+                "probe_domain": "example.com",
+                "pool_size": 2,
+                "per_domain": rules
+            }))
+            .expect("payload parses")
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito_upstream_per_domain_invalid_{}",
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let ctx = mock_context(&temp_dir).await;
+        let operator = RequireOperator(AuthUser {
+            username: "operator".to_string(),
+            role: Role::Operator,
+            token_id: None,
+            owner: None,
+        });
+
+        let cases = [
+            (
+                serde_json::json!([{
+                    "domains": ["lan"],
+                    "servers": ["192.168.1.1:53", "192.168.1.2:53"],
+                    "weights": [2]
+                }]),
+                "upstream.per_domain[0].weights",
+            ),
+            (
+                serde_json::json!([{
+                    "domains": ["lan"],
+                    "servers": ["192.168.1.1:53"],
+                    "weights": [0]
+                }]),
+                "upstream.per_domain[0].weights[0]",
+            ),
+            (
+                serde_json::json!([{
+                    "domains": ["lan"],
+                    "servers": ["192.168.1.1:53"],
+                    "weights": [101]
+                }]),
+                "upstream.per_domain[0].weights[0]",
+            ),
+            (
+                serde_json::json!([{
+                    "domains": [""],
+                    "servers": ["192.168.1.1:53"]
+                }]),
+                "upstream.per_domain[0].domains",
+            ),
+            (
+                serde_json::json!([{
+                    "domains": ["lan"],
+                    "servers": []
+                }]),
+                "upstream.per_domain[0].servers",
+            ),
+        ];
+
+        for (rules, field) in cases {
+            let error = update_upstream_config(
+                operator.clone(),
+                State(ctx.clone()),
+                Extension(ApplyHooks::default()),
+                Json(payload(&rules)),
+            )
+            .await
+            .expect_err("invalid per-domain rule must be rejected");
+            assert_eq!(error.status, 400, "field {field}: {}", error.detail);
+            assert!(
+                error.detail.contains(field),
+                "expected {field} in: {}",
+                error.detail
+            );
+            assert!(
+                ctx.config.load().upstream.per_domain.is_empty(),
+                "a rejected rule must not be applied"
+            );
+        }
     }
 }

@@ -248,7 +248,7 @@ servers = ["udp://192.168.1.1:53"]
 | `ecs` | string | `"off"` | EDNS Client Subnet policy: `"off"` strips client ECS before forwarding and deduplicates cache keys; `"forward"` forwards ECS after clamping IPv4 to /24 and IPv6 to /56 (zero source prefixes dropped). Forwarding can improve CDN locality but discloses a coarse client-location hint and splits cache entries by subnet. |
 | `pool_size` | integer | `4` | Number of persistent TCP/TLS connections maintained per upstream endpoint. Must be `1`–`64`; each pooled connection is a live socket, so larger values are rejected. |
 | `allow_private_targets` | boolean | `false` | Allow hostname-configured upstreams to resolve to private/loopback/link-local/reserved addresses. Disabled by default so a compromised or spoofed bootstrap cannot redirect an upstream into the local network or cloud metadata. Bootstrap answers are checked for IPv4-mapped, NAT64, 6to4 and Teredo embeddings of denied addresses, and a denied-only answer is not cached. IP literals in `servers` (and `per_domain.servers`) are the intentional allowlist path: an explicit literal is always accepted, because it is an operator choice rather than a bootstrap answer. This is a config-file-only key: the REST/UI upstream update preserves the current value rather than accepting it in the DTO. |
-| `per_domain` | array of tables | `[]` | Domain-specific upstream forwarder rules (e.g., routing LAN domains to internal router). |
+| `per_domain` | array of tables | `[]` | Domain-specific upstream forwarder rules (e.g., routing LAN domains to internal router). Exposed by `GET`/`PUT /api/v2/upstream` (`UpstreamConfigDto.per_domain`) and editable on the upstreams page; omitting the REST field preserves the stored rules, while `[]` clears them. |
 
 > **Outbound EDNS privacy.** Client-supplied EDNS options `COOKIE`, `NSID`,
 > `Padding`, `DAU`, `DHU` and `N3U` are always stripped before a query is
@@ -264,7 +264,7 @@ servers = ["udp://192.168.1.1:53"]
 |---|---|---|---|
 | `per_domain.domains` | array of strings | required | Domain suffixes served by this rule. Values are normalized as domains. |
 | `per_domain.servers` | array of strings | required | Upstream targets for the matching domains. Same syntax and SSRF rules as `upstream.servers`. |
-| `per_domain.weights` | array of integers | `[]` | Optional weights for this rule, index-aligned with `per_domain.servers` and using the same `1`–`100` bounds and `load_balance` semantics as `upstream.weights`. |
+| `per_domain.weights` | array of integers | `[]` | Optional weights for this rule, index-aligned with `per_domain.servers` and using the same `1`–`100` bounds and `load_balance` semantics as `upstream.weights`. The REST DTO and the per-domain editor expose the list as `weights`; on update an omitted field preserves the stored weights when the same rule (domains + servers) stays at the same index, an explicit `[]` clears them, and a new/changed rule without weights uses the default `1`. The UI drops a list it normalizes back to all `1` so default documents stay minimal. |
 
 ---
 

@@ -83,6 +83,18 @@ pub fn ui_router() -> Router<ServerContext> {
             "/ui/upstreams/weight",
             post(handlers::upstreams_weight_handler),
         )
+        .route(
+            "/ui/upstreams/per-domain/add",
+            post(handlers::upstreams_per_domain_add_handler),
+        )
+        .route(
+            "/ui/upstreams/per-domain/update",
+            post(handlers::upstreams_per_domain_update_handler),
+        )
+        .route(
+            "/ui/upstreams/per-domain/delete",
+            post(handlers::upstreams_per_domain_delete_handler),
+        )
         .route("/ui/upstreams/test", post(handlers::upstreams_test_handler))
         .route("/ui/settings/save", post(handlers::settings_save_handler))
         .route("/ui/system/reload", post(handlers::system_reload_handler))
@@ -646,6 +658,7 @@ mod tests {
             version: "1.2.1",
             max_upstream_weight: sito_core::config::MAX_UPSTREAM_WEIGHT,
             upstreams: vec![],
+            per_domain: vec![],
         };
         assert!(upstreams_tmpl.render().is_ok());
 

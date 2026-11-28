@@ -36,6 +36,19 @@ pub struct UpstreamViewItem {
     pub weight: u32,
 }
 
+/// One rendered `[[upstream.per_domain]]` rule.
+#[derive(Debug, Clone)]
+pub struct PerDomainUpstreamViewItem {
+    /// Position in `upstream.per_domain`, used to address edit/delete forms.
+    pub index: usize,
+    /// Comma-separated domain suffixes, in configured order.
+    pub domains: String,
+    /// Comma-separated upstream targets, in configured order.
+    pub servers: String,
+    /// Comma-separated effective weights (defaults expanded to 1).
+    pub weights: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RewriteViewItem {
     pub id: String,
@@ -386,6 +399,8 @@ pub struct UpstreamsTemplate<'a> {
     /// Schema upper bound, so the template never hardcodes a stale value.
     pub max_upstream_weight: u32,
     pub upstreams: Vec<UpstreamViewItem>,
+    /// `[[upstream.per_domain]]` rules in configured order.
+    pub per_domain: Vec<PerDomainUpstreamViewItem>,
 }
 
 #[derive(Template)]
