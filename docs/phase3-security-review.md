@@ -731,7 +731,7 @@ FFI exists outside the five scopes above.
 | `users.toml` | Atomic rewrite temp created `0600` at open; TOTP secrets sealed with `totp.key`; legacy plaintext migrated on load; sanitized recovery backup `0600` | `test_users_file_encrypts_totp_secret`, `test_users_temp_file_is_0600_from_creation`, `test_plaintext_totp_secret_migrates_on_load`, `test_reset_admin_backup_seals_legacy_plaintext` |
 | `totp.key` | Created `0600` at open with `create_new`; wider modes repaired | `test_totp_key_file_is_0600`, `test_key_file_created_0600_and_repaired` |
 | HA signing key | `0600`, created with mode at open; wider modes repaired | `crates/sito-ha/src/crypto/signing.rs` tests |
-| HA CA/server/slave/witness keys | `0600`; reusing an existing CA repairs `ca.key` without rewriting it | `test_reusing_ca_repairs_insecure_key_mode`, `test_generate_complete_ha_certs_set` |
+| HA CA/server/slave/witness keys | `0600`; reusing an existing CA repairs `ca.key` without rewriting it; `Debug` on `GeneratedCerts`/`WitnessCert` redacts every key PEM | `test_reusing_ca_repairs_insecure_key_mode`, `test_generate_complete_ha_certs_set`, `test_witness_cert_debug_redacts_private_key` |
 | `ha_state.toml`, `ha_watermark.toml`, `ha_fence.*` | Atomic writes `0600` | `test_async_persist_roundtrip_and_permissions`, `test_watermark_persists_0600_and_loads_on_restart`, `marker_roundtrips_pending_then_final_and_blocks_restart` |
 | Witness `lease.json`, lock, initialized marker | State dir `0700`; files `0600`; token file must be `0600` | `acquire_on_empty_state_grants_term_one_and_persists_files`, `token_file_permissions_are_enforced_at_startup` |
 | `stats.db`, WAL, SHM, `stats-salt` | `0600`, repaired on open; salt symlink refused; short/corrupt salt is a hard error | `test_stats_files_are_private_and_loose_permissions_are_repaired`, `test_salt_persists_and_corrupt_salt_is_rejected` |
@@ -747,21 +747,28 @@ must keep the config/data directories and backups on trusted storage. The
 does not copy raw secrets into the backup.
 
 **Temp-file creation race (R-14), closed.** The atomic config and
-`users.toml`/`sessions.toml`/`tokens.toml` writers now create the temporary
-sibling with `0o600` at open (`OpenOptionsExt::mode`, plus `create_new` for the
-config writer), then write, fsync and rename. A local user can no longer open
-the empty inode with a wider mode and retain a read descriptor. The mode is
+`users.toml`/`sessions.toml`/`tokens.toml` writers create the temporary
+sibling with `0o600` at open (`OpenOptionsExt::mode`) using `create_new`, then
+restore the exact mode, write, fsync and rename. A local user can no longer
+open the empty inode with a wider mode and retain a read descriptor, and a
+stale or planted wider temp file is refused instead of being truncated or
+written through (the writer retries with a fresh random name). The mode is
 applied by the kernel at creation, so a permissive process umask cannot widen
-it; `test_config_temp_file_is_0600_from_creation` and
-`test_users_temp_file_is_0600_from_creation` run under umask `0o000` and
-observe `0o600` before any content is written.
+it; an owner-bit umask narrowing is repaired before content is written.
+`test_config_temp_file_is_0600_from_creation`,
+`test_config_temp_mode_repairs_owner_bit_umask`,
+`test_config_write_path_final_file_is_0600`,
+`test_users_temp_file_is_0600_from_creation`,
+`test_secret_file_write_path_is_0600_under_permissive_umask` and
+`test_existing_wider_temp_file_is_never_written` run under `0o000`/`0o277` and
+observe the exact mode.
 
-**Debug exposure (R-18), closed.** `sito_ha::WitnessCert` no longer derives
-`Debug`; the manual implementation prints paths, fingerprint and SANs, and
-renders `key_pem` as `<redacted>`.
-`test_witness_cert_debug_redacts_private_key` asserts the formatted value
-contains no PEM header or key bytes. This preserves the “no private-key
-logging” control.
+**Debug exposure (R-18), closed.** `sito_ha::WitnessCert` and
+`GeneratedCerts` no longer derive `Debug`; the manual implementations print
+paths, fingerprints and SANs, and render every key PEM as `<redacted>`.
+`test_witness_cert_debug_redacts_private_key` asserts the formatted values
+contain no PEM header, no private-key marker and none of the key PEM values.
+This preserves the “no private-key logging” control.
 
 ## 7. SSRF, bootstrap and redirect review
 
@@ -972,11 +979,11 @@ Focused H4/H5 reruns:
 | R-11 | Rate limits are per prefix for unauthenticated traffic; lockout map is bounded; token expiry can be disabled | Auth/DoS | Accepted operator trade-offs; owner auth maintainer |
 | R-12 | Updater redirects are restricted to an allowlisted GitHub host set, but an allowlisted-host compromise is mitigated by the mandatory signature policy | Supply chain | Accepted; owner release manager; signature required by default |
 | R-13 | macOS `pktinfo`/`getifaddrs` paths are compile-gated but not CI-covered | Platform coverage | Accepted; owner platform maintainer; Linux is the tested platform |
-| R-14 | Config/`users.toml` temp files are created `0600` at open (`OpenOptionsExt::mode`), including under a permissive umask; no post-creation window with wider permissions | Local-only low | **Closed for 2.0.0**; `test_config_temp_file_is_0600_from_creation`, `test_users_temp_file_is_0600_from_creation` |
+| R-14 | Config/`users.toml` temp files are created `0600` at open (`OpenOptionsExt::mode`) with `create_new`; existing wider temp files are refused, and an owner-bit umask is repaired before content is written | Local-only low | **Closed for 2.0.0**; `test_config_temp_file_is_0600_from_creation`, `test_config_temp_mode_repairs_owner_bit_umask`, `test_config_write_path_final_file_is_0600`, `test_users_temp_file_is_0600_from_creation`, `test_secret_file_write_path_is_0600_under_permissive_umask`, `test_existing_wider_temp_file_is_never_written` |
 | R-15 | The promotion witness is a single point of availability and a trusted safety authority; its compromise can break the single-writer guarantee | HA availability/trust | Accepted; owner HA maintainer; run on a separate hardened host and back up `lease.json`; review by 2027-01-31 |
 | R-16 | The slave DNS/ACL gate is tested through the startup seam, not a full socket-level listener integration test | Test depth | Accepted; owner HA maintainer; startup predicate and worker/apply paths are covered separately |
 | R-17 | `trust_arp` MAC identity can be spoofed by an on-link attacker | Network identity | Accepted; default off; owner security reviewer; use secrets/segmentation where identity matters |
-| R-18 | `WitnessCert` uses a manual redacted `Debug` (paths, fingerprint, SANs; `key_pem` as `<redacted>`), so no formatting path can print the private key | Latent secret exposure | **Closed for 2.0.0**; `test_witness_cert_debug_redacts_private_key` |
+| R-18 | `WitnessCert` and `GeneratedCerts` use manual redacted `Debug` impls (paths/fingerprints/SANs; every key PEM `<redacted>`), so no formatting path can print a private key | Latent secret exposure | **Closed for 2.0.0**; `test_witness_cert_debug_redacts_private_key` |
 | R-19 | The 1M-row/90-day capacity/soak tests are `#[ignore]`/gated, not default CI | Capacity evidence | Accepted; owner stats maintainer; run as release evidence and record the result |
 | R-20 | The query-log cursor is unkeyed (forgeable) but only readable by an authenticated Viewer and not a capability | API data scope | Accepted; owner API maintainer; a forged cursor stays within the viewer's query-log authorization |
 

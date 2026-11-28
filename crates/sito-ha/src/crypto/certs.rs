@@ -27,7 +27,10 @@ pub struct CertOwnership {
 }
 
 /// Information about generated certificates and their BLAKE3 pinning fingerprints.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually: the struct carries CA/server/slave private
+/// keys in PEM form, which must never appear in logs or panic messages.
+#[derive(Clone)]
 pub struct GeneratedCerts {
     pub ca_cert_path: PathBuf,
     pub ca_cert_pem: String,
@@ -43,6 +46,30 @@ pub struct GeneratedCerts {
     pub slave_fingerprint: Option<String>,
     pub slave_key_path: Option<PathBuf>,
     pub slave_key_pem: Option<String>,
+}
+
+impl std::fmt::Debug for GeneratedCerts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedCerts")
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("ca_key_path", &self.ca_key_path)
+            .field("ca_key_pem", &"<redacted>")
+            .field("master_cert_path", &self.master_cert_path)
+            .field("master_fingerprint", &self.master_fingerprint)
+            .field("master_key_path", &self.master_key_path)
+            .field(
+                "master_key_pem",
+                &self.master_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field("slave_cert_path", &self.slave_cert_path)
+            .field("slave_fingerprint", &self.slave_fingerprint)
+            .field("slave_key_path", &self.slave_key_path)
+            .field(
+                "slave_key_pem",
+                &self.slave_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl GeneratedCerts {
@@ -737,7 +764,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
-    /// R-18: `Debug` must never expose the witness private key.
+    /// R-18: `Debug` must never expose CA/server/slave/witness private keys.
     #[test]
     fn test_witness_cert_debug_redacts_private_key() {
         let temp_dir = std::env::temp_dir().join(format!(
@@ -745,24 +772,49 @@ mod tests {
             std::process::id(),
             rand::random::<u32>()
         ));
+        let certs = generate_ha_certs(&temp_dir, true, false).unwrap();
         let witness =
             generate_witness_cert(&temp_dir, &["witness.example".to_string()], None).unwrap();
 
         let debug = format!("{witness:?}");
         assert!(
             !debug.contains("BEGIN"),
-            "Debug must not include PEM headers"
+            "WitnessCert Debug must not include PEM headers"
         );
         assert!(
             !debug.contains("PRIVATE KEY"),
-            "Debug must not include a private key"
+            "WitnessCert Debug must not include a private key"
         );
         assert!(
             !debug.contains(&witness.key_pem),
-            "Debug must not print key_pem"
+            "WitnessCert Debug must not contain the key PEM value"
         );
         assert!(
             debug.contains("fingerprint"),
+            "non-secret metadata stays available"
+        );
+        assert!(debug.contains("<redacted>"));
+
+        let debug = format!("{certs:?}");
+        assert!(
+            !debug.contains("BEGIN"),
+            "GeneratedCerts Debug must not include PEM headers"
+        );
+        assert!(
+            !debug.contains("PRIVATE KEY"),
+            "GeneratedCerts Debug must not include a private key"
+        );
+        for key_pem in [&certs.ca_key_pem, certs.master_key_pem.as_ref().unwrap()]
+            .into_iter()
+            .chain(certs.slave_key_pem.as_ref())
+        {
+            assert!(
+                !debug.contains(key_pem),
+                "GeneratedCerts Debug must not contain a key PEM value"
+            );
+        }
+        assert!(
+            debug.contains("master_fingerprint"),
             "non-secret metadata stays available"
         );
         assert!(debug.contains("<redacted>"));

@@ -3118,6 +3118,58 @@ fn test_users_temp_file_is_0600_from_creation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// R-14: the production users writer commits exactly `0600` even when the
+/// process umask would make an ordinary create world-writable.
+#[cfg(unix)]
+#[test]
+fn test_secret_file_write_path_is_0600_under_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = auth_temp_dir("secret_write_mode");
+    let path = dir.join("users.toml");
+    crate::test_umask::with_permissive_umask(|| {
+        super::write_secret_file(&path, "secret = true\n").expect("write secret file");
+    });
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "committed users file must be 0600");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = true\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R-14: a pre-existing (possibly attacker-planted) wider temp file is never
+/// opened, truncated or written through; the writer picks a fresh name.
+#[cfg(unix)]
+#[test]
+fn test_existing_wider_temp_file_is_never_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = auth_temp_dir("planted_temp");
+    let planted = dir.join("users.tmp.4242");
+    std::fs::write(&planted, "sentinel\n").unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = super::create_private_temp(&planted).expect_err("existing temp must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&planted).unwrap(), "sentinel\n");
+
+    let path = dir.join("users.toml");
+    super::write_secret_file(&path, "new = true\n").expect("write secret file");
+
+    assert_eq!(
+        std::fs::read_to_string(&planted).unwrap(),
+        "sentinel\n",
+        "the planted inode must not be written"
+    );
+    assert_eq!(
+        std::fs::metadata(&planted).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "the planted inode mode must be untouched"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new = true\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 mod send_checks {
     use super::*;
 

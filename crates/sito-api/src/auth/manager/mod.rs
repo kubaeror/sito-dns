@@ -526,17 +526,49 @@ pub(crate) static SECRET_WRITE_FAIL_AFTER: Mutex<Vec<(PathBuf, usize)>> = Mutex:
 ///
 /// The `0600` mode is applied by the kernel at open (Unix), so the inode is
 /// never group/world-readable even in the window before the first write, and a
-/// permissive process umask cannot widen it. The later post-rename
-/// `set_permissions` remains as a repair for an unexpectedly wider target.
+/// permissive process umask cannot widen it. `create_new` refuses an existing
+/// path, so a stale or attacker-planted wider temp file is never written
+/// through or truncated. The mode is re-applied exactly after open because an
+/// owner-bit umask can strip owner read/write from the creation mode. The later
+/// post-rename `set_permissions` remains as a repair for an unexpectedly wider
+/// target.
 fn create_private_temp(tmp_path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(0o600);
+        let file = options.open(tmp_path)?;
+        // Repair owner-bit umask narrowing (e.g. `0o277`) before any content
+        // is written; group/world bits were never set on the new inode.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
     }
-    options.open(tmp_path)
+    #[cfg(not(unix))]
+    {
+        options.open(tmp_path)
+    }
+}
+
+/// Picks an unused temporary name next to `path` and creates it exclusively.
+///
+/// `create_new` can lose the (astronomically unlikely) random-name race or
+/// collide with a planted file; retrying with a fresh suffix keeps the
+/// fail-closed property without ever opening the existing inode.
+fn create_unique_private_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..16 {
+        let candidate = path.with_extension(format!("tmp.{}", rand::random::<u32>()));
+        match create_private_temp(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary users file",
+    ))
 }
 
 /// Atomically writes a secret file with owner-only permissions.
@@ -593,10 +625,16 @@ fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = path.with_extension(format!("tmp.{}", rand::random::<u32>()));
+    let (tmp_path, file) = match create_unique_private_temp(path) {
+        Ok(created) => created,
+        Err(e) => {
+            tracing::error!("Failed to persist {}: {e}", path.display());
+            return Err(e);
+        }
+    };
     let write_res = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut file = create_private_temp(&tmp_path)?;
+        let mut file = file;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);

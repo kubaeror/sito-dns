@@ -224,9 +224,10 @@ on `119e98b`, attempt 1) are green as recorded in the release checklist.
 * Config and `users.toml` atomic writers create their temporary sibling `0600`
   at open (`OpenOptionsExt::mode`) before any content is written, so a local
   user cannot open the empty inode with a wider mode and retain a read
-  descriptor. This closes R-14; the tests run under umask `0o000`.
-* `sito_ha::WitnessCert` implements `Debug` manually and renders `key_pem` as
-  `<redacted>`, closing R-18; no formatting path can print the witness key.
+  descriptor. This closes R-14; the tests run under umask `0o000`/`0o277`.
+* `sito_ha::WitnessCert` and `GeneratedCerts` implement `Debug` manually and
+  render every key PEM as `<redacted>`, so logging either struct cannot expose
+  the witness, CA or server private keys (R-18 closed).
 * Live query-log anonymization is forward-only. Enabling
   `privacy.anonymize_querylog` masks new rows; existing detailed rows are
   rewritten only by the explicit offline `sito db anonymize --all` command.
@@ -241,9 +242,6 @@ on `119e98b`, attempt 1) are green as recorded in the release checklist.
 * The release image scan ignores **unfixed** HIGH/CRITICAL findings by design
   and fails only on fixed findings. Scanner/database and runner identity are
   supply-chain dependencies.
-* `sito_ha::WitnessCert` implements `Debug` manually and renders `key_pem` as
-  `<redacted>`, so logging the whole struct cannot expose the witness private
-  key (R-18 closed).
 * Self-update under systemd requires running `sito update` as root with the
   service stopped (the unit keeps `ProtectSystem=strict`). The updater writes a
   temporary executable next to the target, copies the existing mode and xattrs

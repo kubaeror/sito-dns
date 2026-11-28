@@ -52,11 +52,17 @@ pub(crate) mod test_umask {
     /// still `0o600` was opened with an explicit creation mode rather than
     /// narrowed afterwards.
     pub(crate) fn with_permissive_umask<T>(f: impl FnOnce() -> T) -> T {
+        with_umask(0o000, f)
+    }
+
+    /// Runs `f` with an arbitrary process umask, restoring the previous value
+    /// on return or panic. Serialised with the other umask-mutating tests.
+    pub(crate) fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
         let _lock: MutexGuard<'_, ()> = UMASK_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: umask is process-global; the lock serialises these tests.
-        let previous = unsafe { libc::umask(0o000) };
+        let previous = unsafe { libc::umask(mask) };
         let _guard = UmaskGuard(previous);
         f()
     }
