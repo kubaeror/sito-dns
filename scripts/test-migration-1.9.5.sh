@@ -4,7 +4,7 @@
 # Evidence produced, in one isolated temp directory:
 #   1. a real v1.9.5 binary creates a v1 data dir + stats.db and answers a
 #      local A rewrite on a high DNS port;
-#   2. a copy is migrated with `sito config migrate --from v1 --to v2 --backup`;
+#   2. a copy is migrated with the shared `sito config auto-migrate` helper;
 #   3. the copied stats database is migrated with `sito db migrate --config`,
 #      which writes a 0600 `stats.db.v1.bak` before upgrading the schema;
 #   4. the new binary starts on the migrated copy: the rewrite still answers,
@@ -246,9 +246,21 @@ MIGRATED_CONFIG="$MIGRATED/config.toml"
 MIGRATED_DATA="$MIGRATED/data"
 step "cp -a $DATA/. $MIGRATED/data && cp -a $CONFIG $MIGRATED_CONFIG"
 
-log "Migrate the copied config (the stats DB is migrated separately)"
-step "$NEW_BIN config migrate --config $MIGRATED_CONFIG --from v1 --to v2 --backup"
-"$NEW_BIN" config migrate --config "$MIGRATED_CONFIG" --from v1 --to v2 --backup
+# Documented HA v2 upgrade step: v1 state/watermark files are refused by
+# design. The acceptance run has HA disabled, but 1.9.5 still writes
+# ha_state.toml, so move it aside on the upgraded copy (the rollback copy keeps
+# the original files).
+for f in ha_state.toml ha_watermark.toml; do
+  if [[ -e "$MIGRATED_DATA/$f" ]]; then
+    mv "$MIGRATED_DATA/$f" "$MIGRATED_DATA/$f.v1.pre-2.0"
+  fi
+done
+
+log "Migrate the copied config with the shared auto-migration helper"
+# The installer and container entrypoint call this same hidden path before the
+# database migration/start; it writes the 0600 .v1.bak and validates v2.
+step "$NEW_BIN config auto-migrate --config $MIGRATED_CONFIG"
+"$NEW_BIN" config auto-migrate --config "$MIGRATED_CONFIG"
 grep -qx 'config_version = 2' "$MIGRATED_CONFIG" || fail "migrated config is not v2"
 BACKUP="$MIGRATED_CONFIG.v1.bak"
 [[ -f "$BACKUP" ]] || fail "missing backup $BACKUP"
@@ -257,7 +269,11 @@ BACKUP_MODE="$(stat -c '%a' "$BACKUP")"
 cmp -s "$BACKUP" "$CONFIG" || fail "backup does not match the pre-upgrade config"
 step "$NEW_BIN --config $MIGRATED_CONFIG check-config"
 "$NEW_BIN" --config "$MIGRATED_CONFIG" check-config
-step "asserted v2 document, 0600 .v1.bak, check-config"
+step "$NEW_BIN config auto-migrate --config $MIGRATED_CONFIG  (idempotent restart)"
+"$NEW_BIN" config auto-migrate --config "$MIGRATED_CONFIG"
+[[ "$(stat -c '%a' "$BACKUP")" == "600" ]] || fail "idempotent rerun changed the backup mode"
+[[ ! -e "$MIGRATED_CONFIG.v1.bak.1" ]] || fail "idempotent rerun wrote a second backup"
+step "asserted v2 document, 0600 .v1.bak, check-config, and idempotent rerun"
 
 log "Start 2.0 on the migrated copy"
 # The acceptance config disables the admin listener for the v1 run. Derive a

@@ -2,15 +2,16 @@
 # End-to-end Docker upgrade check for the 2.0 release candidate.
 #
 # Starts the previous 1.9.5 image with a v1 config and a real data directory,
-# serves a local rewrite, stops it, migrates the config v1 -> v2 with the
-# candidate image, starts the candidate, asserts DNS + Docker health, then
-# rolls the data/config back and asserts the 1.9.5 image still serves.
+# serves a local rewrite, stops it, then starts the candidate image with the
+# v1 config and v1 stats database untouched. The 2.0 entrypoint must migrate
+# both automatically (0600 backups), serve DNS + Docker health, then roll the
+# data/config back so the 1.9.5 image still serves.
 #
-# The candidate image entrypoint runs `sito db migrate` before the server when
-# the stats database exists. When the candidate has the 2.0 entrypoint this
-# script also proves SITO_NO_MIGRATE=1 leaves startup fail-closed and that the
-# default start writes the 0600 stats.db.v1.bak. Older candidate images skip
-# those two checks with a notice (their entrypoint has no migration flag).
+# When the candidate has the 2.0 entrypoint this script also proves that
+# SITO_NO_CONFIG_MIGRATE=1 fails closed on a v1 config, that SITO_NO_MIGRATE=1
+# remains database-only (the config still migrates), and that the conflicting
+# no-migrate/auto-migrate switches fail closed. Older candidate images skip
+# those checks with a notice.
 #
 # The images must exist locally:
 #   docker build -t sito:1.9.5 <v1.9.5-worktree>
@@ -43,7 +44,7 @@ as_root() {
 }
 
 cleanup() {
-    docker rm -f "${OLD_NAME}" "${NEW_NAME}" "${NEW_NAME}-nomigrate" >/dev/null 2>&1 || true
+    docker rm -f "${OLD_NAME}" "${NEW_NAME}" "${NEW_NAME}-nomigrate" "${NEW_NAME}-noconfig" >/dev/null 2>&1 || true
     as_root rm -rf "${TMP}"
 }
 trap cleanup EXIT
@@ -107,6 +108,8 @@ for dockerfile in Dockerfile Dockerfile.release; do
         fail "${dockerfile}: ENTRYPOINT must run the container entrypoint migration mode"
     grep -Fq -- 'SITO_NO_MIGRATE=1' "${dockerfile}" ||
         fail "${dockerfile}: the SITO_NO_MIGRATE opt-out must be documented"
+    grep -Fq -- 'SITO_NO_CONFIG_MIGRATE=1' "${dockerfile}" ||
+        fail "${dockerfile}: the SITO_NO_CONFIG_MIGRATE opt-out must be documented"
 done
 
 NEW_ENTRYPOINT="$(docker image inspect "${NEW_IMAGE}" --format '{{json .Config.Entrypoint}}')"
@@ -190,39 +193,63 @@ mkdir -p "${TMP}/pre"
 as_root cp -a "${TMP}/etc" "${TMP}/pre/etc"
 as_root cp -a "${TMP}/data" "${TMP}/pre/data"
 
-echo "==> migrating config v1 -> v2 with ${NEW_IMAGE}"
-docker run --rm \
-    -v "${TMP}/etc:/etc/sito" \
-    -v "${TMP}/data:/var/lib/sito" \
-    "${NEW_IMAGE}" config migrate --from v1 --to v2 --backup --json >/dev/null
-as_root grep -q '^config_version = 2' "${TMP}/etc/config.toml" || fail "config was not migrated to v2"
-[ -f "${TMP}/etc/config.toml.v1.bak" ] || fail "missing config.toml.v1.bak"
-mode="$(stat -c '%a' "${TMP}/etc/config.toml.v1.bak")"
-[ "${mode}" = "600" ] || fail "config backup mode is ${mode}, expected 600"
-docker run --rm \
-    -v "${TMP}/etc:/etc/sito" \
-    -v "${TMP}/data:/var/lib/sito" \
-    "${NEW_IMAGE}" check-config --config /etc/sito/config.toml >/dev/null
-echo "    v2 config validates; v1 backup is 0600"
-
 # Documented HA v2 upgrade step: v1 state/watermark files are refused by
 # design. This test has HA disabled, but 1.9.5 still writes ha_state.toml.
-# Move them aside (after the backup above) before the first v2 start.
+# Move them aside (after the snapshot) before the first v2 start.
 for f in ha_state.toml ha_watermark.toml; do
     if as_root test -e "${TMP}/data/${f}"; then
         as_root mv "${TMP}/data/${f}" "${TMP}/data/${f}.v1.pre-2.0"
     fi
 done
 
+# Each opt-out check runs on an independent copy of the pre-upgrade v1 state so
+# a successful check cannot hide the next one's starting condition.
+prepare_copy() {
+    local dest="$1"
+    as_root rm -rf "${dest}"
+    mkdir -p "${dest}"
+    as_root cp -a "${TMP}/pre/etc" "${dest}/etc"
+    as_root cp -a "${TMP}/pre/data" "${dest}/data"
+}
+
 if [ "${HAS_CONTAINER_ENTRYPOINT}" = "1" ]; then
-    echo "==> candidate with SITO_NO_MIGRATE=1 must fail closed on the v1 stats DB"
-    as_root rm -f "${TMP}/data/stats.db.v1.bak"
+    echo "==> candidate with SITO_NO_CONFIG_MIGRATE=1 must fail closed on the v1 config"
+    noconfig="${TMP}/no-config-migrate"
+    prepare_copy "${noconfig}"
+    noconfig_log="${TMP}/no-config-migrate.log"
+    set +e
+    timeout 90 docker run --rm --name "${NEW_NAME}-noconfig" \
+        -e SITO_NO_CONFIG_MIGRATE=1 \
+        -v "${noconfig}/etc:/etc/sito" \
+        -v "${noconfig}/data:/var/lib/sito" \
+        "${NEW_IMAGE}" >"${noconfig_log}" 2>&1
+    noconfig_rc=$?
+    set -e
+    [ "${noconfig_rc}" -ne 0 ] || fail "SITO_NO_CONFIG_MIGRATE=1 started on a v1 config"
+    [ "${noconfig_rc}" -ne 124 ] || fail "SITO_NO_CONFIG_MIGRATE=1 did not exit; it must fail closed"
+    grep -q 'SITO_NO_CONFIG_MIGRATE' "${noconfig_log}" || \
+        fail "SITO_NO_CONFIG_MIGRATE=1 did not name the config opt-out"
+    grep -q 'sito config migrate --from v1 --to v2 --backup' "${noconfig_log}" || \
+        fail "SITO_NO_CONFIG_MIGRATE=1 did not print the manual config migration command"
+    as_root grep -q '^config_version = 1' "${noconfig}/etc/config.toml" || \
+        fail "SITO_NO_CONFIG_MIGRATE=1 modified the v1 config"
+    if as_root test -e "${noconfig}/etc/config.toml.v1.bak"; then
+        fail "SITO_NO_CONFIG_MIGRATE=1 wrote a config backup"
+    fi
+    if as_root test -e "${noconfig}/data/stats.db.v1.bak"; then
+        fail "SITO_NO_CONFIG_MIGRATE=1 created a database backup"
+    fi
+    echo "    no-config-migrate stayed fail-closed and changed nothing"
+
+    echo "==> candidate with SITO_NO_MIGRATE=1 (database only) still migrates the v1 config"
+    nomigrate="${TMP}/no-migrate"
+    prepare_copy "${nomigrate}"
     nomigrate_log="${TMP}/no-migrate.log"
     set +e
     timeout 90 docker run --rm --name "${NEW_NAME}-nomigrate" \
         -e SITO_NO_MIGRATE=1 \
-        -v "${TMP}/etc:/etc/sito" \
-        -v "${TMP}/data:/var/lib/sito" \
+        -v "${nomigrate}/etc:/etc/sito" \
+        -v "${nomigrate}/data:/var/lib/sito" \
         "${NEW_IMAGE}" >"${nomigrate_log}" 2>&1
     nomigrate_rc=$?
     set -e
@@ -232,10 +259,16 @@ if [ "${HAS_CONTAINER_ENTRYPOINT}" = "1" ]; then
         fail "SITO_NO_MIGRATE=1 did not print the B3 fail-closed guidance"
     grep -q 'sito db migrate' "${nomigrate_log}" || \
         fail "SITO_NO_MIGRATE=1 did not name the explicit migration command"
-    if as_root test -e "${TMP}/data/stats.db.v1.bak"; then
-        fail "SITO_NO_MIGRATE=1 created a migration backup"
+    as_root grep -q '^config_version = 2' "${nomigrate}/etc/config.toml" || \
+        fail "SITO_NO_MIGRATE=1 incorrectly skipped the config migration"
+    [ -f "${nomigrate}/etc/config.toml.v1.bak" ] || \
+        fail "SITO_NO_MIGRATE=1 did not write the config v1 backup"
+    mode="$(as_root stat -c '%a' "${nomigrate}/etc/config.toml.v1.bak")"
+    [ "${mode}" = "600" ] || fail "config backup mode is ${mode}, expected 600"
+    if as_root test -e "${nomigrate}/data/stats.db.v1.bak"; then
+        fail "SITO_NO_MIGRATE=1 created a database backup"
     fi
-    echo "    no-migrate stayed fail-closed and created no backup"
+    echo "    no-migrate skipped only the database and kept the config backup"
 
     echo "==> candidate with SITO_NO_MIGRATE=1 and SITO_DB_AUTO_MIGRATE=1 must fail closed"
     conflict_log="${TMP}/no-migrate-conflict.log"
@@ -243,8 +276,8 @@ if [ "${HAS_CONTAINER_ENTRYPOINT}" = "1" ]; then
     timeout 90 docker run --rm --name "${NEW_NAME}-nomigrate" \
         -e SITO_NO_MIGRATE=1 \
         -e SITO_DB_AUTO_MIGRATE=1 \
-        -v "${TMP}/etc:/etc/sito" \
-        -v "${TMP}/data:/var/lib/sito" \
+        -v "${nomigrate}/etc:/etc/sito" \
+        -v "${nomigrate}/data:/var/lib/sito" \
         "${NEW_IMAGE}" >"${conflict_log}" 2>&1
     conflict_rc=$?
     set -e
@@ -252,12 +285,12 @@ if [ "${HAS_CONTAINER_ENTRYPOINT}" = "1" ]; then
     [ "${conflict_rc}" -ne 124 ] || fail "the no-migrate/auto-migrate conflict did not exit"
     grep -q 'Conflicting migration policy' "${conflict_log}" || \
         fail "the conflicting switches did not produce an explicit policy error"
-    if as_root test -e "${TMP}/data/stats.db.v1.bak"; then
+    if as_root test -e "${nomigrate}/data/stats.db.v1.bak"; then
         fail "the conflicting switches created a migration backup"
     fi
     echo "    conflicting switches failed closed without a backup"
 else
-    echo "notice: ${NEW_IMAGE} predates the 2.0 container entrypoint; skipping SITO_NO_MIGRATE checks" >&2
+    echo "notice: ${NEW_IMAGE} predates the 2.0 container entrypoint; skipping migration opt-out checks" >&2
 fi
 
 echo "==> starting the candidate ${NEW_IMAGE} on the upgraded data dir"
@@ -271,12 +304,19 @@ wait_for_dns "${NEW_NAME}" "${HOST_PORT}"
 [ -s "${TMP}/data/users.toml" ] || fail "users.toml disappeared during the upgrade"
 
 if [ "${HAS_CONTAINER_ENTRYPOINT}" = "1" ]; then
+    as_root grep -q '^config_version = 2' "${TMP}/etc/config.toml" ||
+        fail "the candidate entrypoint did not migrate the v1 config to v2"
+    as_root test -f "${TMP}/etc/config.toml.v1.bak" ||
+        fail "the candidate entrypoint did not write config.toml.v1.bak"
+    config_backup_mode="$(as_root stat -c '%a' "${TMP}/etc/config.toml.v1.bak")"
+    [ "${config_backup_mode}" = "600" ] ||
+        fail "config.toml.v1.bak mode is ${config_backup_mode}, expected 600"
     as_root test -f "${TMP}/data/stats.db.v1.bak" ||
         fail "the candidate entrypoint did not write stats.db.v1.bak"
     db_backup_mode="$(as_root stat -c '%a' "${TMP}/data/stats.db.v1.bak")"
     [ "${db_backup_mode}" = "600" ] ||
         fail "stats.db.v1.bak mode is ${db_backup_mode}, expected 600"
-    echo "    candidate migrated the stats DB with a 0600 v1 backup"
+    echo "    candidate auto-migrated the config and stats DB with 0600 v1 backups"
 fi
 
 health="unknown"

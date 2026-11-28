@@ -74,6 +74,24 @@ fn entrypoint(config_path: &Path) -> Command {
     command
 }
 
+/// Same fixture as [`fixture`], but with a 1.9-style `config_version = 1`
+/// document so the entrypoint must migrate it before the database path.
+fn v1_fixture(label: &str) -> (PathBuf, PathBuf) {
+    let (dir, config_path) = fixture(label);
+    let document = std::fs::read_to_string(&config_path).unwrap();
+    let document = document.replacen("config_version = 2", "config_version = 1", 1);
+    assert!(
+        document.starts_with("config_version = 1"),
+        "the v1 fixture must declare config v1"
+    );
+    std::fs::write(&config_path, document).unwrap();
+    (dir, config_path)
+}
+
+fn config_backup_path(config_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.v1.bak", config_path.display()))
+}
+
 fn output_of(output: &Output) -> String {
     format!(
         "{}{}",
@@ -145,6 +163,26 @@ fn assert_mode_0600(path: &Path) {
         assert_eq!(mode, 0o600, "{} must be mode 0600", path.display());
     }
 }
+
+/// The backup must stay readable by the same owner as the live config; in the
+/// image that is uid/gid 65532, and the test process runs under the invoking
+/// user.
+#[cfg(unix)]
+fn assert_same_owner(expected: &Path, actual: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let expected_meta = std::fs::metadata(expected).unwrap();
+    let actual_meta = std::fs::metadata(actual).unwrap();
+    assert_eq!(
+        (expected_meta.uid(), expected_meta.gid()),
+        (actual_meta.uid(), actual_meta.gid()),
+        "{} must keep the owner of {}",
+        actual.display(),
+        expected.display()
+    );
+}
+
+#[cfg(not(unix))]
+fn assert_same_owner(_expected: &Path, _actual: &Path) {}
 
 /// Spawns the entrypoint and waits (with a bounded timeout) for a stdout line
 /// containing `needle`. A process that exits or stalls fails the test.
@@ -398,5 +436,234 @@ async fn test_container_entrypoint_failed_migration_never_starts_server() {
         "the pre-migration backup must remain after a failure"
     );
     assert_mode_0600(&backup);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_container_entrypoint_migrates_v1_config_before_database() {
+    let (dir, config_path) = v1_fixture("config_v1");
+    let db_path = dir.join("stats.db");
+    legacy_db(&db_path).await;
+    let original = std::fs::read_to_string(&config_path).unwrap();
+
+    let mut child = entrypoint(&config_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_line(&mut child, "Migrated stats database");
+    stop(child);
+
+    let migrated = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        migrated.starts_with("config_version = 2"),
+        "the entrypoint must migrate the config before the database: {migrated}"
+    );
+    let config_backup = config_backup_path(&config_path);
+    assert!(
+        config_backup.is_file(),
+        "the config migration must write config.toml.v1.bak"
+    );
+    assert_mode_0600(&config_backup);
+    assert_same_owner(&config_path, &config_backup);
+    assert_eq!(std::fs::read_to_string(&config_backup).unwrap(), original);
+    // The database migration still runs after the config migration.
+    assert!(backup_path(&db_path, 1).is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_container_entrypoint_no_config_migrate_fails_closed_on_v1() {
+    let (dir, config_path) = v1_fixture("config_v1_no_migrate");
+    let db_path = dir.join("stats.db");
+    legacy_db(&db_path).await;
+    let original = std::fs::read_to_string(&config_path).unwrap();
+    let before_db = std::fs::read(&db_path).unwrap();
+
+    let output = entrypoint(&config_path)
+        .env("SITO_NO_CONFIG_MIGRATE", "1")
+        .output()
+        .unwrap();
+    let text = output_of(&output);
+
+    assert!(
+        !output.status.success(),
+        "SITO_NO_CONFIG_MIGRATE=1 on a v1 config must fail closed: {text}"
+    );
+    assert!(
+        text.contains("SITO_NO_CONFIG_MIGRATE")
+            && text.contains("sito config migrate --from v1 --to v2 --backup"),
+        "the entrypoint must name the opt-out and the manual command: {text}"
+    );
+    assert!(
+        !text.contains("Starting sito DNS server"),
+        "the server must not start with an un-migrated config: {text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        original,
+        "the opt-out must not modify the v1 config"
+    );
+    assert!(!config_backup_path(&config_path).exists());
+    assert!(!backup_path(&db_path, 1).exists());
+    assert_eq!(std::fs::read(&db_path).unwrap(), before_db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_container_entrypoint_rejects_invalid_no_config_migrate_value() {
+    let (dir, config_path) = v1_fixture("config_v1_invalid_opt_out");
+
+    let output = entrypoint(&config_path)
+        .env("SITO_NO_CONFIG_MIGRATE", "yes")
+        .output()
+        .unwrap();
+    let text = output_of(&output);
+
+    assert!(
+        !output.status.success(),
+        "an invalid opt-out must fail: {text}"
+    );
+    assert!(
+        text.contains("Invalid SITO_NO_CONFIG_MIGRATE value 'yes'"),
+        "the error must name the variable and value: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_container_entrypoint_database_opt_out_does_not_skip_config_migration() {
+    let (dir, config_path) = v1_fixture("config_v1_db_opt_out");
+    let db_path = dir.join("stats.db");
+    // A current database makes SITO_NO_MIGRATE a no-op for the DB path while
+    // the v1 config still has to be migrated before the server parses it.
+    current_db(&db_path).await;
+
+    let mut child = entrypoint(&config_path)
+        .env("SITO_NO_MIGRATE", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The database skip notice goes to stderr; wait for the server start
+    // instead, which proves the entrypoint fell through without a DB migration.
+    wait_for_line(&mut child, "Starting sito DNS server");
+    stop(child);
+
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .starts_with("config_version = 2"),
+        "SITO_NO_MIGRATE is database-only; the v1 config must still migrate"
+    );
+    assert!(config_backup_path(&config_path).is_file());
+    assert!(
+        !backup_path(&db_path, 1).exists(),
+        "SITO_NO_MIGRATE must not create a database backup"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_container_entrypoint_config_migration_is_idempotent() {
+    let (dir, config_path) = v1_fixture("config_v1_restart");
+    let db_path = dir.join("stats.db");
+    current_db(&db_path).await;
+
+    let mut first = entrypoint(&config_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_line(&mut first, "already at schema version 2");
+    stop(first);
+    let first_backup = std::fs::read(config_backup_path(&config_path)).unwrap();
+
+    let mut second = entrypoint(&config_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_line(&mut second, "already at schema version 2");
+    stop(second);
+
+    assert_eq!(
+        std::fs::read(config_backup_path(&config_path)).unwrap(),
+        first_backup,
+        "a restart must not rewrite the v1 backup"
+    );
+    assert!(
+        !PathBuf::from(format!("{}.v1.bak.1", config_path.display())).exists(),
+        "a restart must not create a second config backup"
+    );
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .starts_with("config_version = 2")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_container_entrypoint_unknown_v1_key_fails_without_touching_config_or_db() {
+    let (dir, config_path) = v1_fixture("config_v1_unknown");
+    let db_path = dir.join("stats.db");
+    legacy_db(&db_path).await;
+    let mut source = std::fs::read_to_string(&config_path).unwrap();
+    source.push_str("[clients]\nbogus = 1\n");
+    std::fs::write(&config_path, &source).unwrap();
+    let before_db = std::fs::read(&db_path).unwrap();
+
+    let output = entrypoint(&config_path).output().unwrap();
+    let text = output_of(&output);
+
+    assert!(
+        !output.status.success(),
+        "an unknown v1 key must fail the entrypoint: {text}"
+    );
+    assert!(
+        text.contains("Configuration migration failed before the database migration")
+            && text.contains("bogus"),
+        "the entrypoint must preserve the unknown-key error: {text}"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), source);
+    assert!(!config_backup_path(&config_path).exists());
+    assert!(!backup_path(&db_path, 1).exists());
+    assert_eq!(std::fs::read(&db_path).unwrap(), before_db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_container_entrypoint_keeps_config_backup_when_database_fails() {
+    let (dir, config_path) = v1_fixture("config_v1_db_failure");
+    let db_path = dir.join("stats.db");
+    legacy_db(&db_path).await;
+    raw_sql(
+        &db_path,
+        "DELETE FROM stats_meta WHERE key = 'rollup_pii_v2'",
+    )
+    .await;
+    raw_sql(&db_path, "DROP TABLE stats_hourly").await;
+
+    let output = entrypoint(&config_path).output().unwrap();
+    let text = output_of(&output);
+
+    assert!(
+        !output.status.success(),
+        "a database failure after config migration must exit non-zero: {text}"
+    );
+    assert!(
+        text.contains("Database migration failed before starting the server"),
+        "the database failure must be reported: {text}"
+    );
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .starts_with("config_version = 2"),
+        "the successful config migration must remain in place"
+    );
+    let config_backup = config_backup_path(&config_path);
+    assert!(
+        config_backup.is_file(),
+        "the entrypoint must leave the config v1 backup for recovery"
+    );
+    assert_mode_0600(&config_backup);
+    assert_same_owner(&config_path, &config_backup);
     let _ = std::fs::remove_dir_all(&dir);
 }

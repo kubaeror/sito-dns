@@ -283,6 +283,16 @@ pub enum ConfigCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Internal: migrate a v1 document only when it is still v1
+    ///
+    /// Used by `contrib/install.sh` before the statistics-database migration so
+    /// the installer and the container entrypoint share one migration path.
+    #[command(hide = true)]
+    AutoMigrate {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 /// Statistics database subcommands.
@@ -589,6 +599,29 @@ pub struct ConfigMigrateOptions {
     pub json: bool,
 }
 
+/// Result of a `sito config migrate` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigMigrateOutcome {
+    /// The private v1 backup written when `--backup` was passed.
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Picks a `0600` backup path that never overwrites an existing document.
+///
+/// The first migration in a directory uses `<config>.v1.bak`; a later
+/// migration (for example after a manual rollback) gets `.v1.bak.1`,
+/// `.v1.bak.2`, ... so an operator's earlier rollback copy is preserved.
+fn unique_config_backup_path(config_path: &Path) -> PathBuf {
+    let base = format!("{}.v1.bak", config_path.display());
+    let mut candidate = PathBuf::from(&base);
+    let mut suffix = 0u32;
+    while candidate.exists() {
+        suffix += 1;
+        candidate = PathBuf::from(format!("{base}.{suffix}"));
+    }
+    candidate
+}
+
 /// Executes the `config migrate` subcommand (D4).
 ///
 /// Behavior-preserving by default: every known v1 value is copied. The
@@ -599,7 +632,7 @@ pub fn run_config_migrate(
     from: &str,
     to: &str,
     options: ConfigMigrateOptions,
-) -> Result<(), anyhow::Error> {
+) -> Result<ConfigMigrateOutcome, anyhow::Error> {
     if from != "v1" || to != "v2" {
         anyhow::bail!(
             "Unsupported migration '{from}' -> '{to}'; this build supports `sito config migrate --from v1 --to v2 --backup`"
@@ -621,9 +654,7 @@ pub fn run_config_migrate(
         .map_err(|e| anyhow::anyhow!("Migration of '{}' failed: {e}", config_path.display()))?;
 
     let backup_path = if options.backup {
-        let mut backup_name = config_path.as_os_str().to_os_string();
-        backup_name.push(".v1.bak");
-        let backup_path = PathBuf::from(backup_name);
+        let backup_path = unique_config_backup_path(config_path);
         write_file_atomic_private(&backup_path, source.as_bytes()).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to write the 0600 backup '{}': {e}",
@@ -647,7 +678,7 @@ pub fn run_config_migrate(
         let rendered = serde_json::to_string_pretty(&outcome.report)
             .map_err(|e| anyhow::anyhow!("Failed to render the migration report: {e}"))?;
         println!("{rendered}");
-        return Ok(());
+        return Ok(ConfigMigrateOutcome { backup_path });
     }
 
     println!(
@@ -683,13 +714,13 @@ pub fn run_config_migrate(
         println!("  warning {warning}");
     }
     match backup_path {
-        Some(path) => println!(
+        Some(ref path) => println!(
             "Backup written to '{}' (mode 0600). Restore it and the binary to roll back.",
             path.display()
         ),
         None => println!("No backup written; pass --backup to keep the v1 document."),
     }
-    Ok(())
+    Ok(ConfigMigrateOutcome { backup_path })
 }
 
 /// Options for `sito db migrate`.
@@ -1255,7 +1286,7 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error>
 /// Writes `contents` to a unique 0600 sibling, fsyncs it, atomically renames
 /// it over `path`, and fsyncs the parent directory (best effort, matching the
 /// other atomic writers).
-fn write_file_atomic_private(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error> {
+pub(crate) fn write_file_atomic_private(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error> {
     let file_name = path.file_name().map_or_else(
         || "config.toml".to_string(),
         |name| name.to_string_lossy().into_owned(),

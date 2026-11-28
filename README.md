@@ -22,12 +22,12 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 > release workflow has not run, and `latest` has not moved. The H1 24-hour fuzz
 > campaign is green (run 45922217501); the H2 7-day soak is in progress and is
 > not yet claimed. The 2.0 administrative API is `/api/v2` only; `/api/v1` was
-> removed. SQLite schema/PII migration (`sito db migrate`), weighted upstream
-> balancing, edit-time read-only HA enforcement and the ADR-0011 default-deny
-> ACL for fresh wizard installs are delivered. Genuinely deferred:
-> installer/container `config.toml` auto-migration, maintained external
-> parental/service data, per-domain upstream-weight UI/API, and per-client
-> weight scoping. The current evidence matrix is
+> removed. SQLite schema/PII migration (`sito db migrate`), installer/container
+> `config.toml` auto-migration, weighted upstream balancing, edit-time read-only
+> HA enforcement and the ADR-0011 default-deny ACL for fresh wizard installs
+> are delivered. Genuinely deferred: maintained external parental/service data,
+> per-domain upstream-weight UI/API, and per-client weight scoping. The current
+> evidence matrix is
 > [`docs/2.0-claim-matrix.md`](docs/2.0-claim-matrix.md), and the final
 > operator notes are [`docs/release-notes-2.0.0.md`](docs/release-notes-2.0.0.md).
 

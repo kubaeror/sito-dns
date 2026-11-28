@@ -28,6 +28,17 @@ case "${NO_MIGRATE}" in
         exit 1
         ;;
 esac
+# Config migration is a separate opt-out: `--no-migrate` only controls the
+# statistics database. An existing v1 config is migrated automatically before
+# the database migration/start unless this is set.
+NO_CONFIG_MIGRATE="${SITO_NO_CONFIG_MIGRATE:-0}"
+case "${NO_CONFIG_MIGRATE}" in
+    0 | 1) ;;
+    *)
+        echo "Error: SITO_NO_CONFIG_MIGRATE must be 0 or 1 (got '${NO_CONFIG_MIGRATE}')." >&2
+        exit 1
+        ;;
+esac
 # Production defaults. Tests override these paths and the systemctl binary so
 # the installer E2E can run unprivileged without touching the real system.
 INSTALL_BIN="${SITO_INSTALL_BIN:-/usr/local/bin/sito}"
@@ -55,13 +66,19 @@ for arg in "$@"; do
         --no-migrate)
             NO_MIGRATE=1
             ;;
+        --no-config-migrate)
+            NO_CONFIG_MIGRATE=1
+            ;;
         -h|--help)
-            echo "Usage: install.sh [--uninstall] [--no-migrate]"
+            echo "Usage: install.sh [--uninstall] [--no-migrate] [--no-config-migrate]"
             echo "  --uninstall     Remove the sito binary and systemd unit (keeps config, env and data)"
             echo "  --no-migrate    Do not run 'sito db migrate' before starting an upgraded server;"
             echo "                  the 2.0 server then fails closed if the stats database needs migration"
+            echo "  --no-config-migrate  Do not auto-migrate a v1 config.toml before starting;"
+            echo "                  fail closed and print the explicit 'sito config migrate' command"
             echo "  SITO_VERSION=<version>  Pin a specific release version (default: latest)"
-            echo "  SITO_NO_MIGRATE=1       Environment equivalent of --no-migrate"
+            echo "  SITO_NO_MIGRATE=1       Environment equivalent of --no-migrate (database only)"
+            echo "  SITO_NO_CONFIG_MIGRATE=1  Environment equivalent of --no-config-migrate"
             echo "  SITO_INSTALL_COSIGN=0   Skip automatic cosign installation"
             echo "  COSIGN_VERSION=<tag>    Pin the cosign release (default: v2.6.5)"
             echo "  SITO_REQUIRE_SIGNATURE=0  Allow an unsigned (SHA-256 only) release"
@@ -383,11 +400,10 @@ is_2_0_or_newer_version() {
 # if the new binary is still executing.
 #
 # A pre-2.0 binary cannot read a config v2 document. On the 1.9.x -> 2.0 path
-# the operator has already migrated the config and `sito config migrate
-# --backup` left `<config>.v1.bak`; that matching document is what a pre-2.0
-# rollback must restore. If it is missing, leave the new 2.0 binary installed
-# and the service stopped with explicit recovery instructions instead of
-# starting a 1.9.x binary against a v2 file.
+# the automatic (or manual) config migration left `<config>.v1.bak`; that
+# matching document is what a pre-2.0 rollback must restore. If it is missing,
+# leave the new 2.0 binary installed and the service stopped with explicit
+# recovery instructions instead of starting a 1.9.x binary against a v2 file.
 rollback_install() {
     local pre_two=0 restore_config="" backup_version="" binary_restored=0
 
@@ -545,6 +561,83 @@ restore_new_migration_backup() {
     echo "Restored ${db_path} from ${restored}." >&2
 }
 
+# A 1.9 -> 2.0 upgrade can still carry a config v1 document. Both the new
+# server and `sito db migrate` need config v2 to resolve server.data_dir, so
+# the installer runs the installed binary's shared auto-migration before the
+# database migration and before the service starts. The binary writes the
+# 0600 `<config>.v1.bak` backup and validates the result. On any failure the
+# installer restores the pre-upgrade config (backed up before the binary was
+# replaced) and rolls the binary back, so a half-migrated pair never starts.
+migrate_config_before_start() {
+    if [ "${IS_UPGRADE}" -ne 1 ]; then
+        return 0
+    fi
+
+    # Only a 2.0+ binary has `config auto-migrate` and the config v2 policy.
+    if ! is_2_0_or_newer_version "${SITO_VERSION}"; then
+        echo "Target version ${SITO_VERSION} is pre-2.0; skipping the config migration."
+        return 0
+    fi
+
+    if [ ! -f "${CONFIG_FILE}" ]; then
+        echo "No configuration file at ${CONFIG_FILE}; skipping the config migration."
+        return 0
+    fi
+
+    local config_version
+    config_version="$(read_config_version "${CONFIG_FILE}")"
+    if [ "${config_version}" = "2" ]; then
+        echo "Configuration file ${CONFIG_FILE} is already config v2; no config migration needed."
+        return 0
+    fi
+
+    if [ "${NO_CONFIG_MIGRATE}" -eq 1 ]; then
+        echo "Error: SITO_NO_CONFIG_MIGRATE/--no-config-migrate is set and ${CONFIG_FILE} is not config v2 (config_version='${config_version}')." >&2
+        echo "Error: the 2.0 binary is installed at ${INSTALL_BIN} and the service is stopped." >&2
+        echo "Error: migrate the configuration with that binary, then start the service:" >&2
+        echo "Error:   ${INSTALL_BIN} config migrate --from v1 --to v2 --backup --config ${CONFIG_FILE}" >&2
+        echo "Error:   ${SYSTEMCTL} start sito" >&2
+        echo "Error: or re-run this installer without --no-config-migrate." >&2
+        exit 1
+    fi
+
+    echo "Migrating configuration ${CONFIG_FILE} to config v2 with the new binary..."
+    if ! "${INSTALL_BIN}" config auto-migrate --config "${CONFIG_FILE}"; then
+        echo "Error: configuration migration failed; the new server was not started." >&2
+        echo "Error: restoring the pre-upgrade configuration and binary." >&2
+        if ! restore_config_atomically; then
+            echo "Error: failed to restore ${CONFIG_FILE} from ${CONFIG_BACKUP}; the service stays stopped." >&2
+            exit 1
+        fi
+        if ! rollback_install; then
+            echo "Error: rollback did not complete cleanly; inspect the service manually." >&2
+        fi
+        exit 1
+    fi
+
+    # The helper restores the original on its own validation failure, but the
+    # installer re-checks before the database migration so a surprising result
+    # can never pair a v1 document with the explicit DB migration.
+    config_version="$(read_config_version "${CONFIG_FILE}")"
+    if [ "${config_version}" != "2" ]; then
+        echo "Error: automatic config migration did not produce config v2 (config_version='${config_version}')." >&2
+        echo "Error: restoring the pre-upgrade configuration and binary." >&2
+        if ! restore_config_atomically; then
+            echo "Error: failed to restore ${CONFIG_FILE} from ${CONFIG_BACKUP}; the service stays stopped." >&2
+            exit 1
+        fi
+        if ! rollback_install; then
+            echo "Error: rollback did not complete cleanly; inspect the service manually." >&2
+        fi
+        exit 1
+    fi
+
+    echo "Configuration migration complete; ${CONFIG_FILE} is config v2."
+    if [ -f "${CONFIG_FILE}.v1.bak" ]; then
+        echo "A v1 configuration backup is present next to ${CONFIG_FILE} (mode 0600)."
+    fi
+}
+
 # Upgrades run the new binary's explicit migration after the old service was
 # stopped and before the replacement is started. B2 owns the backup, service
 # lease and migration lock; the installer only sequences it and restores the
@@ -573,10 +666,6 @@ migrate_database_before_start() {
         return 0
     fi
 
-    # `sito db migrate` needs a config v2 document to resolve server.data_dir.
-    # Config auto-migration is deferred, so refuse to migrate (and keep the new
-    # 2.0 binary installed) instead of rolling back to a 1.9.x binary that
-    # cannot read the v2 document or run this recovery command.
     local data_dir db_path config_version backups_before
     data_dir="$(read_config_data_dir "${CONFIG_FILE}")"
     db_path="${data_dir%/}/stats.db"
@@ -585,6 +674,10 @@ migrate_database_before_start() {
         return 0
     fi
 
+    # Final safety net: `sito db migrate` needs a config v2 document. The
+    # installer already ran the automatic migration above; reaching this branch
+    # means it was skipped or produced an unexpected version, so fail closed
+    # rather than pair a v1 config with the new binary.
     config_version="$(read_config_version "${CONFIG_FILE}")"
     if [ "${config_version}" != "2" ]; then
         echo "Error: ${CONFIG_FILE} is not config v2 (config_version='${config_version}')." >&2
@@ -960,15 +1053,17 @@ if [ -f "${INSTALL_BIN}" ]; then
     apply_capabilities
 fi
 
-# 6b. Migrate the stats database before the new server starts. Only an upgrade
-# can have an existing database, and only a systemd install starts the service
-# here; without systemd the operator supervises the binary and runs the
-# migration explicitly.
+# 6b. Migrate the config and then the stats database before the new server
+# starts. Only an upgrade can have an existing v1 config or database, and only a
+# systemd install starts the service here; without systemd the operator
+# supervises the binary and runs the migrations explicitly.
 if have_systemctl; then
+    migrate_config_before_start
     migrate_database_before_start
 elif [ "${IS_UPGRADE}" -eq 1 ]; then
     echo "Notice: systemd is unavailable, so the service was not started." >&2
-    echo "Notice: run '${INSTALL_BIN} db migrate --config ${CONFIG_FILE}' manually before starting the new binary." >&2
+    echo "Notice: if ${CONFIG_FILE} is still config v1, run '${INSTALL_BIN} config migrate --from v1 --to v2 --backup --config ${CONFIG_FILE}'." >&2
+    echo "Notice: then run '${INSTALL_BIN} db migrate --config ${CONFIG_FILE}' manually before starting the new binary." >&2
 fi
 
 # 7. Install systemd service. Prefer the unit shipped in the release archive
