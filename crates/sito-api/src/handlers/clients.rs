@@ -1580,6 +1580,32 @@ mod tests {
         .0;
         assert!(cleared.upstream_weights.is_none());
 
+        // Out-of-range map values are rejected with 400 even though the JSON
+        // type is accepted and only core validation knows the bound.
+        for bad in [0_u32, 101_u32] {
+            let err = update_client(
+                operator(),
+                State(ctx.clone()),
+                Extension(ApplyHooks::default()),
+                Path("phone".to_string()),
+                Json(UpdateClientRequest {
+                    upstream_weights: Some(std::collections::BTreeMap::from([(
+                        "9.9.9.9".to_string(),
+                        bad,
+                    )])),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect_err("out-of-range weight must be rejected");
+            assert_eq!(err.status, 400, "weight {bad}: {}", err.detail);
+            assert!(
+                err.detail.contains("between 1 and 100"),
+                "weight {bad}: got {}",
+                err.detail
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 

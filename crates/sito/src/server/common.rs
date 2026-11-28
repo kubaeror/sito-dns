@@ -93,14 +93,37 @@ pub(crate) async fn build_scoped_upstreams(
         // is index-aligned with this scope's `servers`, so it is safe to hand
         // to the manager as a normal `weights` list.
         upstream_cfg.weights = weights;
-        let manager = UpstreamManager::from_config(&upstream_cfg, &bootstrap)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to initialize per-client upstreams for client '{}': {e}",
-                    entry.name
-                )
-            })?;
+        // A weight edit changes the reuse key but not the server set. Carry
+        // the previous manager's health state over by server name instead of
+        // resurrecting a known-down upstream as Healthy.
+        let previous = existing.values().find(|manager| {
+            manager
+                .server_names()
+                .iter()
+                .map(String::as_str)
+                .eq(servers.iter().map(String::as_str))
+        });
+        let manager = if let Some(previous) = previous {
+            let prepared = previous
+                .prepare(&upstream_cfg, &bootstrap)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to initialize per-client upstreams for client '{}': {e}",
+                        entry.name
+                    )
+                })?;
+            UpstreamManager::from_prepared(prepared)
+        } else {
+            UpstreamManager::from_config(&upstream_cfg, &bootstrap)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to initialize per-client upstreams for client '{}': {e}",
+                        entry.name
+                    )
+                })?
+        };
         info!(
             client = %entry.name,
             servers = ?servers,
