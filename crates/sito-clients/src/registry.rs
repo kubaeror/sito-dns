@@ -573,6 +573,7 @@ impl ClientRegistry {
             policy.ignore_stats = e.ignore_stats;
             policy.use_global_upstreams = e.use_global_upstreams;
             policy.upstreams.clone_from(&e.upstreams);
+            policy.upstream_weights.clone_from(&e.upstream_weights);
             policy.trusted = e.trusted;
         }
 
@@ -1689,6 +1690,7 @@ schedule_enabled = true
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }];
 

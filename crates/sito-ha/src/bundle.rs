@@ -1719,6 +1719,73 @@ tablet = "client_shared_secret_9876"
         );
     }
 
+    /// F1: per-client scoped upstream weights are shared configuration and
+    /// must travel in the bundle, while node-local client secrets remain
+    /// stripped.
+    #[test]
+    fn test_ha_sanitizer_replicates_per_client_weights_and_strips_secrets() {
+        let master_toml = r#"
+config_version = 2
+
+[server]
+role = "master"
+instance_name = "master-prod"
+
+[upstream]
+servers = ["1.1.1.1", "1.0.0.1"]
+weights = [3, 1]
+
+[clients]
+[[clients.entries]]
+name = "phone"
+use_global_upstreams = false
+upstreams = ["1.1.1.1", "9.9.9.9"]
+
+[clients.entries.upstream_weights]
+"9.9.9.9" = 20
+
+[clients.client_id_secrets]
+phone = "client_shared_secret_9876"
+"#;
+        let config = sito_core::config::Config::from_toml_str(master_toml)
+            .expect("weighted per-client config is valid");
+        let bundle = build_config_bundle(&config, master_toml, 4, 1, &[])
+            .expect("per-client weighted bundle builds");
+
+        assert!(
+            bundle.config_toml.contains("upstream_weights")
+                && bundle.config_toml.contains("9.9.9.9"),
+            "per-client weights must be in the bundle: {}",
+            bundle.config_toml
+        );
+        assert!(
+            !bundle.config_toml.contains("client_id_secrets")
+                && !bundle.config_toml.contains("client_shared_secret_9876"),
+            "node-local client secrets must never travel: {}",
+            bundle.config_toml
+        );
+        let parsed = sito_core::config::Config::from_toml_str(&bundle.config_toml)
+            .expect("sanitized per-client weighted bundle parses as config v2");
+        let clients = parsed
+            .clients
+            .as_ref()
+            .and_then(toml::Value::as_table)
+            .expect("structured clients are replicated");
+        assert!(clients.get("client_id_secrets").is_none());
+        let entries = clients
+            .get("entries")
+            .and_then(toml::Value::as_array)
+            .expect("client entries");
+        let weights = entries[0]
+            .get("upstream_weights")
+            .and_then(toml::Value::as_table)
+            .expect("per-client weights survive the bundle");
+        assert_eq!(
+            weights.get("9.9.9.9").and_then(toml::Value::as_integer),
+            Some(20)
+        );
+    }
+
     #[test]
     fn sanitized_configs_equal_ignores_formatting_but_detects_value_changes() {
         let a = "config_version = 2\n[server]\nrole = \"slave\"\n";

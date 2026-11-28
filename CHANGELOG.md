@@ -29,12 +29,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   not a health failure and produces no RTT sample or error series; an overall
   parallel timeout still records its final `unattributed`/`timeout` error
   exactly once. `UpstreamAttempt` is a BC-6 source change.
-- Weighted upstream balancing: optional `upstream.weights` and
-  `per_domain.weights` (1–100, default 1) with weighted `load_balance`
-  selection, ordered failover fallback, upstream-page add/edit controls,
-  REST `UpstreamConfigDto.weights`, and HA bundle replication. Global weights
-  apply to `upstream.servers`; per-domain weights are config-file-only and
-  per-client scoped upstream lists remain unweighted (round-robin).
+- Weighted upstream balancing: optional `upstream.weights`,
+  `per_domain.weights` and per-client `clients.entries[].upstream_weights`
+  (1–100, default 1) with weighted `load_balance` selection, ordered failover
+  fallback, upstream-page add/edit controls, REST `UpstreamConfigDto.weights`
+  and `ClientDto.upstream_weights`, and HA bundle replication. Global weights
+  apply to `upstream.servers`; per-domain weights are config-file-only. Per-client
+  scopes resolve an explicit weight first, then the matching global server
+  name, then the default 1; weights for targets outside the entry's `upstreams`
+  are rejected. No weight can bypass health, failover, parallel or timeout
+  behavior.
 
 ### Fixed
 - Stale upstream metrics are now pruned across every upstream scope. The

@@ -73,7 +73,10 @@ pub(crate) async fn build_scoped_upstreams(
                 entry.name
             );
         }
-        let key = sito_runtime::scoped_upstream_key(config, servers);
+        let weights = config
+            .upstream
+            .resolve_client_weights(servers, &entry.upstream_weights);
+        let key = sito_runtime::scoped_upstream_key(config, servers, &weights);
         if scoped.contains_key(&key) {
             continue;
         }
@@ -84,11 +87,12 @@ pub(crate) async fn build_scoped_upstreams(
         let mut upstream_cfg = config.upstream.clone();
         upstream_cfg.servers.clone_from(servers);
         upstream_cfg.per_domain.clear();
-        // `upstream.weights` is index-aligned with the global `servers` list.
-        // A scoped client has an unrelated server list, so inheriting the
-        // global weights would apply them by position to the wrong servers.
-        // Per-client scopes are deliberately unweighted (round-robin).
-        upstream_cfg.weights.clear();
+        // Weights are per-client: an explicit `upstream_weights` entry wins,
+        // a target that also exists in the global server list inherits that
+        // global weight, and everything else defaults to 1. The resolved list
+        // is index-aligned with this scope's `servers`, so it is safe to hand
+        // to the manager as a normal `weights` list.
+        upstream_cfg.weights = weights;
         let manager = UpstreamManager::from_config(&upstream_cfg, &bootstrap)
             .await
             .map_err(|e| {

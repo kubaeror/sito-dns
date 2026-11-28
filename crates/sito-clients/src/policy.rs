@@ -1,7 +1,7 @@
 //! Effective policy representation for resolved client requests.
 
 use crate::safe_search::YouTubeSafeSearchMode;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Merged policy resolving client flags, group rules, schedules, and active blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +12,9 @@ pub struct EffectivePolicy {
     pub ignore_stats: bool,
     pub use_global_upstreams: bool,
     pub upstreams: Option<Vec<String>>,
+    /// Explicit per-client upstream weights; the query path resolves these
+    /// against `upstream.weights` before looking up the scoped manager.
+    pub upstream_weights: BTreeMap<String, u32>,
     pub trusted: bool,
     pub lists: Vec<String>,
     pub custom_rules: Vec<String>,
@@ -32,6 +35,7 @@ impl Default for EffectivePolicy {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: BTreeMap::new(),
             trusted: false,
             lists: Vec::new(),
             custom_rules: Vec::new(),

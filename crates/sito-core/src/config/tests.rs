@@ -1355,6 +1355,54 @@ fn test_per_domain_upstream_weights_validate_and_round_trip() {
     );
 }
 
+/// Per-client scope weights resolve explicit > inherited > default by target
+/// name, never by the global list position.
+#[test]
+fn test_client_scope_weight_resolution_precedence() {
+    let mut upstream = UpstreamConfig {
+        servers: vec![
+            "1.1.1.1".to_string(),
+            "1.0.0.1".to_string(),
+            "9.9.9.9".to_string(),
+        ],
+        weights: vec![5, 7, 9],
+        ..UpstreamConfig::default()
+    };
+    let scope = vec![
+        "9.9.9.9".to_string(),
+        "1.1.1.1".to_string(),
+        "8.8.8.8".to_string(),
+    ];
+
+    // Explicit wins; matching global servers inherit by name even when their
+    // position in the scope differs; an unknown server defaults to 1.
+    let explicit = std::collections::BTreeMap::from([("9.9.9.9".to_string(), 40)]);
+    assert_eq!(
+        upstream.resolve_client_weights(&scope, &explicit),
+        vec![40, 5, 1]
+    );
+    assert_eq!(
+        upstream.resolve_client_weights(&scope, &std::collections::BTreeMap::new()),
+        vec![9, 5, 1]
+    );
+
+    // A weight-less global list expands to 1, so inheritance is still the
+    // documented default rather than a missing value.
+    upstream.weights.clear();
+    assert_eq!(
+        upstream.resolve_client_weights(&scope, &std::collections::BTreeMap::new()),
+        vec![1, 1, 1]
+    );
+
+    // A duplicate scope entry resolves each occurrence independently and
+    // keeps the returned vector aligned with the scope list.
+    let duplicate_scope = vec!["1.1.1.1".to_string(), "1.1.1.1".to_string()];
+    assert_eq!(
+        upstream.resolve_client_weights(&duplicate_scope, &std::collections::BTreeMap::new()),
+        vec![1, 1]
+    );
+}
+
 /// F1: weights survive the loader/serializer round trip and remain aligned
 /// with the server list (the utilities/UI edit the same document).
 #[test]
@@ -1663,7 +1711,7 @@ group = "kids"
 ignore_query_log = false
 ignore_stats = false
 use_global_upstreams = true
-upstreams = ["1.1.1.1"]
+upstreams = ["2001:db8::1"]
 trusted = false
 
 [clients.entries.upstream_weights]

@@ -1,6 +1,7 @@
 //! REST API request and response data transfer objects with OpenAPI schema annotations.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use utoipa::{IntoParams, ToSchema};
 
 /// System status response.
@@ -231,6 +232,10 @@ pub struct ClientDto {
     /// Per-client upstream server list; only changed when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstreams: Option<Vec<String>>,
+    /// Per-client upstream weights keyed by an exact entry from `upstreams`.
+    /// Only changed when present; an empty map clears explicit weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_weights: Option<BTreeMap<String, u32>>,
     /// Whether the client is a trusted resolver; only changed when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<bool>,
@@ -269,6 +274,8 @@ pub struct UpdateClientRequest {
     pub use_global_upstreams: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstreams: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_weights: Option<BTreeMap<String, u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<bool>,
 }

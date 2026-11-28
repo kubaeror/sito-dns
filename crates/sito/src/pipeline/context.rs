@@ -67,7 +67,10 @@ impl<'a> PipelineContext<'a> {
                 // every inherited `[upstream]` setting the manager was built
                 // with. A plain `servers.join(",")` lookup silently fell back
                 // to the global upstreams in production.
-                let key = sito_runtime::scoped_upstream_key(config, servers);
+                let weights = config
+                    .upstream
+                    .resolve_client_weights(servers, &policy.upstream_weights);
+                let key = sito_runtime::scoped_upstream_key(config, servers, &weights);
                 pipeline.scoped_upstreams.load().get(&key).cloned()
             })
         };

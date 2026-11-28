@@ -284,12 +284,16 @@ schema also fails the fixture test.
 - The 2.0 reserved fields are optional and inert until their feature lands:
   `web.idempotency_enabled` (default `true`), `web.idempotency_ttl_hours`
   (default `24`, range `1`–`168`), `web.idempotency_max_entries` (default
-  `10000`, range `100`–`100000`), `stats.watermark_skip` (default `false`),
+  `10000`, range `100`–`100000`), `stats.watermark_skip` (default `false`) and
   `ha.promotion.state_distribution` (default `"manual"`; allowed
-  `"manual"`/`"public_artifacts"`/`"encrypted_key"`) and the raw
-  `clients.entries[].upstream_weights` table (target → `1`–`100`, empty table
-  allowed). They load, validate and serialize, but no runtime path reads them
-  in 2.0.
+  `"manual"`/`"public_artifacts"`/`"encrypted_key"`). They load, validate and
+  serialize, but no runtime path reads them in 2.0.
+- `clients.entries[].upstream_weights` became live: it weights a client's
+  scoped `upstreams` list (target → `1`–`100`, default `1`). A target must be
+  present in that entry's `upstreams`; an explicit value wins, a matching
+  global `upstream.servers` name inherits its global weight, and everything
+  else defaults to `1`. The map is preserved by typed client/API writers and
+  the HA bundle; the web UI remains config-file/API-only for this field.
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including
   `/api/v2/config/restart-required`.

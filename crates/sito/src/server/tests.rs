@@ -69,6 +69,7 @@ fn scoped_clients(servers: &[&str]) -> sito_clients::ClientsConfig {
         ignore_stats: false,
         use_global_upstreams: false,
         upstreams: Some(servers.iter().map(|server| (*server).to_string()).collect()),
+        upstream_weights: Default::default(),
         trusted: false,
     });
     clients
@@ -108,15 +109,17 @@ async fn test_scoped_upstream_reload_rebuilds_on_allow_private_targets_change() 
     );
 }
 
-/// F1: per-client scoped upstream lists are unweighted. They must never
-/// inherit the global index-aligned weight list, and a global weight change
-/// must not reweight or rebuild an unrelated scoped manager.
+/// F1: per-client scoped upstream lists resolve weights as explicit >
+/// inherited global (by matching target name) > default 1.
 #[tokio::test]
-async fn test_scoped_upstreams_do_not_inherit_global_weights() {
+async fn test_scoped_upstreams_resolve_explicit_and_inherited_weights() {
     let mut config = Config::default();
     config.upstream.servers = vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()];
     config.upstream.weights = vec![100, 1];
-    let clients = scoped_clients(&["udp://127.0.0.1:53", "udp://127.0.0.2:53"]);
+    let mut clients = scoped_clients(&["1.1.1.1", "udp://127.0.0.1:53", "udp://127.0.0.2:53"]);
+    clients.entries[0]
+        .upstream_weights
+        .insert("udp://127.0.0.1:53".to_string(), 7);
 
     let first = build_scoped_upstreams(&config, &clients, &HashMap::new())
         .await
@@ -126,28 +129,40 @@ async fn test_scoped_upstreams_do_not_inherit_global_weights() {
     let first_manager = first.values().next().unwrap().clone();
     assert_eq!(
         first_manager.weights(),
-        vec![1, 1],
-        "scoped lists must not inherit global weights by position"
+        vec![100, 7, 1],
+        "explicit weight wins, a matching global server inherits by name, and unknown servers default to 1"
     );
 
-    // Changing only the global weight list keeps the scoped key stable and
-    // reuses the existing manager (and its all-1 weights).
+    // Changing only the global weight list changes the inherited weight, so
+    // the scope key changes and the manager is rebuilt with the new value.
     config.upstream.weights = vec![1, 100];
     let second = build_scoped_upstreams(&config, &clients, &first)
         .await
         .expect("scoped upstreams must rebuild/reuse");
     assert_eq!(second.len(), 1);
-    assert_eq!(
-        second.keys().next().unwrap(),
-        &first_key,
-        "global weights must not be part of the scoped reuse key"
-    );
+    let second_key = second.keys().next().unwrap().clone();
     let second_manager = second.values().next().unwrap().clone();
-    assert!(
-        Arc::ptr_eq(&first_manager, &second_manager),
-        "a global weight change must not rebuild an unweighted scoped manager"
+    assert_ne!(
+        second_key, first_key,
+        "an inherited global weight change must change the scoped reuse key"
     );
-    assert_eq!(second_manager.weights(), vec![1, 1]);
+    assert!(
+        !Arc::ptr_eq(&first_manager, &second_manager),
+        "an inherited global weight change must rebuild the scoped manager"
+    );
+    assert_eq!(second_manager.weights(), vec![1, 7, 1]);
+
+    // Same servers, different explicit weights => distinct managers so one
+    // client cannot silently inherit another client's weighting.
+    let mut other = clients.clone();
+    other.entries[0]
+        .upstream_weights
+        .insert("udp://127.0.0.2:53".to_string(), 50);
+    let third = build_scoped_upstreams(&config, &other, &HashMap::new())
+        .await
+        .expect("weighted scope must build");
+    assert_ne!(third.keys().next().unwrap(), &second_key);
+    assert_eq!(third.values().next().unwrap().weights(), vec![1, 7, 50]);
 }
 
 /// The reuse key must also change when inherited connection settings change,
@@ -158,32 +173,41 @@ fn test_scoped_upstream_key_includes_inherited_settings() {
 
     let mut config = Config::default();
     let servers = vec!["tls://dns.example".to_string()];
-    let base = scoped_upstream_key(&config, &servers);
+    let weights = vec![1];
+    let base = scoped_upstream_key(&config, &servers, &weights);
 
     config.upstream.bootstrap = vec!["1.1.1.1".parse().unwrap()];
-    assert_ne!(base, scoped_upstream_key(&config, &servers));
+    assert_ne!(base, scoped_upstream_key(&config, &servers, &weights));
 
     let mut config = Config::default();
     config.upstream.timeout_ms += 1;
-    assert_ne!(base, scoped_upstream_key(&config, &servers));
+    assert_ne!(base, scoped_upstream_key(&config, &servers, &weights));
 
     let mut config = Config::default();
     config.upstream.strategy = sito_core::config::UpstreamStrategy::Parallel;
-    assert_ne!(base, scoped_upstream_key(&config, &servers));
+    assert_ne!(base, scoped_upstream_key(&config, &servers, &weights));
 
     let mut config = Config::default();
     config.upstream.pool_size += 1;
-    assert_ne!(base, scoped_upstream_key(&config, &servers));
+    assert_ne!(base, scoped_upstream_key(&config, &servers, &weights));
 
     let mut config = Config::default();
     config.upstream.allow_private_targets = true;
-    assert_ne!(base, scoped_upstream_key(&config, &servers));
+    assert_ne!(base, scoped_upstream_key(&config, &servers, &weights));
 
-    // Weights are intentionally absent from the key: scoped upstreams never
-    // inherit them, so a global weight edit must not churn scoped managers.
-    let mut config = Config::default();
-    config.upstream.weights = vec![5, 1];
-    assert_eq!(base, scoped_upstream_key(&config, &servers));
+    // Resolved weights are part of the key: clients sharing a server list but
+    // weighting it differently must not share one manager.
+    let config = Config::default();
+    assert_ne!(
+        base,
+        scoped_upstream_key(&config, &servers, &[2]),
+        "different resolved weights must not reuse a scoped manager"
+    );
+    assert_eq!(
+        base,
+        scoped_upstream_key(&config, &servers, &[1]),
+        "equal resolved weights must keep the key stable"
+    );
 }
 
 /// I5 regression: the production `init_ha` call site records the
@@ -923,6 +947,7 @@ async fn test_scoped_upstream_construction_failure_aborts_prepare() {
                 ignore_stats: false,
                 use_global_upstreams: false,
                 upstreams,
+                upstream_weights: Default::default(),
                 trusted: false,
             }],
             ..Default::default()

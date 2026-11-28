@@ -2674,6 +2674,7 @@ mod tests {
              [clients]\n\
              [[clients.entries]]\n\
              name = \"phone\"\n\
+             upstreams = [\"1.1.1.1\", \"dns.quad9.net\"]\n\
              [clients.entries.upstream_weights]\n\
              \"1.1.1.1\" = 50\n\
              \"dns.quad9.net\" = 100\n",
@@ -2721,20 +2722,26 @@ mod tests {
             ),
             (
                 "weight zero",
-                "[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
                  [clients.entries.upstream_weights]\n\"1.1.1.1\" = 0\n",
                 "upstream_weights",
             ),
             (
                 "weight above the bound",
-                "[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
                  [clients.entries.upstream_weights]\n\"1.1.1.1\" = 101\n",
                 "upstream_weights",
             ),
             (
                 "invalid target",
-                "[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
                  [clients.entries.upstream_weights]\n\"not a target!\" = 10\n",
+                "upstream_weights",
+            ),
+            (
+                "target outside the client scope",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
+                 [clients.entries.upstream_weights]\n\"9.9.9.9\" = 10\n",
                 "upstream_weights",
             ),
         ] {

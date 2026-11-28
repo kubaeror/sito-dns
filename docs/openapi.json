@@ -5307,6 +5307,21 @@
             ],
             "description": "Whether the client is a trusted resolver; only changed when present."
           },
+          "upstream_weights": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Per-client upstream weights keyed by an exact entry from `upstreams`.\nOnly changed when present; an empty map clears explicit weights.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "upstreams": {
             "type": [
               "array",
@@ -7103,6 +7118,20 @@
               "boolean",
               "null"
             ]
+          },
+          "upstream_weights": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "upstreams": {
             "type": [

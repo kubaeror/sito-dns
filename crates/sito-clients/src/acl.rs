@@ -609,6 +609,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }
     }
@@ -916,6 +917,7 @@ mod tests {
         // deny default is unchanged by a client entry with policy flags.
         let mut cfg = config(AclDefaultPolicy::Deny, &[], &[]);
         cfg.entries = vec![ClientEntryConfig {
+            upstream_weights: Default::default(),
             trusted: true,
             ..entry("trusted-laptop", &["192.0.2.10"])
         }];

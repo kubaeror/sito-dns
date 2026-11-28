@@ -505,6 +505,7 @@ mod tests {
                     ignore_stats: true,
                     use_global_upstreams: false,
                     upstreams: Some(vec![addr_a.to_string()]),
+                    upstream_weights: Default::default(),
                     trusted: false,
                 },
                 ClientEntryConfig {
@@ -515,6 +516,7 @@ mod tests {
                     ignore_stats: false,
                     use_global_upstreams: false,
                     upstreams: Some(vec![addr_b.to_string()]),
+                    upstream_weights: Default::default(),
                     trusted: false,
                 },
             ],

@@ -185,6 +185,8 @@ fn client_to_dto(entry: &ClientEntryConfig, secret: Option<&String>, reveal: boo
         ignore_stats: entry.ignore_stats,
         use_global_upstreams: Some(entry.use_global_upstreams),
         upstreams: entry.upstreams.clone(),
+        upstream_weights: (!entry.upstream_weights.is_empty())
+            .then(|| entry.upstream_weights.clone()),
         trusted: Some(entry.trusted),
         has_secret,
         secret_hint,
@@ -201,6 +203,29 @@ fn ensure_secret_available(
         if name != entry_name && existing == secret {
             return Err(ProblemDetails::conflict(format!(
                 "Client ID secret is already used by client '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the per-client weight map before persisting an API write.
+///
+/// The shared config validator checks the same rules on the serialized TOML;
+/// doing it here returns a 400 that names the offending target instead of a
+/// generic apply failure.
+fn validate_upstream_weights(entry: &ClientEntryConfig) -> Result<(), ProblemDetails> {
+    let scope = entry.upstreams.as_deref().unwrap_or(&[]);
+    for (target, weight) in &entry.upstream_weights {
+        if !(1..=sito_core::config::MAX_UPSTREAM_WEIGHT).contains(weight) {
+            return Err(ProblemDetails::bad_request(format!(
+                "weight for upstream target '{target}' must be between 1 and {}",
+                sito_core::config::MAX_UPSTREAM_WEIGHT
+            )));
+        }
+        if !scope.iter().any(|server| server == target) {
+            return Err(ProblemDetails::bad_request(format!(
+                "upstream_weights target '{target}' is not in this client's upstreams list"
             )));
         }
     }
@@ -341,8 +366,10 @@ pub async fn create_client(
         ignore_stats: payload.ignore_stats,
         use_global_upstreams: payload.use_global_upstreams.unwrap_or(true),
         upstreams: payload.upstreams.clone(),
+        upstream_weights: payload.upstream_weights.clone().unwrap_or_default(),
         trusted: payload.trusted.unwrap_or(false),
     };
+    validate_upstream_weights(&entry)?;
 
     if let Some(ref secret) = secret {
         ensure_secret_available(&cfg, &entry.name, secret)?;
@@ -486,8 +513,13 @@ pub async fn update_client(
             .use_global_upstreams
             .unwrap_or(existing.use_global_upstreams),
         upstreams: payload.upstreams.clone().or(existing.upstreams.clone()),
+        upstream_weights: payload
+            .upstream_weights
+            .clone()
+            .unwrap_or_else(|| existing.upstream_weights.clone()),
         trusted: payload.trusted.unwrap_or(existing.trusted),
     };
+    validate_upstream_weights(&entry)?;
 
     // Keep the shared secret in sync: renames carry it over, replacing the
     // identifier lists sets or clears it, partial updates leave it untouched.
@@ -1186,6 +1218,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: false,
             upstreams: Some(vec!["9.9.9.9".to_string()]),
+            upstream_weights: Default::default(),
             trusted: true,
         });
         cfg.entries.push(ClientEntryConfig {
@@ -1196,6 +1229,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         });
         save_clients_config(&ctx, &cfg).await.unwrap();
@@ -1264,6 +1298,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: None,
             upstreams: None,
+            upstream_weights: None,
             trusted: None,
             has_secret: false,
             secret_hint: None,
@@ -1415,6 +1450,139 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// WR-1: per-client upstream weights round-trip through the REST client
+    /// DTO, are preserved by partial updates, and reject targets outside the
+    /// entry's scope.
+    #[tokio::test]
+    async fn test_client_upstream_weights_api_round_trip_and_validation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito_clients_weights_{}", rand::random::<u64>()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let ctx = mock_context(&temp_dir).await;
+
+        let dto = ClientDto {
+            name: "phone".to_string(),
+            ip: vec!["10.0.0.20".to_string()],
+            mac: Vec::new(),
+            subnet: Vec::new(),
+            group: "default".to_string(),
+            doh_path: None,
+            dot_sni: None,
+            ignore_query_log: false,
+            ignore_stats: false,
+            use_global_upstreams: Some(false),
+            upstreams: Some(vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()]),
+            upstream_weights: Some(std::collections::BTreeMap::from([(
+                "9.9.9.9".to_string(),
+                25,
+            )])),
+            trusted: None,
+            has_secret: false,
+            secret_hint: None,
+        };
+        let (status, Json(created)) = create_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(dto),
+        )
+        .await
+        .expect("weighted client must be created");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            created
+                .upstream_weights
+                .as_ref()
+                .and_then(|weights| weights.get("9.9.9.9")),
+            Some(&25)
+        );
+
+        // The typed writer must keep the field in the persisted TOML.
+        let persisted: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&ctx.config_path).expect("persisted config"))
+                .unwrap();
+        let entries = persisted
+            .get("clients")
+            .and_then(toml::Value::as_table)
+            .and_then(|clients| clients.get("entries"))
+            .and_then(toml::Value::as_array)
+            .expect("persisted client entries");
+        assert_eq!(
+            entries[0]
+                .get("upstream_weights")
+                .and_then(toml::Value::as_table)
+                .and_then(|weights| weights.get("9.9.9.9"))
+                .and_then(toml::Value::as_integer),
+            Some(25)
+        );
+
+        // A partial update that does not mention weights preserves them.
+        let updated = update_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Path("phone".to_string()),
+            Json(UpdateClientRequest {
+                ignore_stats: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("partial update must keep weights")
+        .0;
+        assert_eq!(
+            updated
+                .upstream_weights
+                .as_ref()
+                .and_then(|weights| weights.get("9.9.9.9")),
+            Some(&25)
+        );
+
+        // A weight for a target outside the scope is a 400 and is not saved.
+        let err = update_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Path("phone".to_string()),
+            Json(UpdateClientRequest {
+                upstream_weights: Some(std::collections::BTreeMap::from([(
+                    "8.8.8.8".to_string(),
+                    10,
+                )])),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("unknown weighted target must be rejected");
+        assert_eq!(err.status, 400);
+        assert!(err.detail.contains("8.8.8.8"), "got: {}", err.detail);
+        assert_eq!(
+            load_clients_config(&ctx).entries[0]
+                .upstream_weights
+                .get("9.9.9.9"),
+            Some(&25),
+            "a rejected update must not alter the stored weights"
+        );
+
+        // An explicitly empty map clears the weights.
+        let cleared = update_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Path("phone".to_string()),
+            Json(UpdateClientRequest {
+                upstream_weights: Some(std::collections::BTreeMap::new()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("empty map clears weights")
+        .0;
+        assert!(cleared.upstream_weights.is_none());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[tokio::test]
     async fn test_group_update_preserves_unset_fields() {
         let temp_dir =
@@ -1562,6 +1730,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         });
         save_clients_config(&ctx, &cfg).await.expect("seed group");

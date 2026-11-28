@@ -1000,6 +1000,7 @@ async fn test_ha_apply_does_not_materialize_acl_defaults() {
         ignore_stats: false,
         use_global_upstreams: true,
         upstreams: None,
+        upstream_weights: Default::default(),
         trusted: false,
     });
     let bundle = test_bundle(
