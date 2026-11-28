@@ -561,7 +561,8 @@ Proposed exact keys:
 
 ```toml
 [ha.promotion]
-# Opt-in. Default false. When false, the rest of this table is inert.
+# Opt-in. Default false. When false, the rest of this table is inert except
+# `backend` and `state_distribution`, whose values are always validated.
 enabled = false
 
 # Exactly one slave in the cluster is the candidate.
@@ -602,7 +603,7 @@ token_file = "/etc/sito/witness.token"  # 0600, one shared cluster token
 
 | Key | Type | Default | Validation (when `enabled = true`) | Meaning |
 |---|---|---|---|---|
-| `enabled` | boolean | `false` | — | Master gate. When false, all promotion bounds are not validated and the feature is inert. |
+| `enabled` | boolean | `false` | — | Master gate. When false, promotion bounds are not validated except `backend` and `state_distribution`; the feature is inert. |
 | `candidate` | boolean | `false` | Requires `server.role = "slave"` | This node may try to acquire the lease after master loss. Exactly one per cluster. |
 | `cluster_id` | string | none | Required; 1–64 chars `[A-Za-z0-9._-]`; must match the witness | Prevents cross-cluster lease use. |
 | `node_id` | string | none | Required; 1–64 chars `[A-Za-z0-9._-]`; unique per node | Durable node identity; the witness holder is `node_id/boot_uuid`. |
@@ -622,8 +623,9 @@ When `enabled = false`, the promotion field bounds are **not** validated, so an
 existing config with `ha.ping_interval_secs = 30` and no promotion keys loads
 unchanged. `candidate`, `require_manual_confirmation` and the witness fields
 are inert (a `candidate = true` on a master logs a warning, not an error).
-`backend` is the exception: its value is validated even when disabled so a typo
-or unsupported backend is caught immediately. The derived heartbeat default is
+`backend` and `state_distribution` are the exceptions: their values are
+validated even when disabled so a typo or unsupported mode is caught
+immediately. The derived heartbeat default is
 `max(45, 3 × ping)`, so enabling on such a cluster yields `90` without
 hand-editing. An explicit `heartbeat_timeout_secs = 45` with `ping = 30` is
 rejected with an error naming the key; there is no upper bound, so

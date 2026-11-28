@@ -53,9 +53,10 @@ for this purpose.
 2. **Scope every key to `(principal, method, path)`.** A key from one account
    cannot replay or block another account's request, and the same key on a
    different method or path is a different operation.
-3. **Persist completed and in-progress records in a separate SQLite database,
-   `server.data_dir/idempotency.db`, mode `0600`.** It is not `stats.db`, is not
-   part of the stats schema, and does not change stats schema v2.
+3. **Persist pending, completed and unknown-outcome records in a separate
+   SQLite database, `server.data_dir/idempotency.db`, mode `0600`.** It is not
+   `stats.db`, is not part of the stats schema, and does not change stats schema
+   v2.
 4. **Replay the original response for the same key and same request.** Store
    the status, a safe subset of response headers, and the response body, and
    return them without executing the handler again.
@@ -66,13 +67,18 @@ for this purpose.
    copy.
 7. **Expire records after `web.idempotency_ttl_hours` (default 24 h) and bound
    the store with `web.idempotency_max_entries` (default 10 000).**
-8. **Never store credentials or re-authentication material.** No
+8. **Never rerun a request whose outcome is unknown.** A completion-store commit
+   failure, a handler 5xx or an expired pending lease records `unknown`; the
+   same key returns `409 idempotency_unknown` and is not executed again until
+   the TTL. Cleanup promotes stale pending rows to `unknown`; it never deletes a
+   pending/unknown row to retry it.
+9. **Never store credentials or re-authentication material.** No
    `Authorization`, `Cookie`, `Set-Cookie`, `X-Reauth-Token` or equivalent is
    written to the database, the response replay or a log line.
-9. **Keep the store node-local.** It is not replicated. The API is master-only,
-   so a failover can lose replay state; this is documented as per-node
-   idempotency, not a cluster-wide exactly-once guarantee.
-10. **Roll out through the endpoint allowlist and a kill switch.** The initial
+10. **Keep the store node-local.** It is not replicated. The API is master-only,
+    so a failover can lose replay state; this is documented as per-node
+    idempotency, not a cluster-wide exactly-once guarantee.
+11. **Roll out through the endpoint allowlist and a kill switch.** The initial
     allowlist is deliberately narrow; token/user/authentication creation is
     excluded. `web.idempotency_enabled` (default `true` in 2.0.0) disables
     keyed processing without disabling the API.
@@ -147,15 +153,22 @@ retry is meaningful:
 
 | Method | Path | Notes |
 |---|---|---|
-| `PUT` | `/api/v2/config` | Full validated configuration apply. |
+| `PUT` | `/api/v2/config` | Full validated configuration apply; response is a message/status, not the config document. |
 | `POST` | `/api/v2/rewrites` | Create a rewrite. |
 | `PUT` | `/api/v2/rewrites/{id}` | Replace a rewrite. |
 | `DELETE` | `/api/v2/rewrites/{id}` | Delete a rewrite. |
 | `POST` | `/api/v2/clients/groups` | Create a client group. |
 | `PUT` | `/api/v2/clients/groups/{name}` | Replace a client group. |
-| `POST` | `/api/v2/filtering/lists` | Add a filter list. |
-| `PUT` | `/api/v2/filtering/lists/{id}` | Replace a filter list. |
-| `DELETE` | `/api/v2/filtering/lists/{id}` | Delete a filter list. |
+| `DELETE` | `/api/v2/filtering/lists/{id}` | Delete a filter list; the response is a generic message, not a list DTO. |
+
+`POST /api/v2/filtering/lists` and `PUT /api/v2/filtering/lists/{id}` are
+**excluded** from the first allowlist. Their response is a `FilterListDto`,
+which echoes the configured `url`; a filter-list URL can contain credentials or
+a private token in its userinfo or query string. Storing that body would put
+those values in `idempotency.db` and in every replay. A later revision may add
+these endpoints only with a redacted replay body (for example `url` replaced by
+its scheme/host or a hash), a test that proves no credential is persisted, and
+an explicit security review. For 2.0.0 they stay out.
 
 The following are **not** in the first allowlist:
 
@@ -179,10 +192,11 @@ The following are **not** in the first allowlist:
   endpoint whose response is not a bounded JSON document.
 
 The first implementation deliberately stops at the small table above. Client
-entry create/update/delete, config reload, filter refresh/rules, integration
-list refresh, query-log clear, upstream replacement and HA resync are useful
-future candidates, but each needs its own side-effect/replay review before it
-joins the allowlist. They are not part of WP-A.
+entry create/update/delete, config reload, filter-list create/update (private
+URL response), filter refresh/rules, integration list refresh, query-log clear,
+upstream replacement and HA resync are useful future candidates, but each needs
+its own side-effect/replay review before it joins the allowlist. They are not
+part of WP-A.
 
 The allowlist is a code constant, not a configuration key. Adding an endpoint
 requires this ADR to be amended (or a follow-up ADR) and the OpenAPI contract,
@@ -201,12 +215,13 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     path          TEXT    NOT NULL,  -- normalized concrete path
     idem_key      TEXT    NOT NULL,  -- opaque client value
     fingerprint   TEXT    NOT NULL,  -- BLAKE3 hex of method/path/query/body
-    state         TEXT    NOT NULL,  -- 'pending' | 'completed'
+    state         TEXT    NOT NULL,  -- 'pending' | 'completed' | 'unknown'
     status        INTEGER,           -- HTTP status when completed
     headers_json  TEXT,              -- allowlisted safe headers only
     body          BLOB,              -- capped response body
-    created_unix  INTEGER NOT NULL,
+    created_unix  INTEGER NOT NULL,  -- pending lease start
     completed_unix INTEGER,
+    unknown_unix  INTEGER,           -- when the outcome became unknown
     expires_unix  INTEGER NOT NULL,
     PRIMARY KEY (principal, method, path, idem_key)
 ) WITHOUT ROWID;
@@ -245,49 +260,66 @@ CREATE INDEX IF NOT EXISTS idempotency_keys_expiry
 2. **Header present, no record:** insert a `pending` row with `created_unix`
    and `expires_unix`, then execute the handler in the same request. The insert
    is a single `INSERT` that fails on the primary key; a concurrent insert
-   loses the race and follows step 4.
-3. **Handler completes:** in one transaction, update the row to `completed`
-   with the status, safe headers, capped body and `completed_unix`. Commit
-   before writing the response to the client. If the commit fails, do not
-   report success; return `503 idempotency_store_unavailable` and let the
-   client retry with the same key. The handler may already have mutated state;
-   this is the documented "unknown outcome" case, and the retry is why the key
-   exists.
-4. **Record exists, state `completed`, same fingerprint:** replay the stored
+   loses the race and follows step 6 (the existing-record path).
+3. **Handler completes with a deterministic result (2xx or deterministic 4xx):**
+   in one transaction, update the row to `completed` with the status, safe
+   headers, capped body and `completed_unix`. Commit before writing the response
+   to the client. If that commit fails, the outcome is no longer safe to retry:
+   the handler may already have mutated state and a second execution could
+   duplicate it. In a **separate** transaction, mark the row `unknown` with
+   `unknown_unix` and, when known, the handler status, then return
+   `409 idempotency_unknown`. If the `unknown` write also fails, return
+   `503 idempotency_store_unavailable` and leave the row `pending`; a later read
+   or the cleanup sweep promotes a stale pending row to `unknown`. No path
+   deletes a pending row in order to rerun the handler.
+4. **Handler returns a 5xx (or otherwise cannot prove a deterministic result):**
+   mark the row `unknown` with `unknown_unix` and the 5xx status in a separate
+   transaction and return the original 5xx response. The handler may have
+   partially mutated state, so a retry with the same key must not execute it
+   again. A 5xx that is emitted by infrastructure *before* the handler (body too
+   large, auth, RBAC, rate limit) never creates a pending row in the first
+   place.
+5. **Record exists, state `completed`, same fingerprint:** replay the stored
    status, safe headers and body. Do not execute the handler. Add
    `Idempotency-Replayed: true` to the response.
-5. **Record exists, same fingerprint, state `pending`:** return
-   `409 idempotency_in_progress` with `Retry-After: 1`. Do not execute. The
-   client retries with the same key; the first request's completion will turn
-   the record into a replay.
-6. **Record exists, different fingerprint:** return
+6. **Record exists, same fingerprint, state `pending`:** if the pending lease
+   has not expired, return `409 idempotency_in_progress` with `Retry-After: 1`.
+   Do not execute. If the pending lease has expired (older than 60 s), promote
+   the row to `unknown` in one transaction and return
+   `409 idempotency_unknown`. Never delete a pending row and rerun it.
+7. **Record exists, state `unknown`, same fingerprint:** return
+   `409 idempotency_unknown`. Do not execute and do not replace the marker. The
+   client must reconcile the resource or use a new key; the same key cannot
+   safely re-execute. If the original request later completes and the row has
+   not expired, it may transition `unknown` → `completed`; that is a more
+   informed result, not a second execution, and subsequent retries replay it.
+8. **Record exists, different fingerprint:** return
    `409 idempotency_key_reused`. Do not execute and do not replace the original
    record. The original success response remains replayable with its original
    body.
-7. **Record exists, state `pending`, older than 60 s:** treat it as abandoned
-   by a crashed or killed request. Delete it and retry the insert once. This is
-   the only case where a key can be reused after a pending entry; it is the
-   documented at-most-once residual after a process crash. A request that is
-   merely slow must complete within the server's request timeout; the timeout
-   is shorter than 60 s.
-8. **Expired record:** delete it and treat the request as new. A replay after
+9. **Expired record:** delete it and treat the request as new. A replay after
    the TTL can execute again; this is why the TTL is documented and why clients
-   should retry promptly.
-9. **Store full:** delete expired rows first, then the oldest `completed` rows,
-   in one transaction. If the store is still at
-   `web.idempotency_max_entries` because it is full of `pending` rows, return
-   `503 idempotency_store_full` with `Retry-After: 5`; do not execute. Pending
-   rows older than 60 s are reclaimed first, so a stuck store cannot persist.
-10. **Store unavailable:** if the database cannot be opened, written or read,
+   should retry promptly. `unknown` rows expire on the same TTL; cleanup must
+   not delete a `pending` or `unknown` row early. TTL expiry is the only path
+   that permits a new execution for a previously unknown key.
+10. **Store full:** delete expired rows first, then the oldest `completed` rows,
+    in one transaction. Do not evict `pending` or `unknown` rows before TTL;
+    evicting them would permit a rerun of an unknown outcome. If the store is
+    still at `web.idempotency_max_entries`, return `503
+    idempotency_store_full` with `Retry-After: 5`; do not execute. Pending rows
+    older than 60 s are promoted to `unknown` first (they still count toward the
+    cap until TTL), so a stuck pending row cannot be silently retried.
+11. **Store unavailable:** if the database cannot be opened, written or read,
     a request **with** a key returns `503 idempotency_store_unavailable`; a
     request without a key executes normally. The server does not silently drop
     the guarantee a client explicitly asked for.
 
 The cleanup sweep runs at startup, after a request when the store is at or
 above the cap, and then every 10 minutes. It is bounded (delete at most 1 000
-rows per transaction) so it cannot hold the write lock for a long time. Expiry
-is enforced on read as well as by the sweep, so a delayed sweep does not extend
-a key's lifetime.
+rows per transaction) so it cannot hold the write lock for a long time. It
+promotes stale `pending` rows to `unknown`, deletes only expired rows, and
+evicts only oldest `completed` rows. Expiry is enforced on read as well as by
+the sweep, so a delayed sweep does not extend a key's lifetime.
 
 ## Replay semantics
 
@@ -323,14 +355,15 @@ against the current policy, not the stored entry.
 
 ### What is not replayed
 
-- A `5xx` response is not stored as a completed replay. The pending row is
-  deleted so the client can retry the operation. The handler may have partially
-  mutated state; this is the same unknown-outcome case as a lost response and
-  is why the client retries with the same key. A subsequent successful attempt
-  is stored under that key.
+- A `5xx` response is not stored as a completed replay. The row becomes
+  `unknown`, because the handler may have partially mutated state and a second
+  execution could duplicate it. Retries with the same key return
+  `409 idempotency_unknown`; they do not re-execute. A client that needs to
+  proceed must reconcile the resource or use a new key.
 - A `429` from the API rate limiter is not stored. It is a transport-level
   rejection, not the operation's result; the client should retry later, and the
-  idempotency key remains usable.
+  idempotency key remains usable. A `429` emitted by a handler is treated as
+  `unknown`, because the handler may have run.
 - A request rejected before the handler (malformed body, invalid media type,
   authentication failure, RBAC failure) never creates a completed entry. A
   validation `400`/`422` produced by the handler **is** stored, because it is a
@@ -360,9 +393,10 @@ The stable short code in the table is also the Problem Details `type` suffix:
 | `413` | `idempotency_body_too_large` | Keyed request body exceeds the 1 MiB idempotency buffer; no row is created. |
 | `409` | `idempotency_key_reused` | Same scope and key, different fingerprint. |
 | `409` | `idempotency_in_progress` | Same scope, key and fingerprint, first request still pending; includes `Retry-After: 1`. |
+| `409` | `idempotency_unknown` | The handler ran but its outcome could not be durably completed, or it returned a 5xx; do not retry with this key. Includes the original status when known. |
 | `409` | `idempotency_replay_unavailable` | Completed entry whose response body exceeded the replay cap; includes the original status in the problem detail. |
 | `503` | `idempotency_store_unavailable` | Store cannot be opened, read or committed. |
-| `503` | `idempotency_store_full` | Store is at its entry cap and cannot reclaim pending rows; includes `Retry-After: 5`. |
+| `503` | `idempotency_store_full` | Store is at its entry cap and cannot evict pending/unknown rows without risking a duplicate; includes `Retry-After: 5`. |
 
 `425 Too Early` is **not** emitted in 2.0.0. `409` is used for both the
 in-progress and reuse conflicts because it is unambiguous for an
@@ -399,6 +433,11 @@ replacement.
   replay store from becoming a second copy of one-time tokens or session
   material and avoids replaying account-lifecycle changes before their audit
   semantics are defined.
+- **No private URLs.** Filter-list create/update are excluded because their
+  response echoes the configured list `url`, which can contain userinfo or a
+  private token. The allowlist only stores responses that are known not to
+  contain credentials or private endpoint URLs. Filter-list delete returns a
+  generic message and is safe.
 - **No side-channel replay.** A replay runs authentication/RBAC first, and an
   entry does not bypass current authorization. A response that was valid when
   stored is not returned to a principal that has since lost access.
@@ -475,17 +514,20 @@ store is repaired or the flag is disabled.
   example.
 - Document `400 invalid_idempotency_key`, `413 idempotency_body_too_large`,
   `409 idempotency_key_reused`, `409 idempotency_in_progress` (with
-  `Retry-After`), `409 idempotency_replay_unavailable`,
-  `503 idempotency_store_unavailable` and `503 idempotency_store_full` for those
-  operations. The `409` responses use the existing problem-details schema and
-  add the stable `urn:sito:api:<code>` values above.
+  `Retry-After`), `409 idempotency_unknown`,
+  `409 idempotency_replay_unavailable`, `503 idempotency_store_unavailable` and
+  `503 idempotency_store_full` for those operations. The `409` responses use the
+  existing problem-details schema and add the stable `urn:sito:api:<code>`
+  values above.
 - Document `Idempotency-Replayed: true` on a replayed response.
 - Do **not** add the parameter to excluded endpoints, including any
   `/api/v2/auth/*` user/token/credential operation.
 - The public API diff and migration guide note that the header is additive and
   optional; a client that does not send it sees no behavior change.
 - The OpenAPI drift test must fail if an allowlisted operation lacks the
-  parameter or if an excluded credential operation gains it.
+  parameter, if an excluded credential/user/token operation gains it, or if
+  `POST /api/v2/filtering/lists` or `PUT /api/v2/filtering/lists/{id}` gains it
+  without the redacted-body design above.
 
 ## Tests
 
@@ -500,10 +542,28 @@ The implementation task must add:
   `409 idempotency_key_reused` without overwriting; concurrent identical
   request returns `409 idempotency_in_progress` and the first completion
   becomes a replay; a keyed body over 1 MiB returns `413
-  idempotency_body_too_large` and leaves no row; pending entry older than 60 s
-  is reclaimed; TTL expiry allows a new execution; max-entry eviction prefers
-  expired then oldest completed; store-full returns 503; store-unavailable
-  returns 503 for keyed requests and leaves unkeyed requests working.
+  idempotency_body_too_large` and leaves no row; a pending entry older than the
+  lease becomes `unknown` and is **not** rerun; TTL expiry allows a new
+  execution; max-entry eviction prefers expired then oldest completed; a store
+  full of pending/unknown rows returns 503 rather than evicting an unknown;
+  store-unavailable returns 503 for keyed requests and leaves unkeyed requests
+  working.
+- **Commit failure:** fail the `completed` write after a successful handler;
+  assert a durable `unknown` marker, the original request returns
+  `409 idempotency_unknown` (or 503 if even the unknown write fails), a retry
+  with the same key also returns `409 idempotency_unknown`, the handler is not
+  called again, cleanup does not delete or evict the unknown row before TTL,
+  and a new key is required to proceed. A second variant fails both writes and
+  asserts the pending row is promoted to unknown on the next open/sweep, not
+  rerun.
+- **Handler failure:** a 5xx handler result becomes `unknown`; a retry returns
+  `409 idempotency_unknown` and does not execute the handler again. A
+  deterministic 4xx is stored and replayed.
+- **Allowlist safety:** `POST /api/v2/filtering/lists` and
+  `PUT /api/v2/filtering/lists/{id}` are absent; a direct request with
+  `Idempotency-Key` is passed through normally and stores no body. A
+  `FilterListDto` containing a URL with userinfo/query credentials is never
+  persisted by any allowlisted endpoint.
 - **Handler side effects:** a replay must not call the mutation handler, must
   not write an audit event for the logical mutation twice, and must not create
   a second resource. Use a counter/handler spy, not only the response body.
@@ -541,10 +601,11 @@ The implementation task must add:
 Proposed metrics:
 
 ```text
-sito_api_idempotency_requests_total{result="new"|"replay"|"in_progress"|"reused"|"invalid"|"store_full"|"store_unavailable"}
-sito_api_idempotency_store_entries
+sito_api_idempotency_requests_total{result="new"|"replay"|"in_progress"|"reused"|"unknown"|"invalid"|"store_full"|"store_unavailable"}
+sito_api_idempotency_store_entries{state="pending"|"completed"|"unknown"}
 sito_api_idempotency_store_bytes
 sito_api_idempotency_evictions_total{reason="expired"|"cap"}
+sito_api_idempotency_unknown_total{reason="completion_commit_failed"|"handler_5xx"|"pending_lease_expired"}
 sito_api_idempotency_errors_total{reason}
 sito_api_idempotency_replay_body_too_large_total
 ```
@@ -556,8 +617,8 @@ result and status; never the body, the full key or a credential.
 
 ### Positive
 
-- Clients can retry creates, updates, deletes, refreshes and config applies
-  safely for 24 hours on the node that accepted them.
+- Clients can retry creates, updates, deletes and config applies safely for
+  24 hours on the node that accepted them.
 - The server can return the original response instead of forcing the client to
   guess whether the mutation landed.
 - The store is separate from stats, so retention, stats schema changes and
@@ -575,8 +636,11 @@ result and status; never the body, the full key or a credential.
 - A client that sends a semantically identical but byte-different JSON body
   gets `409 idempotency_key_reused`; the contract says retries must reuse the
   exact bytes.
-- A process crash while a request is pending leaves an unknown outcome; the
-  60 s abandonment window is a bounded but real residual.
+- A process crash or completion-store failure while a request is pending leaves
+  an `unknown` outcome. The same key returns `409 idempotency_unknown` until the
+  TTL; the client must reconcile or use a new key. This is deliberately safer
+  than rerunning and duplicating the mutation, but it is a real availability
+  cost for that key.
 - Every allowlisted endpoint needs a handler-side replay test; adding endpoints
   is a review burden, not a config change.
 
