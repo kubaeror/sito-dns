@@ -1,7 +1,9 @@
 # ADR-0010: Opt-In HA Automatic Promotion with a Lease Witness
 
-* **Status:** Accepted
+* **Status:** Accepted; updated 2026-11-28 to include automatic HA state and
+  certificate distribution
 * **Date:** 2026-11-22
+* **Updated:** 2026-11-28
 * **Deciders:** sito core team
 * **Consulted:** HA/operations review, 2.0 release planning
 * **Informed:** All contributors
@@ -194,6 +196,332 @@ therefore removed; a shared file is not a safe arbiter.
 8. **C3b implements the feature**, including the witness server, the client
    promotion state machine, the quiesce/reconciliation, the durable fence
    marker, status/metrics/audit and the behavioral test suite.
+9. **Automatic HA state and public certificate distribution is included in
+   2.0.0 as an opt-in extension of this decision.** The default is
+   `ha.promotion.state_distribution = "manual"`, which preserves the behavior
+   above. The automatic mode is specified in
+   [Update 2026-11-28](#update-2026-11-28-automatic-ha-state-and-certificate-distribution)
+   and does not replace the lease, quiesce or reconciliation rules.
+
+## Update 2026-11-28: automatic HA state and certificate distribution
+
+### What changed
+
+The original decision above deliberately left automatic state/key/certificate
+distribution out of scope:
+
+- the manual promotion procedure copied `ha_state.toml`, the master Ed25519
+  signing key and the master mTLS certificate/key to the candidate as explicit
+  operator steps;
+- automatic promotion refused when the candidate did not already have the
+  master identity (`candidate_identity_mismatch`);
+- "key distribution" was listed as a residual risk and an open question.
+
+That was a reasonable first step, but it makes automatic promotion only
+partially automatic: the operator must still copy secret material before a
+failover can work. The 2.0.0 program now includes automatic distribution of
+**state and public certificate material**, with private signing-key
+distribution as a separately gated phase. The lease/fencing design above is
+unchanged; distribution is a data-transfer feature, not a second promotion
+mechanism.
+
+The decision is:
+
+1. **Phase 1 is mandatory for automatic distribution.** Distribute only the
+   public state/config bundle plus public certificates and CA material. No
+   private signing key, TLS private key, bearer token or API credential is ever
+   sent in phase 1.
+2. **Phase 2 is opt-in and encrypted.** Distribute the master signing key only
+   inside an encrypted envelope addressed to the candidate (age/X25519 or a
+   KMS-backed wrapper). Plaintext key material is never written to disk, sent
+   over the wire or logged.
+3. **The default remains manual.** `ha.promotion.state_distribution =
+   "manual"` preserves the current runbook. `"public_artifacts"` (phase 1) or
+   `"encrypted_key"` (phase 2) is an explicit operator choice. The value is
+   validated even when promotion is disabled, like `backend`, so a typo is
+   caught before the feature is enabled.
+4. **Distribution never grants authority.** A candidate that receives state or
+   certificates must still acquire the lease, quiesce and reconcile before it
+   publishes. An old master that has lost or been fenced from the lease must
+   stop distributing. There is no "publish before lease" path.
+
+This update is a design decision, not a claim that distribution code already
+exists. Until the follow-up implementation lands, `state_distribution =
+"manual"` is the production behavior and the manual procedure above remains the
+shipped path. The tests and metrics below are requirements for that
+implementation, not evidence of delivered behavior.
+
+### Configuration
+
+```toml
+[ha.promotion]
+enabled = true
+candidate = true
+
+# "manual" (default) preserves the 2.0 promotion procedure: the operator copies
+# state/key/certs. "public_artifacts" enables phase 1 (public state/certificates
+# only); "encrypted_key" enables phase 1 plus the phase-2 encrypted signing-key
+# envelope. The value is startup/restart-only and is validated even when
+# enabled = false.
+state_distribution = "manual"
+```
+
+| Key | Type | Default | Validation | Meaning |
+|---|---|---|---|---|
+| `ha.promotion.state_distribution` | string enum | `"manual"` | `"manual"`, `"public_artifacts"` or `"encrypted_key"`; any other value is `unsupported_state_distribution`, even when `enabled = false` | Selects manual provisioning, phase 1 public state/certificate distribution, or phase 2 encrypted signing-key distribution. |
+
+The key is deliberately under `[ha.promotion]`: distribution exists to support
+promotion, and it is inert when promotion is disabled. The enum values are
+already reserved by the 2.0 config foundation (`manual`, `public_artifacts`,
+`encrypted_key`), which validates them even when disabled; this ADR binds their
+distribution semantics. `public_artifacts` is phase 1 only; `encrypted_key`
+includes phase 1 and adds phase 2.
+
+### Phase 1: public state and certificate bundle
+
+Phase 1 is the mandatory baseline for
+`state_distribution = "public_artifacts"` and `"encrypted_key"`. The
+`public_artifacts` value stops at phase 1; `encrypted_key` adds phase 2.
+
+**Contents.** A signed `StateDistribution` payload contains:
+
+- the active public configuration bundle identity: cluster id, term, version,
+  BLAKE3 signed-payload hash, state-file hash and the published
+  `published_version`/`published_hash` baseline (the pending version is never a
+  distribution baseline);
+- the public `ha_state.toml` projection needed to establish that baseline
+  (term, version, publication state, published version/hash, signing-key
+  public key/fingerprint, optional audit fields) — not the private key;
+- the public certificate set: master leaf certificate, issuing CA bundle, any
+  pinned slave CA/certificate fingerprints, and the witness CA/public
+  certificate fingerprint where applicable;
+- the certificate fingerprints and the `signing_key_pubkey`/fingerprint that
+  the bundle claims;
+- a manifest (below) signed by the current master signing key.
+
+**Never included in phase 1:** the Ed25519 private signing key, the master TLS
+private key, the witness bearer token, `witness.token_file` contents, API
+tokens, session cookies, user password hashes, `clients.client_id_secrets` or
+any other secret. A phase-1 payload is safe to inspect and can be logged in
+hashed form; it is still written `0600` because it contains cluster topology
+and certificate material.
+
+**Pre-acquisition identity check.** Before a candidate calls
+`POST /v1/lease/acquire`, it must verify all of the following against the
+installed distribution:
+
+1. the manifest signature verifies with the pinned master signing public key
+   and the manifest's `cluster_id`/`node_id` match this node and this cluster;
+2. the distributed `ha_state.toml` term/version/hash is not below the local
+   applied watermark or the local published baseline, and is not a same-version
+   fork;
+3. the local Ed25519 private key's public key matches
+   `signing_key_pubkey`/fingerprint in the distributed state;
+4. the local master certificate/key matches the distributed leaf certificate
+   fingerprint and the configured stable endpoint SAN;
+5. the certificate chain verifies against the distributed/pinned CA, and the
+   witness CA fingerprint matches if the witness is enabled.
+
+A mismatch is `candidate_identity_mismatch` or
+`state_distribution_identity_mismatch`, and the candidate stays read-only. It
+does not acquire, publish or fall back to an unverified local file. In phase 1
+the private signing key and TLS private key are still provisioned manually (or
+by phase 2); distribution only removes the state/public-certificate copy step.
+
+### Phase 2: encrypted signing-key envelope
+
+Phase 2 is optional and is selected with
+`state_distribution = "encrypted_key"`, only after the operator has provisioned
+a recipient key for the candidate. It adds the master signing key to the
+distribution payload inside an encrypted envelope:
+
+- **Envelope formats.** `age`/X25519 is the baseline: the operator generates a
+  candidate key pair, puts the public recipient key in the master's
+  distribution configuration, and keeps the private identity on the candidate
+  at `0600`. A KMS-backed wrapper (encrypt/decrypt with a candidate-specific
+  key and audit trail) is an accepted alternative backend. The implementation
+  must not invent a third, ad-hoc format.
+- **Contents.** The envelope contains the signing key, its public key and
+  fingerprint, the manifest hash and a unique envelope id. The envelope is
+  encrypted to the candidate recipient; the master does not send the plaintext
+  key to any other node.
+- **At rest and in transit.** The envelope is ciphertext on disk (`0600`) and
+  on the wire (inside the existing mTLS channel). The candidate decrypts it in
+  memory, zeroizes the plaintext after loading, and never writes the plaintext
+  key to a temp file, log, metric, error detail or crash dump. Failure to
+  decrypt is `state_distribution_key_unwrap_failed`.
+- **Wrong or missing key.** If the recipient private key is missing, wrong,
+  revoked or unreadable, the candidate starts read-only with
+  `state_distribution_key_unavailable`/`..._unwrap_failed`, reports not-ready
+  and does not acquire. There is no plaintext fallback and no "use the old key
+  anyway" mode.
+- **Rotation.** Rotate by generating a new candidate key pair, adding the new
+  recipient public key to the master, re-wrapping the current signing key, and
+  retiring the old envelope after the candidate confirms the new one. The
+  signing key itself may also be rotated by a normal master-key rotation; the
+  distribution manifest must carry the new public key/fingerprint and a higher
+  term/version, never a same-version replacement.
+- **Rollback.** Keep the previous encrypted envelope and the previous
+  `ha_state.toml`/certificate set as a `0600` backup with a timestamp. A
+  rollback restores the backup only together with a state/term decision from
+  the witness; it never restores key material below the current published
+  baseline. The runbook documents the restore order and the
+  `sito ha distribution status` check.
+
+### Threat model
+
+Distribution adds a new way for secret and public material to move, so the
+threat model is explicit.
+
+| Threat | Control |
+|---|---|
+| An arbitrary cluster peer requests state/certs | Only a designated `candidate = true` node with matching `cluster_id`/`node_id`, authorized by the current lease holder, may receive a distribution. The master rejects unknown/unauthorized requests; the candidate cannot pull on demand from an old or fenced master. |
+| Cross-cluster or cross-node replay | Manifest binds `cluster_id`, `node_id`, `term`, `version`, `bundle_hash`, `state_hash`, certificate fingerprint and `distribution_id`; a mismatch is `state_distribution_binding_mismatch`. |
+| Replay of an older valid manifest | Candidate keeps the highest accepted `(term, version, distribution_id)` and rejects a manifest below its applied/published baseline (`state_distribution_stale`) or one whose `expires_unix_ms` has passed (`state_distribution_expired`). A replay cannot lower state. |
+| Man-in-the-middle or downgrade to plaintext | Distribution runs inside the existing mTLS WebSocket with a pinned CA/certificate fingerprint. There is no plaintext listener and no "trust all" fallback. A TLS failure is `state_distribution_tls_failed`. |
+| Forged manifest | The manifest is Ed25519-signed by the master key the candidate already pins; the signature covers every field, including the certificate fingerprint and envelope id. An invalid signature is `state_distribution_signature_invalid`. |
+| Malicious/partial file install | Install is temp file + `fsync` + `rename` + directory `fsync`, with `0600`; the previous state/cert set is backed up first. A partial install leaves the backup usable and the candidate read-only. |
+| Secret leakage through logs/metrics | No key, token, cookie or certificate private material is logged; payloads are logged as hashes/ids only; phase-1 payloads contain no private keys by construction; phase-2 plaintext exists only in zeroized memory. |
+| Old master distributes after fencing | A master distributes only while it holds a valid lease and before/after a publish according to the frame rules; a fenced or lease-lost node stops distributing immediately. A candidate rejects a manifest whose `term` is below the witness record or whose sender is not the current holder. |
+| Candidate compromise | A compromised candidate can read what it is authorized to receive. Phase 1 limits that to public state/certs; phase 2 deliberately gives it the signing key, so phase 2 is opt-in and the candidate must be treated as a master-equivalent trust domain. |
+| Operator error (wrong recipient, wrong cluster) | Validation rejects unknown recipient ids, mismatched cluster/node and missing candidate keys before distribution; the status command shows the pinned fingerprint so the operator can compare it. |
+
+### Manifest and protocol
+
+```json
+{
+  "schema": 1,
+  "distribution_id": "01J...ULID",
+  "cluster_id": "home-dns",
+  "node_id": "sito-node-b",
+  "term": 8,
+  "version": 128,
+  "bundle_hash": "blake3:9f2c...64-hex",
+  "state_hash": "blake3:...64-hex",
+  "published_version": 128,
+  "published_hash": "blake3:...64-hex",
+  "cert_fingerprint": "blake3:...64-hex",
+  "signing_key_fingerprint": "blake3:...64-hex",
+  "phase": 1,
+  "envelope_id": null,
+  "created_unix_ms": 1760000000000,
+  "expires_unix_ms": 1760003600000,
+  "signature": "ed25519:..."
+}
+```
+
+- **Versioned frame.** The distribution is an additive
+  `StateDistribution` frame (or a versioned request/response pair) with
+  `schema = 1`. It is sent over the existing HA WebSocket after `Hello`, and
+  may be re-sent after a publish or when a candidate reconnects. A candidate
+  can request a catch-up with its last accepted `(term, version,
+  distribution_id)`; the master sends a newer manifest only.
+- **Capability negotiation.** `Hello.capabilities` gains
+  `ha_state_distribution_v1`. There is no `PROTOCOL_VERSION` bump: a peer that
+  does not advertise the capability simply does not receive or send the frame.
+  With `state_distribution = "public_artifacts"` or `"encrypted_key"` and a
+  peer that lacks the capability, the node logs
+  `state_distribution_capability_missing` and falls back to the manual
+  procedure for that peer; it does not silently install unsigned state. A
+  promotion-enabled cluster that wants automatic distribution must run a build
+  that advertises the capability on every node.
+- **No authority transfer.** The frame carries state/certs only. The candidate
+  must still acquire the lease, wait the pre-publish quiesce, run hello-only
+  reconciliation and publish at `publish_version` as specified above. Receiving
+  a manifest never makes a slave writable and never raises a term.
+- **No publish before lease/fence.** A master sends distribution only while it
+  holds a valid lease, and stops on fencing. A candidate that receives a
+  manifest before it holds the lease stores it as `pending_install`; it does not
+  install over a live state file or publish until the lease acquisition and
+  quiesce sequence allows it. An expired/fenced manifest is discarded.
+- **Size and rate.** The frame has a bounded size (the existing WebSocket
+  message cap; the public bundle and cert set are small), a per-connection rate
+  limit and a master-side queue limit. A slow candidate cannot block normal
+  configuration pushes; distribution is best-effort and retried on reconnect.
+- **Idempotence.** Re-sending the same `distribution_id` is a no-op if it is
+  already installed; a different manifest with the same term/version and
+  different hashes is a fork and is rejected (`state_distribution_forked`).
+
+### Out of scope
+
+- **External CAS/Consul/etcd as the distribution backend.** The existing
+  replication channel and witness remain the transport/arbiter; an external
+  store is still a future backend and would need its own ADR.
+- **Automatic trust-bundle changes without an explicit higher term/version.**
+  A new CA, a new signing key or a new certificate set must arrive with a
+  manifest at a strictly higher term/version (or be an explicit operator
+  action). There is no silent "trust this new CA" frame.
+- **Automatic TLS private-key distribution.** Phase 1 distributes public
+  certificate/CA material and phase 2 covers the signing key; the master TLS
+  private key remains an operator-provisioned file. A future phase can add it
+  with the same envelope rules, but it is not part of 2.0.0.
+- **Automatic distribution to non-candidate nodes or to a node outside the
+  cluster.** Only the designated candidate is a recipient.
+- **Replacing manual promotion.** The manual procedure remains valid and is the
+  fallback when distribution is unavailable or a peer lacks the capability.
+
+### Tests, audit and metrics
+
+The implementation task must add:
+
+- **Phase 1:** a valid public manifest installs state and public certs
+  atomically; the payload contains no private key/token/cookie; a missing or
+  mismatched local signing key refuses before acquisition; a wrong cluster/node,
+  expired manifest, stale term/version, replayed distribution id and invalid
+  signature are all rejected; a cert fingerprint mismatch refuses; a partial
+  install/crash leaves the backup and read-only state; restart re-verifies.
+- **Phase 2:** a valid age/X25519 (or KMS) envelope unwraps and installs; a
+  missing/wrong/revoked recipient key fails closed with no plaintext; the
+  plaintext key never appears in logs, metrics, temp files or the status
+  endpoint; rotation installs the new envelope and retires the old one; rollback
+  restores the previous envelope/state only with a valid term/version decision.
+- **Protocol:** capability-present peers exchange the frame; capability-missing
+  peers fall back to manual with a clear log; a frame received before lease
+  acquisition is held as pending and not published; a fenced/lease-lost master
+  stops sending; a slow/queue-full candidate does not block normal pushes.
+- **HA end-to-end:** master publishes, candidate receives state/certs, master
+  fails, candidate acquires the lease, quiesces, reconciles and publishes using
+  the distributed baseline; no term regression, no watermark regression, no
+  same-version fork; a candidate that missed the frame falls back to manual.
+- **Audit:** structured events for requested/sent/installed/rejected/fallback
+  and key-unwrap success/failure, with cluster/node/term/version/distribution id
+  and reason; never a key, token or certificate private material.
+- **Metrics:** enabled gauge, requests by result, bytes, last success timestamp,
+  rejection reasons, key-unwrap failures, capability-missing count.
+
+Proposed metrics:
+
+```text
+sito_ha_state_distribution_enabled
+sito_ha_state_distribution_requests_total{result="sent"|"installed"|"rejected"|"fallback_manual"}
+sito_ha_state_distribution_bytes_total{direction="sent"|"received"}
+sito_ha_state_distribution_last_success_timestamp_seconds
+sito_ha_state_distribution_rejections_total{reason}
+sito_ha_state_distribution_key_unwrap_failures_total
+sito_ha_state_distribution_capability_missing_total
+```
+
+### Residual risks
+
+- **Phase 1 is not fully automatic.** It removes the state/public-cert copy but
+  the private signing key and TLS private key are still provisioned manually.
+  A cluster that needs a fully unattended replacement must opt into phase 2 and
+  accept the candidate as a master-equivalent trust domain.
+- **Phase 2 increases the blast radius.** A compromised candidate recipient key
+  or host can decrypt the signing key. This is inherent in automatic key
+  distribution; phase 2 is opt-in, the recipient key is per-candidate, and
+  rotation/revocation is documented.
+- **Old peers.** A mixed-version cluster falls back to manual distribution; it
+  must not be treated as automatically recoverable.
+- **Distribution availability.** If the master dies before a candidate receives
+  the current state/certs, the candidate may be behind. It must refuse
+  `candidate_behind` rather than fabricate a baseline; manual recovery is the
+  fallback.
+- **Operator error.** A wrong recipient key or a stale backup can cause a
+  read-only node. The status/validation checks and the runbook are the
+  mitigation; there is no silent repair.
+- **The witness remains the only term arbiter.** Distribution cannot grant a
+  term, bypass the lease or make a partitioned node writable.
 
 ## Chosen design
 
@@ -233,7 +561,8 @@ Proposed exact keys:
 
 ```toml
 [ha.promotion]
-# Opt-in. Default false. When false, the rest of this table is inert.
+# Opt-in. Default false. When false, the rest of this table is inert except
+# `backend` and `state_distribution`, whose values are always validated.
 enabled = false
 
 # Exactly one slave in the cluster is the candidate.
@@ -274,7 +603,7 @@ token_file = "/etc/sito/witness.token"  # 0600, one shared cluster token
 
 | Key | Type | Default | Validation (when `enabled = true`) | Meaning |
 |---|---|---|---|---|
-| `enabled` | boolean | `false` | — | Master gate. When false, all promotion bounds are not validated and the feature is inert. |
+| `enabled` | boolean | `false` | — | Master gate. When false, promotion bounds are not validated except `backend` and `state_distribution`; the feature is inert. |
 | `candidate` | boolean | `false` | Requires `server.role = "slave"` | This node may try to acquire the lease after master loss. Exactly one per cluster. |
 | `cluster_id` | string | none | Required; 1–64 chars `[A-Za-z0-9._-]`; must match the witness | Prevents cross-cluster lease use. |
 | `node_id` | string | none | Required; 1–64 chars `[A-Za-z0-9._-]`; unique per node | Durable node identity; the witness holder is `node_id/boot_uuid`. |
@@ -294,8 +623,9 @@ When `enabled = false`, the promotion field bounds are **not** validated, so an
 existing config with `ha.ping_interval_secs = 30` and no promotion keys loads
 unchanged. `candidate`, `require_manual_confirmation` and the witness fields
 are inert (a `candidate = true` on a master logs a warning, not an error).
-`backend` is the exception: its value is validated even when disabled so a typo
-or unsupported backend is caught immediately. The derived heartbeat default is
+`backend` and `state_distribution` are the exceptions: their values are
+validated even when disabled so a typo or unsupported mode is caught
+immediately. The derived heartbeat default is
 `max(45, 3 × ping)`, so enabling on such a cluster yields `90` without
 hand-editing. An explicit `heartbeat_timeout_secs = 45` with `ping = 30` is
 rejected with an error naming the key; there is no upper bound, so
@@ -832,10 +1162,14 @@ terminate mTLS as the master identity. The candidate also needs:
 This is a pre-provisioning decision; promotion cannot invent the identity.
 Copying the master private key to the candidate increases key exposure; per-node
 signing keys would require a trust-bundle/protocol change (out of scope). The
-manual procedure copies the key/cert as an explicit operator step. Automatic
-promotion refuses when the identity is missing or mismatched
-(`candidate_identity_mismatch`) instead of publishing bundles every slave will
-reject.
+manual procedure copies the key/cert as an explicit operator step. Phase 1
+automatic distribution (see the 2026-11-28 update) can provision the public
+state and public certificate/CA material, but the candidate still needs its
+private signing key and TLS private key provisioned by the operator. Phase 2
+can deliver the signing key in an encrypted envelope; the TLS private key
+remains manual. Automatic promotion refuses when the identity is missing or
+mismatched (`candidate_identity_mismatch`) instead of publishing bundles every
+slave will reject.
 
 ### Stable replication endpoint
 
@@ -1199,8 +1533,12 @@ rather than extending a lease.
   replicate; re-pointing is manual.
 - **Fork merging.** A stranded or ahead slave is latched and reconciled
   manually; there is no automatic merge of divergent configuration.
-- **Key distribution.** The master signing key/certificate must be provisioned
-  on the candidate; automatic distribution is out of scope.
+- **Key distribution.** Phase 1 of the 2026-11-28 update distributes public
+  state and certificate material; the private signing key is still
+  operator-provisioned unless phase 2 is enabled, and the TLS private key
+  remains manual. Phase 2 delivers the signing key only in an encrypted
+  envelope. See
+  [Update 2026-11-28](#update-2026-11-28-automatic-ha-state-and-certificate-distribution).
 - **Compromised hosts, keys or root.** Outside the failure model.
 - **Multiple witnesses / witness replication.** A single witness is a single
   point of availability, not a quorum. Replication would reintroduce consensus
@@ -1340,11 +1678,17 @@ possible; do not weaken the CAS/expiry semantics to make tests fast.
    is provisioned on the candidate.
 4. Set `enabled = true` on every node, `candidate = true` only on the chosen
    slave, and the same `cluster_id`/`node_id`/witness/TTL values. Keep the
-   slave `master_url` on a stable VIP/DNS endpoint.
+   slave `master_url` on a stable VIP/DNS endpoint. Leave
+   `state_distribution = "manual"` unless the candidate and every peer support
+   `ha_state_distribution_v1`; phase 1 still requires the private signing key
+   and TLS private key on the candidate, and phase 2 additionally requires the
+   candidate recipient key.
 5. Run `check-config` and start the master; verify it acquires the lease,
    quiesces, reconciles and becomes writable. Start the candidate.
 6. Exercise one planned takeover in a maintenance window and verify
-   `promotion.state`, metrics, DNS reads and replication convergence.
+   `promotion.state`, metrics, DNS reads and replication convergence. If
+   distribution is automatic, also verify the manifest, installed state/cert
+   fingerprint and the phase-2 unwrap status (never the key itself).
 
 ### Disabling
 
@@ -1374,6 +1718,11 @@ possible; do not weaken the CAS/expiry semantics to make tests fast.
   `ha_state.toml`, `ha_watermark.toml` and certificates per the
   [HA runbook §7.3](../runbook-ha.md#73-downgrade-v2--v1), then verify `Synced`.
   Never copy a watermark between nodes.
+- `ha.promotion.state_distribution` is a new key; remove it before running a
+  binary that predates it. Keep the distribution backup files and the phase-2
+  envelope; an older binary ignores them. A downgrade must not install a
+  plaintext key: decrypt/unwrap is only supported by a build that implements
+  this update.
 
 ## Open questions and rejected scope
 
@@ -1385,8 +1734,13 @@ possible; do not weaken the CAS/expiry semantics to make tests fast.
   the two-node target.
 - **No automatic VIP/DNS/DHCP move.** The stable endpoint is a deployment
   prerequisite; external tooling or the operator moves it.
-- **No automatic signing-key/certificate distribution.** Provisioning the
-  master identity on the candidate is manual and has a key-exposure trade-off.
+- **Automatic state and certificate distribution is in scope for 2.0.0.** Phase
+  1 (public state/config and public certificates/CA, no private signing key) is
+  specified in
+  [Update 2026-11-28](#update-2026-11-28-automatic-ha-state-and-certificate-distribution);
+  phase 2 adds the signing key only in an encrypted envelope and remains
+  opt-in. Provisioning the master identity by hand is still supported and is
+  the default. External CAS backends remain out of scope.
 - **No automatic fork merge or peer-counter adoption.** Divergence stays
   sticky; the master never overwrites a slave that is ahead.
 - **No heartbeat-only fallback and no plain shared-file backend.**
