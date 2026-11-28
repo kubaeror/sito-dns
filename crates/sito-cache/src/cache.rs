@@ -2,6 +2,7 @@
 
 use arc_swap::ArcSwap;
 use moka::future::Cache;
+use moka::ops::compute::{CompResult, Op};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -72,6 +73,25 @@ fn statusless_servable(status: ValidationStatus) -> bool {
     )
 }
 
+/// The cache policy and its TTL generation, published as one atomic value.
+///
+/// Pairing the configuration with its generation in the same [`ArcSwap`] means
+/// a query that loads a config also loads the exact TTL epoch that config
+/// belongs to. A TTL-only apply therefore cannot be observed as "new config,
+/// old epoch" (which would let an old entry escape a lowered ceiling) or "old
+/// config, new epoch" (which would re-tag an entry clamped under the old
+/// policy).
+struct CachePolicy {
+    config: CacheConfig,
+    ttl_epoch: u64,
+}
+
+impl CachePolicy {
+    fn new(config: CacheConfig, ttl_epoch: u64) -> Arc<Self> {
+        Arc::new(Self { config, ttl_epoch })
+    }
+}
+
 /// Builds a moka cache with the given capacity in megabytes.
 fn build_cache(size_mb: u64) -> Cache<CacheKey, Arc<CacheEntry>> {
     Cache::builder()
@@ -110,7 +130,8 @@ pub struct SingleFlightGuard {
 ///   resize already copied can survive the flush.
 pub struct DnsCache {
     cache: ArcSwap<Cache<CacheKey, Arc<CacheEntry>>>,
-    config: ArcSwap<CacheConfig>,
+    /// Configuration plus the TTL-policy generation it was clamped with.
+    policy: ArcSwap<CachePolicy>,
     /// Monotonic DNSSEC policy generation. Entries carry the generation that
     /// produced their validation status; a hot reload advances this value so
     /// old-policy entries become invisible and in-flight inserts from a query
@@ -123,6 +144,10 @@ pub struct DnsCache {
     /// Per-key single-flight locks. Weak references let finished keys be
     /// replaced lazily; waiters keep their strong reference alive.
     flights: Arc<Mutex<HashMap<CacheKey, Weak<tokio::sync::Mutex<()>>>>>,
+    /// Number of entries rewritten by a TTL re-clamp (eager direct apply plus
+    /// lazy per-entry write-back). Diagnostic only; never read on the query
+    /// path.
+    ttl_reclamps: AtomicU64,
 }
 
 impl DnsCache {
@@ -132,11 +157,12 @@ impl DnsCache {
 
         Self {
             cache: ArcSwap::from_pointee(cache),
-            config: ArcSwap::new(Arc::new(config)),
+            policy: ArcSwap::from(CachePolicy::new(config, 1)),
             // Start at 1 so an entry always carries a meaningful generation.
             policy_epoch: AtomicU64::new(PolicyEpoch::INITIAL.get()),
             filter_epoch: AtomicU64::new(1),
             flights: Arc::new(Mutex::new(HashMap::new())),
+            ttl_reclamps: AtomicU64::new(0),
         }
     }
 
@@ -154,12 +180,14 @@ impl DnsCache {
 
     /// Advances the DNSSEC policy generation and returns the new value.
     ///
-    /// The runtime calls this once per successful config apply, immediately
-    /// before publishing the snapshot that carries the prepared validator. A
-    /// query therefore sees the old validator with the old epoch, or the new
-    /// validator with the new epoch. Existing entries are filtered by `get`
-    /// immediately; the flush only reclaims their memory. Filter-only
-    /// refreshes do not call it.
+    /// The runtime calls this for every apply that can change a validation or
+    /// filtering decision, immediately before publishing the snapshot that
+    /// carries the prepared validator. A query therefore sees the old validator
+    /// with the old epoch, or the new validator with the new epoch. Existing
+    /// entries are filtered by `get` immediately; the flush only reclaims their
+    /// memory. Filter-only refreshes and TTL-only cache applies do not call it;
+    /// the latter use [`Self::update_config_for_ttl_apply`] to keep entries
+    /// warm.
     pub fn advance_policy_epoch(&self) -> PolicyEpoch {
         // Applies are serialized by the runtime write lock; a concurrent
         // reader still observes either the old or the new generation.
@@ -202,41 +230,97 @@ impl DnsCache {
     /// lifespan are left to the stale path; a raised `min_ttl` must not
     /// resurrect them as fresh.
     pub async fn update_config(&self, config: CacheConfig) {
-        let size_changed = self.config.load().size_mb != config.size_mb;
+        let current = self.policy.load();
+        let size_changed = current.config.size_mb != config.size_mb;
+        let ttl_epoch = current.ttl_epoch.saturating_add(1);
         // Publish the policy before the resize so the resize uses the new
-        // stale window, then re-clamp against the same configuration.
-        self.config.store(Arc::new(config.clone()));
+        // stale window, then re-clamp against the same configuration. Entries
+        // the scan does not visit (for example stale entries) carry the old
+        // TTL epoch and are re-clamped lazily on their next access.
+        self.policy
+            .store(CachePolicy::new(config.clone(), ttl_epoch));
         if size_changed {
             self.resize(config.size_mb as u64).await;
         }
-        self.reclamp_entries(&config).await;
+        self.reclamp_entries(&config, ttl_epoch).await;
     }
 
-    /// Applies hot-reloaded cache settings for a runtime generation apply.
+    /// Publishes cache settings for an apply that will advance the policy
+    /// epoch immediately afterwards.
     ///
-    /// Unlike [`Self::update_config`], this does not scan and rewrite every
-    /// entry: the caller advances the policy epoch immediately afterwards, so
-    /// all existing entries become unservable and an O(cache) clone/insert
-    /// scan would be pure overhead. Cache-only callers that keep the epoch
-    /// (for example a future policy-only reload) must use
-    /// [`Self::update_config`] to retain the re-clamp contract.
-    ///
-    /// A runtime apply therefore treats every cache-policy change — including
-    /// a TTL-only change such as `max_ttl` — as an epoch change: old entries
-    /// are unservable immediately and are reclaimed lazily, while new inserts
-    /// are clamped with the newly published config. This trades warm entries
-    /// for an O(1) apply; [`Self::update_config`] is the warm-entry path for
-    /// direct cache users.
+    /// Unlike [`Self::update_config`] and
+    /// [`Self::update_config_for_ttl_apply`], this neither scans nor bumps the
+    /// TTL epoch: the caller invalidates every old entry by advancing the
+    /// policy epoch, so an O(cache) rewrite would be pure overhead and could
+    /// briefly publish entries the old snapshot still considers current. Use it
+    /// only for filter/DNSSEC/non-TTL cache-policy applies; a TTL-only apply
+    /// must use [`Self::update_config_for_ttl_apply`] to keep entries warm.
     pub async fn update_config_for_generation(&self, config: CacheConfig) {
-        let size_changed = self.config.load().size_mb != config.size_mb;
-        self.config.store(Arc::new(config.clone()));
+        let current = self.policy.load();
+        let size_changed = current.config.size_mb != config.size_mb;
+        // The caller advances the policy epoch immediately after this call, so
+        // every old entry becomes unservable regardless of its TTL vector. Keep
+        // the TTL epoch unchanged: re-clamping before the epoch advance would
+        // both mutate entries the caller is about to invalidate and create a
+        // window in which a query could serve a re-clamped entry that the old
+        // snapshot still considers current.
+        self.policy
+            .store(CachePolicy::new(config.clone(), current.ttl_epoch));
         if size_changed {
             self.resize(config.size_mb as u64).await;
         }
+    }
+
+    /// Publishes a TTL-only cache policy and re-clamps warm entries lazily.
+    ///
+    /// A TTL-only runtime apply must keep the cache warm: the DNSSEC/filter
+    /// epochs stay untouched, and advanced `min_ttl`/`max_ttl`/
+    /// `negative_ttl_max`/`serve_stale_hours` (or a `size_mb` resize) are
+    /// applied to each existing entry on its next access. Publishing the config
+    /// and its new TTL epoch in one [`ArcSwap`] store is the commit point: a
+    /// query loads either the old pair or the new pair, never a mixture, so no
+    /// entry can be served against the wrong policy and no query is blocked by
+    /// an O(cache) scan.
+    ///
+    /// Queries that already loaded the old policy complete under it; entries
+    /// they insert are tagged with that old epoch and are re-clamped lazily by
+    /// the next query that observes the new policy.
+    pub async fn update_config_for_ttl_apply(&self, config: CacheConfig) {
+        let started = Instant::now();
+        let current = self.policy.load();
+        let size_changed = current.config.size_mb != config.size_mb;
+        let ttl_epoch = current.ttl_epoch.saturating_add(1);
+        self.policy
+            .store(CachePolicy::new(config.clone(), ttl_epoch));
+        if size_changed {
+            self.resize(config.size_mb as u64).await;
+        }
+        debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            size_changed,
+            ttl_epoch,
+            "Published TTL-only cache policy; warm entries keep serving and are re-clamped \
+             lazily on access (min_ttl={}s, max_ttl={}s, negative_ttl_max={}s, \
+             serve_stale_hours={})",
+            config.min_ttl,
+            config.max_ttl,
+            config.negative_ttl_max,
+            config.serve_stale_hours
+        );
+    }
+
+    /// Number of entries rewritten by a TTL re-clamp since startup.
+    ///
+    /// Diagnostic counter for tests and metrics. A TTL-only runtime apply does
+    /// not scan the cache, so this grows as warm entries are touched rather
+    /// than at apply time.
+    #[must_use]
+    pub fn ttl_reclamps(&self) -> u64 {
+        self.ttl_reclamps.load(Ordering::Relaxed)
     }
 
     /// Rewrites every still-fresh entry so its TTLs obey `config`.
-    async fn reclamp_entries(&self, config: &CacheConfig) {
+    async fn reclamp_entries(&self, config: &CacheConfig, ttl_epoch: u64) {
         let cache = self.cache.load_full();
         let stale_window_secs = config.serve_stale_hours.saturating_mul(3600);
         let mut replacements = Vec::new();
@@ -256,7 +340,7 @@ impl DnsCache {
             if elapsed_secs >= entry.max_lifespan_secs {
                 continue;
             }
-            let reclamped = reclamp_entry(&entry, config);
+            let reclamped = reclamp_entry(&entry, config, ttl_epoch);
             if reclamped.max_lifespan_secs <= elapsed_secs {
                 expired.push((*key).clone());
             } else {
@@ -265,6 +349,8 @@ impl DnsCache {
         }
 
         let replaced = replacements.len();
+        self.ttl_reclamps
+            .fetch_add(replaced as u64, Ordering::Relaxed);
         for key in expired {
             cache.invalidate(&key).await;
         }
@@ -279,6 +365,94 @@ impl DnsCache {
         );
     }
 
+    /// Re-clamps `entry` to `policy` if it was clamped by an older TTL epoch.
+    ///
+    /// The write-back compares the cached `Arc` with the one this call read, so
+    /// a concurrent fresh insert (new upstream data) is never overwritten by a
+    /// re-clamped copy of the older entry. Returns the entry that should be
+    /// served, or `None` if it was evicted/invalidated in the meantime.
+    async fn ensure_ttl_policy(
+        &self,
+        cache: &Cache<CacheKey, Arc<CacheEntry>>,
+        key: &CacheKey,
+        entry: Arc<CacheEntry>,
+        policy: &CachePolicy,
+    ) -> Option<Arc<CacheEntry>> {
+        if entry.ttl_epoch == policy.ttl_epoch {
+            return Some(entry);
+        }
+        // Mirror the eager scan: only entries that are still fresh under the
+        // policy they were stored with are re-clamped. Raising `min_ttl` must
+        // not resurrect data whose original lifespan already passed; a stale
+        // entry is left to the stale path, which uses the configured stale
+        // window and serve TTL.
+        if entry.stored_at.elapsed().as_secs() >= u64::from(entry.max_lifespan_secs) {
+            return Some(entry);
+        }
+        // The caller already validated these epochs against the live counters.
+        // A concurrent generation/filter apply can replace the entry while this
+        // task retries the compare-and-swap; that newer entry must go back
+        // through the caller's epoch checks rather than being served here.
+        let expected_policy_epoch = entry.policy_epoch;
+        let expected_filter_epoch = entry.filter_epoch;
+        let mut current = entry;
+        // Bounded retry: each iteration re-reads the entry that actually won a
+        // concurrent compute; a handful suffices, and the fallback below serves
+        // a correctly re-clamped value without writing it back.
+        for _ in 0..4 {
+            if current.policy_epoch != expected_policy_epoch
+                || current.filter_epoch != expected_filter_epoch
+            {
+                return None;
+            }
+            if current.ttl_epoch == policy.ttl_epoch {
+                return Some(current);
+            }
+            let reclamped = Arc::new(reclamp_entry(&current, &policy.config, policy.ttl_epoch));
+            // The eager scan drops an entry whose re-clamped lifespan no longer
+            // covers the time already elapsed (for example a sharply lowered
+            // `max_ttl`). Do the same here so lazy and eager re-clamps cannot
+            // disagree about whether data is still servable.
+            let expired =
+                u64::from(reclamped.max_lifespan_secs) <= current.stored_at.elapsed().as_secs();
+            let result = cache
+                .entry(key.clone())
+                .and_compute_with(|maybe_entry| {
+                    let op = match maybe_entry {
+                        Some(existing) if Arc::ptr_eq(existing.value(), &current) => {
+                            if expired {
+                                Op::Remove
+                            } else {
+                                Op::Put(Arc::clone(&reclamped))
+                            }
+                        }
+                        _ => Op::Nop,
+                    };
+                    std::future::ready(op)
+                })
+                .await;
+            match result {
+                CompResult::Inserted(existing) | CompResult::ReplacedWith(existing) => {
+                    self.ttl_reclamps.fetch_add(1, Ordering::Relaxed);
+                    return Some(existing.into_value());
+                }
+                CompResult::Removed(_) | CompResult::StillNone(_) => return None,
+                CompResult::Unchanged(existing) => current = existing.into_value(),
+            }
+        }
+        if current.policy_epoch != expected_policy_epoch
+            || current.filter_epoch != expected_filter_epoch
+        {
+            return None;
+        }
+        let reclamped = reclamp_entry(&current, &policy.config, policy.ttl_epoch);
+        if u64::from(reclamped.max_lifespan_secs) <= current.stored_at.elapsed().as_secs() {
+            None
+        } else {
+            Some(Arc::new(reclamped))
+        }
+    }
+
     /// Rebuilds the underlying cache with a new capacity in megabytes,
     /// carrying over live entries on a best-effort basis.
     ///
@@ -289,7 +463,12 @@ impl DnsCache {
     /// during the rebuild is old + new capacity.
     pub async fn resize(&self, size_mb: u64) {
         let capacity_bytes = size_mb.saturating_mul(1024 * 1024);
-        let stale_window_secs = self.config.load().serve_stale_hours.saturating_mul(3600);
+        let stale_window_secs = self
+            .policy
+            .load()
+            .config
+            .serve_stale_hours
+            .saturating_mul(3600);
         let old = self.cache.load_full();
         let new_cache = build_cache(size_mb);
 
@@ -417,7 +596,8 @@ impl DnsCache {
         &self,
         key: &CacheKey,
     ) -> Option<(Message, ValidationStatus, u64)> {
-        let config = self.config.load();
+        let policy = self.policy.load();
+        let config = &policy.config;
         if !config.enabled {
             return None;
         }
@@ -448,6 +628,8 @@ impl DnsCache {
             cache.invalidate(key).await;
             return None;
         }
+
+        let entry = self.ensure_ttl_policy(&cache, key, entry, &policy).await?;
 
         // Defense in depth for the fail-closed/inconclusive windows: even an
         // entry that reached the cache without the insert-time clamp (for
@@ -593,7 +775,8 @@ impl DnsCache {
     }
 
     async fn get_stale_by_key(&self, key: &CacheKey) -> Option<(Message, ValidationStatus, u64)> {
-        let config = self.config.load();
+        let policy = self.policy.load();
+        let config = &policy.config;
         if !config.enabled || config.serve_stale_hours == 0 {
             return None;
         }
@@ -622,6 +805,11 @@ impl DnsCache {
             cache.invalidate(key).await;
             return None;
         }
+
+        // A TTL-only apply can lower the stale window or the negative/lifespan
+        // cap. Re-clamp before using the entry's lifespan so stale data is
+        // never served past the newly published policy.
+        let entry = self.ensure_ttl_policy(&cache, key, entry, &policy).await?;
 
         let elapsed_secs = entry.stored_at.elapsed().as_secs() as u32;
         let max_stale_secs = entry
@@ -677,7 +865,8 @@ impl DnsCache {
     }
 
     async fn should_prefetch_by_key(&self, key: &CacheKey) -> bool {
-        let config = self.config.load();
+        let policy = self.policy.load();
+        let config = &policy.config;
         if !config.enabled || !config.prefetch {
             return false;
         }
@@ -792,7 +981,8 @@ impl DnsCache {
             return false;
         };
 
-        let config = self.config.load();
+        let policy = self.policy.load_full();
+        let config = &policy.config;
         if !config.enabled {
             return false;
         }
@@ -1030,6 +1220,7 @@ impl DnsCache {
             validation_status,
             policy_epoch: policy_epoch.get(),
             filter_epoch,
+            ttl_epoch: policy.ttl_epoch,
             hits: Arc::new(AtomicU32::new(0)),
             estimated_bytes,
         };
@@ -1080,8 +1271,8 @@ impl DnsCache {
         let Some(key) = CacheKey::for_query(query) else {
             return false;
         };
-        let config = self.config.load();
-        if !config.enabled {
+        let policy = self.policy.load_full();
+        if !policy.config.enabled {
             return false;
         }
         let Some(first_query) = query.queries.first() else {
@@ -1175,6 +1366,7 @@ impl DnsCache {
             validation_status,
             policy_epoch: policy_epoch.get(),
             filter_epoch,
+            ttl_epoch: policy.ttl_epoch,
             hits: Arc::new(AtomicU32::new(0)),
             estimated_bytes,
         };
@@ -1313,6 +1505,7 @@ impl DnsCache {
             validation_status,
             policy_epoch: self.policy_epoch().get(),
             filter_epoch: self.filter_epoch(),
+            ttl_epoch: self.policy.load().ttl_epoch,
             hits: Arc::new(AtomicU32::new(0)),
             estimated_bytes: 256,
         };
@@ -1330,8 +1523,9 @@ impl DnsCache {
 ///
 /// Secure entries keep the `floor = 0` rule used by [`DnsCache::insert_with_status`]:
 /// `min_ttl` must not extend an authenticated TTL beyond its signed lifetime.
-fn reclamp_entry(entry: &CacheEntry, config: &CacheConfig) -> CacheEntry {
+fn reclamp_entry(entry: &CacheEntry, config: &CacheConfig, ttl_epoch: u64) -> CacheEntry {
     let mut reclamped = entry.clone();
+    reclamped.ttl_epoch = ttl_epoch;
     let floor = if entry.validation_status.is_secure() {
         0
     } else {

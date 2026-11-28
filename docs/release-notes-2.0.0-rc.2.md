@@ -160,7 +160,8 @@ See [`docs/release-verification.md`](release-verification.md) and the
   inserts use the new TTL policy. `DnsCache::update_config` keeps the warm
   re-clamp for direct cache users. Expect a transient hit-rate drop only; there
   is no correctness issue, and preserving warm entries is a future
-  optimization. See [migration §10.2](2.0-migration.md#102-cache-ttl-residual-b8)
+  optimization (superseded: 2.0.0 delivers warm lazy re-clamping). See
+  [migration §10.2](2.0-migration.md#102-ttl-only-cache-applies-keep-warm-entries-b8)
   and the [cache configuration reference](configuration-reference.md#4-dnscache--caching-layer).
 - **Release-image vulnerability scanning** covers linux/amd64 only; arm64/armv7
   are executed by artifact E2E. Root-gated HA ownership checks are manual.

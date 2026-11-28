@@ -184,6 +184,14 @@ async fn test_query_during_apply_sees_old_or_new_never_torn() {
         .apply(plan(5301, "||new.example^"))
         .await
         .expect("staged apply");
+    // `apply` has published the new snapshot; wait (bounded) until the reader
+    // observes it before stopping, so the assertion below is not a scheduling
+    // race between the store and the stop flag.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let expected_new = (5301, Some("||new.example^".to_string()));
+    while std::time::Instant::now() < deadline && !pairs.lock().unwrap().contains(&expected_new) {
+        std::thread::yield_now();
+    }
     stop.store(true, Ordering::Release);
     reader.join().expect("reader thread");
 
@@ -355,13 +363,11 @@ async fn test_dnssec_policy_change_rejects_in_flight_old_epoch_insert() {
     );
 }
 
-/// P2-22: a cache-policy-only (TTL) apply advances the generation, making old
-/// entries unservable, and the newly published `max_ttl` clamps subsequent
-/// inserts. This documents the O(1) epoch-invalidation equivalence used by
-/// [`RuntimeState::apply`] instead of the warm-entry `DnsCache::update_config`
-/// scan.
+/// P2-22/B8: a TTL-only apply keeps warm entries and re-clamps them lazily
+/// without advancing the policy generation, while the newly published
+/// `max_ttl` clamps subsequent inserts.
 #[tokio::test]
-async fn test_ttl_only_apply_invalidates_old_entries_and_new_inserts_use_new_ttl() {
+async fn test_ttl_only_apply_reclamps_warm_entries_without_epoch_change() {
     use sito_proto::{DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType};
 
     let (state, cache) = state();
@@ -398,8 +404,7 @@ async fn test_ttl_only_apply_invalidates_old_entries_and_new_inserts_use_new_ttl
         "old policy must serve the original TTL"
     );
 
-    // TTL-only change; keep the filter snapshot so the generation advance is
-    // the only reason the old entry disappears.
+    // TTL-only change; keep the filter snapshot so only the cache policy moves.
     let current = state.snapshot();
     let mut next = plan(5306, "||ttl.example^");
     next.filter = current.filter.clone();
@@ -409,23 +414,38 @@ async fn test_ttl_only_apply_invalidates_old_entries_and_new_inserts_use_new_ttl
     next.cache_policy = next.config.dns.cache.clone();
     let new_epoch = state.apply(next).await.expect("TTL-only apply");
 
-    assert!(new_epoch > old_epoch);
+    assert_eq!(
+        new_epoch, old_epoch,
+        "a TTL-only apply must not advance the DNSSEC/policy generation"
+    );
+    assert_eq!(cache.policy_epoch(), old_epoch);
+    let after_apply = cache
+        .get_for_query_with_status(&query)
+        .await
+        .expect("a TTL-only apply must keep warm entries servable");
     assert!(
-        cache.get_for_query_with_status(&query).await.is_none(),
-        "a TTL-only apply must make entries from the old generation unservable"
+        after_apply.0.answers[0].ttl <= 7,
+        "the warm entry must be re-clamped to the new max_ttl (got {})",
+        after_apply.0.answers[0].ttl
+    );
+    assert!(
+        cache.ttl_reclamps() > 0,
+        "the first post-apply access must report a lazy re-clamp"
     );
 
+    // The epoch did not move, so an in-flight insert captured before the apply
+    // still belongs to the current generation and is accepted.
     assert!(
         cache
-            .insert_with_status_at_epoch(&query, &response, ValidationStatus::Insecure, new_epoch)
+            .insert_with_status_at_epoch(&query, &response, ValidationStatus::Insecure, old_epoch)
             .await
     );
-    let after = cache
+    let after_insert = cache
         .get_for_query_with_status(&query)
         .await
         .expect("entry cached under the new TTL policy");
     assert_eq!(
-        after.0.answers[0].ttl, 7,
+        after_insert.0.answers[0].ttl, 7,
         "new inserts must be clamped by the newly applied max_ttl"
     );
     assert!(
@@ -433,7 +453,175 @@ async fn test_ttl_only_apply_invalidates_old_entries_and_new_inserts_use_new_ttl
             .get(&name, RecordType::A, DNSClass::IN)
             .await
             .is_some(),
-        "the status-less getter must serve the new-generation entry"
+        "the status-less getter must serve the warm entry"
+    );
+}
+
+/// A filter change is not a TTL-only apply: it still advances the generation
+/// and invalidates the old generation's entries.
+#[tokio::test]
+async fn test_filter_change_still_invalidates_warm_entries() {
+    use sito_proto::{Message, MessageType, OpCode, Query, RData, Record, RecordType};
+
+    let (state, cache) = state();
+    state
+        .apply(plan(5331, "||filter-invalidate.example^"))
+        .await
+        .expect("initial generation");
+    let epoch = state.generation();
+
+    let name = sito_proto::Name::from_ascii("filter-invalidate.example.").unwrap();
+    let mut query = Message::new(31, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(Query::query(name.clone(), RecordType::A));
+    let mut response = Message::response(31, OpCode::Query);
+    response.queries = query.queries.clone();
+    response.answers.push(Record::from_rdata(
+        name.clone(),
+        300,
+        RData::A(sito_proto::rdata::A("192.0.2.56".parse().unwrap())),
+    ));
+    assert!(
+        cache
+            .insert_with_status_at_epoch(&query, &response, ValidationStatus::Insecure, epoch)
+            .await
+    );
+    assert!(cache.get_for_query(&query).await.is_some());
+
+    let next_epoch = state
+        .apply(plan(5331, "||filter-invalidate-new.example^"))
+        .await
+        .expect("filter-changing apply");
+    assert!(next_epoch > epoch);
+    assert!(
+        cache.get_for_query(&query).await.is_none(),
+        "a filter change must invalidate entries from the old generation"
+    );
+}
+
+/// A `Sync`-style apply recompiles an unchanged filter into a new `Arc`. The
+/// warm classification must compare compiled content, not pointer identity, or
+/// every TTL-only API/HA apply would invalidate the cache.
+#[tokio::test]
+async fn test_ttl_only_apply_with_recompiled_identical_filter_stays_warm() {
+    use sito_proto::{DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType};
+
+    let (state, cache) = state();
+    state
+        .apply(plan(5333, "||recompiled-ttl.example^"))
+        .await
+        .expect("initial generation");
+    let epoch = state.generation();
+    let current = state.snapshot();
+
+    let name = sito_proto::Name::from_ascii("recompiled-ttl.example.").unwrap();
+    let mut query = Message::new(33, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(Query::query(name.clone(), RecordType::A));
+    let mut response = Message::response(33, OpCode::Query);
+    response.queries = query.queries.clone();
+    response.answers.push(Record::from_rdata(
+        name.clone(),
+        300,
+        RData::A(sito_proto::rdata::A("192.0.2.58".parse().unwrap())),
+    ));
+    assert!(
+        cache
+            .insert_with_status_at_epoch(&query, &response, ValidationStatus::Insecure, epoch)
+            .await
+    );
+
+    // `plan` compiles the same rule into fresh snapshot/group Arcs, exactly
+    // like a Sync apply with an unchanged `[filtering]` section.
+    let mut next = plan(5333, "||recompiled-ttl.example^");
+    assert!(
+        !Arc::ptr_eq(
+            current.filter.as_ref().expect("current filter"),
+            next.filter.as_ref().expect("recompiled filter")
+        ),
+        "the fixture must exercise a rebuilt snapshot"
+    );
+    next.config.dns.cache.min_ttl = 0;
+    next.config.dns.cache.max_ttl = 6;
+    next.cache_policy = next.config.dns.cache.clone();
+    let new_epoch = state.apply(next).await.expect("recompiled TTL apply");
+
+    assert_eq!(
+        new_epoch, epoch,
+        "identical compiled rules must not turn a TTL apply cold"
+    );
+    let served = cache
+        .get_for_query_with_status(&query)
+        .await
+        .expect("warm entry must survive a recompiled identical filter");
+    assert!(served.0.answers[0].ttl <= 6);
+    assert!(
+        cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .is_some()
+    );
+}
+
+/// A `size_mb` resize combined with a TTL change is still a warm apply: the
+/// resize carries entries over and the lazy re-clamp applies the new TTL.
+#[tokio::test]
+async fn test_ttl_and_size_apply_keeps_warm_entries() {
+    use sito_proto::{DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType};
+
+    let (state, cache) = state();
+    state
+        .apply(plan(5332, "||ttl-size.example^"))
+        .await
+        .expect("initial generation");
+    let epoch = state.generation();
+
+    let name = sito_proto::Name::from_ascii("ttl-size.example.").unwrap();
+    let mut query = Message::new(32, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(Query::query(name.clone(), RecordType::A));
+    let mut response = Message::response(32, OpCode::Query);
+    response.queries = query.queries.clone();
+    response.answers.push(Record::from_rdata(
+        name.clone(),
+        300,
+        RData::A(sito_proto::rdata::A("192.0.2.57".parse().unwrap())),
+    ));
+    assert!(
+        cache
+            .insert_with_status_at_epoch(&query, &response, ValidationStatus::Insecure, epoch)
+            .await
+    );
+
+    let current = state.snapshot();
+    let mut next = plan(5332, "||ttl-size.example^");
+    next.filter = current.filter.clone();
+    next.group_filters = Arc::clone(&current.group_filters);
+    next.config.dns.cache.min_ttl = 0;
+    next.config.dns.cache.max_ttl = 9;
+    next.config.dns.cache.size_mb = 32;
+    next.cache_policy = next.config.dns.cache.clone();
+    let new_epoch = state.apply(next).await.expect("size + TTL apply");
+
+    assert_eq!(new_epoch, epoch, "size + TTL is a warm apply");
+    let served = cache
+        .get_for_query_with_status(&query)
+        .await
+        .expect("the resize must carry the warm entry over");
+    assert!(
+        served.0.answers[0].ttl <= 9,
+        "the carried-over entry must be re-clamped (got {})",
+        served.0.answers[0].ttl
+    );
+    let name = sito_proto::Name::from_ascii("ttl-size.example.").unwrap();
+    assert!(
+        cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .is_some()
     );
 }
 

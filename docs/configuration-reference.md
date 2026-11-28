@@ -126,18 +126,17 @@ serve_stale_hours = 12
 | `serve_stale_hours` | integer | `12` | Hours to serve expired cache records as fallback when upstreams are unreachable. Stale answers are served with all DNSSEC records removed and AD=0; while DNSSEC validation is active, entries cached without validation (`Unchecked`), with an inconclusive result (`Indeterminate`) or as a fail-closed `Bogus` SERVFAIL are not served. |
 
 > [!NOTE]
-> **A TTL-only live apply does not preserve warm entries.** A live config apply
-> publishes the new cache policy and advances the single cache-policy epoch, so
-> entries stored under the previous policy become unservable immediately and are
-> reclaimed lazily; the cache is **cold by design** after the apply and refills
-> as queries recur. New inserts are clamped with the new `min_ttl`/`max_ttl`/
-> `negative_ttl_max`/`serve_stale_hours` policy, and a `size_mb` change resizes
-> the cache. This is an accepted 2.0 residual: it can cause a transient hit-rate
-> drop but no stale answer or correctness/TTL over-serve issue. Direct
-> `DnsCache` users that keep the epoch get the immediate warm-entry re-clamp in
-> `DnsCache::update_config`; the runtime apply deliberately uses the O(1)
-> `DnsCache::update_config_for_generation` and then advances the epoch. See
-> [migration §10.2](2.0-migration.md#102-cache-ttl-residual-b8).
+> **A TTL-only live apply keeps warm entries.** A live config apply that changes
+> only `min_ttl`/`max_ttl`/`negative_ttl_max`/`serve_stale_hours` and/or
+> `size_mb` publishes the new policy atomically and re-clamps each existing
+> entry lazily on its next access; it does not advance the cache-policy epoch.
+> New inserts use the new policy immediately, a lowered ceiling never
+> over-serves, a raised `min_ttl` never extends Secure entries, and a `size_mb`
+> change still resizes the cache. Filter-list, DNSSEC and non-TTL cache-policy
+> changes (for example `enabled`/`prefetch`) still advance the policy epoch and
+> make old entries unservable immediately. Direct `DnsCache` users keep the
+> eager re-clamp in `DnsCache::update_config`. See
+> [migration §10.2](2.0-migration.md#102-ttl-only-cache-applies-keep-warm-entries-b8).
 
 ---
 
@@ -1441,7 +1440,7 @@ applies the hot settings and reports the restart-only fields that remain.
 | `web.metrics_auth`, `web.trusted_proxies`, `web.public_url`, `web.tls_terminated_by_proxy` | Read from the live configuration when a request is handled. |
 | `dns.bind`, `dns.port`, `dns.dot_port`, `dns.doh_port`, `dns.doq_port`, `dns.doh3_port`, `dns.doh_dedicated_hostname`, `dns.dot_padding`, `dns.edns_udp_size`, `dns.max_tcp_connections`, `dns.allow_plaintext_doh` | DNS listeners are stopped and rebound in-process when the listener plan changes; a failed rebind restores the previous bindings. TLS listeners need the acceptors created at startup. |
 | `dns.rate_limit_per_ip` | Live rate limiters updated. |
-| `dns.cache.enabled`, `dns.cache.size_mb`, `dns.cache.min_ttl`, `dns.cache.max_ttl`, `dns.cache.negative_ttl_max`, `dns.cache.prefetch`, `dns.cache.serve_stale_hours` | The cache policy is published and the single cache-policy epoch is advanced immediately afterwards: entries from the previous generation become unservable immediately and are reclaimed lazily, so a TTL-only live apply leaves the cache **cold by design** and new inserts use the new TTLs. A `size_mb` change also resizes the cache. Direct `DnsCache` users keep the warm re-clamping `update_config` path. See [§4](#4-dnscache--caching-layer) and [migration §10.2](2.0-migration.md#102-cache-ttl-residual-b8). |
+| `dns.cache.enabled`, `dns.cache.size_mb`, `dns.cache.min_ttl`, `dns.cache.max_ttl`, `dns.cache.negative_ttl_max`, `dns.cache.prefetch`, `dns.cache.serve_stale_hours` | A change limited to TTL fields and/or `size_mb` is a warm apply: the new policy is published atomically, warm entries stay servable and are re-clamped lazily on their next access, and new inserts use the new TTLs immediately. A `size_mb` change also resizes the cache. Changes to `enabled`/`prefetch` or any filter/DNSSEC policy still advance the cache-policy epoch, making old entries unservable immediately. Direct `DnsCache` users keep the eager re-clamping `update_config` path. See [§4](#4-dnscache--caching-layer) and [migration §10.2](2.0-migration.md#102-ttl-only-cache-applies-keep-warm-entries-b8). |
 | `dns.dnssec.mode`, `dns.dnssec.validate`, `dns.dnssec.ntp`, `dns.dnssec.nta`, `dns.dnssec.trust_anchors` | DNSSEC validator swapped for the new configuration; the response cache is flushed because cached validation decisions belong to the old policy. |
 | `upstream.servers`, `upstream.bootstrap`, `upstream.strategy`, `upstream.timeout_ms`, `upstream.probe_domain`, `upstream.pool_size`, `upstream.weights`, `upstream.ecs`, `upstream.allow_private_targets`, `upstream.per_domain` | Global upstream manager (including `weights` and `per_domain.weights`) and per-client scoped upstream managers rebuilt, including a fresh bootstrap resolver and SSRF policy. Health state is carried over for unchanged server names. Scoped managers are built from each client's own `upstreams` list with **default weights**; they never inherit the global weight list, so changing global weights does not reweight or rebuild them. Per-client scoped lists have no weight field and always use round-robin. |
 | `filtering.enabled`, `filtering.refresh_interval_hours`, `filtering.blocking_mode`, `filtering.blocking_ttl`, `filtering.cname_cloaking`, `filtering.fail_closed`, `filtering.anti_doh_bypass`, `filtering.max_rules`, `filtering.max_list_bytes`, `filtering.allow_empty_list`, `filtering.regex_compile_budget_ms`, `filtering.lists`, `filtering.custom_rules` | Filter engine reloaded with the new lists/rules; cached answers are flushed. List downloads continue asynchronously after the reload. |

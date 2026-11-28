@@ -2686,4 +2686,384 @@ mod tests {
             served.authorities[0].ttl
         );
     }
+
+    /// A TTL-only runtime apply re-clamps warm entries lazily without advancing
+    /// the policy epoch. The first access after the apply observes the new
+    /// ceiling; the epoch (and therefore DNSSEC/filter validity) is untouched.
+    #[tokio::test]
+    async fn test_ttl_apply_reclamps_lowered_max_ttl_lazily() {
+        let mut config = make_test_config(0, 3600, 3600);
+        let cache = DnsCache::new(config.clone());
+        let qname = Name::from_str("lazy-max.example.").unwrap();
+        let query = query_for(200, &qname);
+        let mut response = answer_response(200, &qname, [192, 0, 2, 200]);
+        response.answers[0].ttl = 300;
+        cache
+            .insert_with_status(&query, &response, ValidationStatus::Insecure)
+            .await;
+        let epoch = cache.policy_epoch();
+        let before = cache
+            .get_for_query(&query)
+            .await
+            .expect("entry must be warm before the apply");
+        assert_eq!(before.answers[0].ttl, 300);
+
+        config.max_ttl = 10;
+        cache.update_config_for_ttl_apply(config).await;
+
+        assert_eq!(
+            cache.policy_epoch(),
+            epoch,
+            "a TTL-only apply must not advance the policy epoch"
+        );
+        assert_eq!(
+            cache.ttl_reclamps(),
+            0,
+            "the apply itself must not scan the cache"
+        );
+        let served = cache
+            .get_for_query(&query)
+            .await
+            .expect("the warm entry must stay servable");
+        assert!(
+            (9..=10).contains(&served.answers[0].ttl),
+            "a lowered max_ttl must cap the first post-apply read (got {})",
+            served.answers[0].ttl
+        );
+        assert_eq!(
+            cache.ttl_reclamps(),
+            1,
+            "the entry is re-clamped once on its first access"
+        );
+        let again = cache
+            .get_for_query(&query)
+            .await
+            .expect("the re-clamped entry must stay cached");
+        assert!(again.answers[0].ttl <= 10);
+        assert_eq!(
+            cache.ttl_reclamps(),
+            1,
+            "later reads reuse the re-clamped entry"
+        );
+    }
+
+    /// A raised `min_ttl` is applied lazily to unvalidated warm entries.
+    #[tokio::test]
+    async fn test_ttl_apply_reclamps_raised_min_ttl_lazily() {
+        let mut config = make_test_config(10, 3600, 3600);
+        let cache = DnsCache::new(config.clone());
+        let qname = Name::from_str("lazy-min.example.").unwrap();
+        let query = query_for(201, &qname);
+        let mut response = answer_response(201, &qname, [192, 0, 2, 201]);
+        response.answers[0].ttl = 10;
+        cache
+            .insert_with_status(&query, &response, ValidationStatus::Insecure)
+            .await;
+
+        config.min_ttl = 120;
+        cache.update_config_for_ttl_apply(config).await;
+
+        let served = cache
+            .get_for_query(&query)
+            .await
+            .expect("entry must stay fresh");
+        assert!(
+            (119..=120).contains(&served.answers[0].ttl),
+            "a raised min_ttl must lift the lazy read (got {})",
+            served.answers[0].ttl
+        );
+    }
+
+    /// Secure entries keep `floor = 0` on the lazy path too.
+    #[tokio::test]
+    async fn test_ttl_apply_does_not_raise_secure_ttl_to_min_ttl() {
+        let mut config = make_test_config(0, 3600, 3600);
+        let cache = DnsCache::new(config.clone());
+        let qname = Name::from_str("lazy-secure.example.").unwrap();
+        let query = query_for(202, &qname);
+        let mut response = answer_response(202, &qname, [192, 0, 2, 202]);
+        response.answers[0].ttl = 10;
+        cache
+            .insert_with_status(&query, &response, ValidationStatus::Secure)
+            .await;
+
+        config.min_ttl = 120;
+        cache.update_config_for_ttl_apply(config).await;
+
+        let served = cache
+            .get_for_query(&query)
+            .await
+            .expect("entry must stay fresh");
+        assert!(
+            (9..=10).contains(&served.answers[0].ttl),
+            "a raised min_ttl must not extend a Secure TTL (got {})",
+            served.answers[0].ttl
+        );
+    }
+
+    /// A lowered `negative_ttl_max` caps a warm negative entry on the lazy path.
+    #[tokio::test]
+    async fn test_ttl_apply_reclamps_negative_ttl_max_lazily() {
+        let mut config = make_test_config(10, 3600, 3600);
+        let cache = DnsCache::new(config.clone());
+        let qname = Name::from_str("lazy-negative.example.").unwrap();
+        let query = query_for(203, &qname);
+        let mut response = Message::response(203, OpCode::Query);
+        response.queries = query.queries.clone();
+        response.metadata.response_code = ResponseCode::NXDomain;
+        response.authorities.push(Record::from_rdata(
+            Name::from_str("example.").unwrap(),
+            600,
+            RData::SOA(SOA::new(
+                Name::from_str("ns1.example.").unwrap(),
+                Name::from_str("hostmaster.example.").unwrap(),
+                1,
+                7200,
+                3600,
+                1_209_600,
+                600,
+            )),
+        ));
+        cache
+            .insert_with_status(&query, &response, ValidationStatus::Insecure)
+            .await;
+
+        config.negative_ttl_max = 30;
+        cache.update_config_for_ttl_apply(config).await;
+
+        let served = cache
+            .get_for_query(&query)
+            .await
+            .expect("negative entry must stay cached");
+        assert_eq!(served.metadata.response_code, ResponseCode::NXDomain);
+        assert!(
+            served.authorities[0].ttl <= 30,
+            "a lowered negative_ttl_max must cap the lazy SOA TTL (got {})",
+            served.authorities[0].ttl
+        );
+    }
+
+    /// A lowered stale window evicts fully expired entries on access, and a
+    /// later raise must not resurrect them.
+    #[tokio::test]
+    async fn test_ttl_apply_reclamps_serve_stale_window_lazily() {
+        let mut config = make_test_config(1, 1, 300);
+        config.serve_stale_hours = 2;
+        let cache = DnsCache::new(config.clone());
+
+        let expired_name = Name::from_str("lazy-stale-expired.example.").unwrap();
+        let expired_query = query_for(204, &expired_name);
+        let mut expired_response = answer_response(204, &expired_name, [192, 0, 2, 204]);
+        expired_response.answers[0].ttl = 1;
+        cache.insert(&expired_query, &expired_response).await;
+        cache
+            .backdate_entry_for_test(&expired_query, Duration::from_mins(90))
+            .await;
+
+        let kept_name = Name::from_str("lazy-stale-kept.example.").unwrap();
+        let kept_query = query_for(205, &kept_name);
+        let mut kept_response = answer_response(205, &kept_name, [192, 0, 2, 205]);
+        kept_response.answers[0].ttl = 1;
+        cache.insert(&kept_query, &kept_response).await;
+        cache
+            .backdate_entry_for_test(&kept_query, Duration::from_mins(30))
+            .await;
+
+        config.serve_stale_hours = 1;
+        cache.update_config_for_ttl_apply(config.clone()).await;
+
+        assert!(
+            cache
+                .get_stale(&expired_name, RecordType::A, DNSClass::IN)
+                .await
+                .is_none(),
+            "an entry past the lowered stale window must not be served"
+        );
+        assert!(
+            cache
+                .get_stale(&kept_name, RecordType::A, DNSClass::IN)
+                .await
+                .is_some(),
+            "an entry still inside the new stale window must survive"
+        );
+
+        config.serve_stale_hours = 48;
+        cache.update_config_for_ttl_apply(config).await;
+        assert!(
+            cache
+                .get_stale(&expired_name, RecordType::A, DNSClass::IN)
+                .await
+                .is_none(),
+            "raising the stale window must not resurrect an evicted entry"
+        );
+    }
+
+    /// A raised `min_ttl` must not lazily resurrect an entry whose original
+    /// lifespan already passed.
+    #[tokio::test]
+    async fn test_ttl_apply_does_not_resurrect_expired_entries() {
+        let mut config = make_test_config(1, 10, 300);
+        config.serve_stale_hours = 0;
+        let cache = DnsCache::new(config.clone());
+        let qname = Name::from_str("lazy-expired.example.").unwrap();
+        let query = query_for(206, &qname);
+        let mut response = answer_response(206, &qname, [192, 0, 2, 206]);
+        response.answers[0].ttl = 10;
+        cache
+            .insert_with_status(&query, &response, ValidationStatus::Insecure)
+            .await;
+        cache
+            .backdate_entry_for_test(&query, Duration::from_secs(60))
+            .await;
+
+        config.min_ttl = 3600;
+        config.max_ttl = 3600;
+        cache.update_config_for_ttl_apply(config).await;
+
+        assert!(
+            cache.get_for_query(&query).await.is_none(),
+            "a fully expired entry must not be resurrected by a raised min_ttl"
+        );
+    }
+
+    /// A fail-closed failure entry keeps its short status window across a lazy
+    /// TTL-policy re-clamp.
+    #[tokio::test]
+    async fn test_ttl_apply_keeps_failure_entries_capped() {
+        let mut config = make_test_config(10, 3600, 1800);
+        let cache = DnsCache::new(config.clone());
+        let qname = Name::from_str("lazy-bogus.example.").unwrap();
+        let query = query_for(207, &qname);
+        assert!(
+            cache
+                .insert_validation_failure_at_epochs(
+                    &query,
+                    &servfail_response(207, &query),
+                    ValidationStatus::Bogus,
+                    cache.policy_epoch(),
+                    cache.filter_epoch(),
+                    DNSSEC_BOGUS_CACHE_TTL,
+                )
+                .await
+        );
+        cache
+            .backdate_entry_for_test(&query, Duration::from_secs(4))
+            .await;
+
+        config.min_ttl = 3600;
+        config.max_ttl = 3600;
+        cache.update_config_for_ttl_apply(config).await;
+
+        assert!(
+            cache.get_for_query_with_status(&query).await.is_some(),
+            "the Bogus entry must still serve inside its 5 s window"
+        );
+        cache
+            .backdate_entry_for_test(
+                &query,
+                Duration::from_secs(u64::from(DNSSEC_BOGUS_CACHE_TTL)),
+            )
+            .await;
+        assert!(
+            cache.get_for_query_with_status(&query).await.is_none(),
+            "a raised min_ttl must not extend the Bogus window"
+        );
+    }
+
+    /// Concurrent queries during a TTL-only apply must not panic and must never
+    /// serve a TTL above the published ceiling once the apply has completed.
+    #[tokio::test]
+    async fn test_ttl_apply_concurrent_with_queries_has_no_torn_reads() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let mut config = make_test_config(0, 3600, 3600);
+        let cache = Arc::new(DnsCache::new(config.clone()));
+        let qname = Name::from_str("lazy-concurrent.example.").unwrap();
+        let query = query_for(208, &qname);
+        let mut response = answer_response(208, &qname, [192, 0, 2, 208]);
+        response.answers[0].ttl = 300;
+        cache
+            .insert_with_status(&query, &response, ValidationStatus::Insecure)
+            .await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let overserved = Arc::new(AtomicUsize::new(0));
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let query = query.clone();
+            let stop = Arc::clone(&stop);
+            let overserved = Arc::clone(&overserved);
+            readers.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(hit) = cache.get_for_query(&query).await {
+                        // A reader that loaded the old policy may still see the
+                        // old TTL; the new ceiling is 5 s.
+                        if hit.answers[0].ttl > 300 {
+                            overserved.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        config.max_ttl = 5;
+        cache.update_config_for_ttl_apply(config).await;
+        let served = cache
+            .get_for_query(&query)
+            .await
+            .expect("the entry must remain servable");
+        assert!(
+            served.answers[0].ttl <= 5,
+            "after the apply every new read must honor max_ttl (got {})",
+            served.answers[0].ttl
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.await.expect("reader task must not panic");
+        }
+        assert_eq!(
+            overserved.load(Ordering::Relaxed),
+            0,
+            "queries must never observe a TTL above the old or new policy"
+        );
+    }
+
+    /// A TTL-only apply is O(1) in the number of warm entries: publishing the
+    /// policy does not scan the cache. The bound is deliberately generous; the
+    /// measured value is printed for the report.
+    #[tokio::test]
+    async fn test_ttl_apply_is_bounded_on_a_large_cache() {
+        let mut config = make_test_config(0, 3600, 3600);
+        config.size_mb = 256;
+        let cache = DnsCache::new(config.clone());
+        for id in 0..100_000u32 {
+            let name = format!("large-{id}.example.");
+            let answer_id = u16::try_from(id % u32::from(u16::MAX)).expect("answer id fits u16");
+            insert_answer(&cache, answer_id, &name).await;
+        }
+        assert!(
+            cache
+                .get(
+                    &Name::from_str("large-99999.example.").unwrap(),
+                    RecordType::A,
+                    DNSClass::IN
+                )
+                .await
+                .is_some(),
+            "the large-cache fixture must actually contain entries"
+        );
+
+        config.max_ttl = 30;
+        let started = std::time::Instant::now();
+        cache.update_config_for_ttl_apply(config).await;
+        let elapsed = started.elapsed();
+        println!("TTL-only apply on 100k entries took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "a TTL-only apply must not scan 100k entries (took {elapsed:?})"
+        );
+    }
 }

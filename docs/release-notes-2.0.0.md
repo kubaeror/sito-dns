@@ -32,7 +32,8 @@ remains **1.9.5** until that tag is published.
   per-attempt RTT/error metrics with stale-series pruning; optional weighted
   `load_balance` selection (global and per-domain config weights).
 - Client-neutral response shaping, cache status/AD sanitization, TTL
-  re-clamping and per-transport oversize truncation.
+  re-clamping (including warm lazy re-clamping for a live TTL-only cache apply)
+  and per-transport oversize truncation.
 - HA protocol v2 with signed config digest/signing-key fingerprint, explicit v1
   rejection, truthful publish outcomes and bounded queues/history.
 - Opt-in HA automatic promotion (ADR-0010, default `false`): witness lease,
@@ -187,10 +188,6 @@ before the remaining rows pass.
 - **`stats_watermark` is diagnostic (B7).** Retention writes it for progress
   diagnostics/v1.9 compatibility, but no production path reads it to skip rows.
   Backdated rows re-aggregate on the next sweep.
-- **A TTL-only live cache apply is cold by design (B8).** The runtime advances
-  the cache-policy epoch instead of re-clamping warm entries; direct
-  `DnsCache` users keep the warm `update_config` path. The impact is a
-  transient hit-rate drop, not a correctness issue.
 - **Query-log anonymization is forward-only** for the live writer; existing
   detailed rows are rewritten only by the explicit offline
   `sito db anonymize --all`.

@@ -1520,6 +1520,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// A TTL-only HA slave push (which uses the same apply function as the API
+    /// and the file watcher) keeps warm entries and does not advance the
+    /// generation. Filter/DNSSEC invalidation is covered separately.
+    #[tokio::test]
+    async fn test_ha_ttl_only_push_keeps_warm_cache_entries() {
+        use sito_proto::{
+            DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType,
+        };
+
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_ha_warm_ttl");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let name = sito_proto::Name::from_ascii("ha-warm-ttl.example.").unwrap();
+        let mut query = Message::new(7, MessageType::Query, OpCode::Query);
+        query
+            .queries
+            .push(Query::query(name.clone(), RecordType::A));
+        let mut response = Message::response(7, OpCode::Query);
+        response.queries = query.queries.clone();
+        response.answers.push(Record::from_rdata(
+            name.clone(),
+            300,
+            RData::A(sito_proto::rdata::A("192.0.2.210".parse().unwrap())),
+        ));
+        ctx.cache.insert(&query, &response).await;
+        let before = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("cache seed must be warm");
+        assert_eq!(before.answers[0].ttl, 300);
+
+        let generation = ctx.runtime.generation();
+        let filter_epoch = ctx.cache.filter_epoch();
+        let applies = ctx.runtime.apply_count();
+
+        let mut candidate = (**ctx.config.load()).clone();
+        candidate.dns.cache.min_ttl = 0;
+        candidate.dns.cache.max_ttl = 5;
+        let document = toml::to_string_pretty(&candidate).unwrap();
+        apply_and_persist_document_rejecting_restart(
+            &ctx,
+            &candidate,
+            &document,
+            FilterApply::Deferred,
+            None,
+        )
+        .await
+        .expect("HA TTL-only push");
+
+        assert_eq!(ctx.runtime.apply_count(), applies + 1);
+        assert_eq!(
+            ctx.runtime.generation(),
+            generation,
+            "a TTL-only HA push must not advance the generation"
+        );
+        assert_eq!(ctx.cache.policy_epoch(), generation);
+        assert_eq!(
+            ctx.cache.filter_epoch(),
+            filter_epoch,
+            "a TTL-only HA push must not touch the filter epoch"
+        );
+
+        let after = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("a TTL-only HA push must keep warm entries servable");
+        assert!(
+            after.answers[0].ttl <= 5,
+            "the warm entry must be re-clamped to the pushed max_ttl (got {})",
+            after.answers[0].ttl
+        );
+
+        let persisted =
+            Config::from_toml_str(&tokio::fs::read_to_string(&ctx.config_path).await.unwrap())
+                .expect("persisted config must parse");
+        assert_eq!(persisted.dns.cache.max_ttl, 5);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// B regression: two rapid pushes end at the newer document (a stale event
     /// for A re-reads B), but an external revert to the older A document within
     /// the old 120 s window must be applied, leaving runtime and file at A.
