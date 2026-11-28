@@ -353,8 +353,9 @@ fn default_a_record() -> String {
 /// One per-domain upstream routing rule.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PerDomainUpstreamDto {
-    /// Domain suffixes routed by this rule. At least one non-empty entry is
-    /// required; values are normalized as domains by core validation.
+    /// Domain suffixes routed by this rule. At least one entry is required;
+    /// each value is validated with the core domain normalizer (IDNA and
+    /// `*.suffix` accepted) and normalized at runtime.
     pub domains: Vec<String>,
     /// Upstream targets for the matching domains (same syntax and SSRF rules
     /// as the global `servers` list).
@@ -362,10 +363,11 @@ pub struct PerDomainUpstreamDto {
     /// Optional weights index-aligned with `servers`, each in `1..=100`.
     ///
     /// `None` (or an omitted field) means the default weight `1` for every
-    /// server, unless an update keeps the same domains and servers at the same
-    /// index, in which case the stored weights are preserved. An explicit `[]`
-    /// clears the stored list. A non-empty list must contain exactly one value
-    /// per server; `0` is rejected instead of silently disabling a server.
+    /// server, unless an update keeps the same server list at the same index,
+    /// in which case the stored weights are preserved even when only the
+    /// domains change. An explicit `[]` clears the stored list. A non-empty
+    /// list must contain exactly one value per server; `0` is rejected instead
+    /// of silently disabling a server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(maximum = 100, minimum = 1)]
     pub weights: Option<Vec<u32>>,

@@ -68,13 +68,21 @@ fn split_list(value: &str) -> Vec<String> {
 /// enforced by the shared core validator so both UI and API report the same
 /// field-addressed error.
 fn parse_weight_list(value: &str) -> Result<Vec<u32>, String> {
-    let mut weights = Vec::new();
-    for (index, entry) in value
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .enumerate()
-    {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Split positionally and reject empty entries: filtering them out would
+    // silently shift later weights onto the wrong servers.
+    let entries: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    let mut weights = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_empty() {
+            return Err(format!(
+                "Weight #{} is empty; provide one weight per server or leave the field blank",
+                index + 1
+            ));
+        }
         let weight = entry.parse::<u32>().map_err(|_| {
             format!(
                 "Weight #{} ('{}') is not a whole number between 1 and {}",
@@ -87,6 +95,15 @@ fn parse_weight_list(value: &str) -> Result<Vec<u32>, String> {
         weights.push(weight);
     }
     Ok(weights)
+}
+
+/// Compares the weights echoed by an edit/delete form with the rule's effective
+/// weights, detecting a weight-only concurrent edit.
+fn form_weights_match(
+    original_weights: &str,
+    existing: &sito_core::config::PerDomainUpstream,
+) -> bool {
+    parse_weight_list(original_weights).is_ok_and(|weights| weights == existing.effective_weights())
 }
 
 /// Drops an all-default list so the persisted document stays minimal, matching
@@ -346,6 +363,8 @@ pub struct UpdatePerDomainUpstreamForm {
     /// Echoed by the form to detect a stale page after a concurrent edit.
     pub original_domains: String,
     pub original_servers: String,
+    /// Effective weights echoed by the form; a weight-only edit changes this.
+    pub original_weights: String,
     pub domains: String,
     pub servers: String,
     /// Optional comma-separated weights; blank means the default (1).
@@ -379,6 +398,7 @@ pub async fn upstreams_per_domain_update_handler(
     };
     if split_list(&form.original_domains) != existing.domains
         || split_list(&form.original_servers) != existing.servers
+        || !form_weights_match(&form.original_weights, existing)
     {
         return error_response(
             StatusCode::CONFLICT,
@@ -407,6 +427,8 @@ pub struct DeletePerDomainUpstreamForm {
     /// Echoed by the form to detect a stale page after a concurrent edit.
     pub original_domains: String,
     pub original_servers: String,
+    /// Effective weights echoed by the form; a weight-only edit changes this.
+    pub original_weights: String,
 }
 
 /// Deletes one per-domain routing rule.
@@ -430,6 +452,7 @@ pub async fn upstreams_per_domain_delete_handler(
     };
     if split_list(&form.original_domains) != existing.domains
         || split_list(&form.original_servers) != existing.servers
+        || !form_weights_match(&form.original_weights, existing)
     {
         return error_response(
             StatusCode::CONFLICT,

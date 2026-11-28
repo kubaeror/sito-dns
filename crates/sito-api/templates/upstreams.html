@@ -157,6 +157,7 @@
               <input type="hidden" name="index" value="{{ rule.index }}">
               <input type="hidden" name="original_domains" value="{{ rule.domains }}">
               <input type="hidden" name="original_servers" value="{{ rule.servers }}">
+              <input type="hidden" name="original_weights" value="{{ rule.weights }}">
               <button type="submit" class="btn btn-outline btn-sm">Save</button>
             </form>
             <form action="/ui/upstreams/per-domain/delete" method="POST" style="display: inline;">
@@ -164,6 +165,7 @@
               <input type="hidden" name="index" value="{{ rule.index }}">
               <input type="hidden" name="original_domains" value="{{ rule.domains }}">
               <input type="hidden" name="original_servers" value="{{ rule.servers }}">
+              <input type="hidden" name="original_weights" value="{{ rule.weights }}">
               <button type="submit" class="btn btn-outline btn-sm">Delete</button>
             </form>
           </td>

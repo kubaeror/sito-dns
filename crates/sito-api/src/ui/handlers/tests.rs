@@ -5267,6 +5267,7 @@ async fn test_upstreams_per_domain_add_edit_delete_round_trip() {
             index: 0,
             original_domains: "lan, 168.192.in-addr.arpa".to_string(),
             original_servers: "192.168.1.1:53, 192.168.1.2:53".to_string(),
+            original_weights: "3, 1".to_string(),
             domains: "corp.example".to_string(),
             servers: "10.0.0.53:53".to_string(),
             // All-default weights normalize away, keeping the document minimal.
@@ -5289,6 +5290,7 @@ async fn test_upstreams_per_domain_add_edit_delete_round_trip() {
             index: 0,
             original_domains: "lan".to_string(),
             original_servers: "192.168.1.1:53".to_string(),
+            original_weights: "3, 1".to_string(),
             domains: "other.example".to_string(),
             servers: "10.0.0.54:53".to_string(),
             weights: String::new(),
@@ -5301,6 +5303,29 @@ async fn test_upstreams_per_domain_add_edit_delete_round_trip() {
         vec!["corp.example"]
     );
 
+    // A weight-only concurrent edit also invalidates the form even though the
+    // domains and servers still match.
+    let weight_stale = upstreams_per_domain_update_handler(
+        State(ctx.clone()),
+        Extension(ApplyHooks::default()),
+        session_headers(&session),
+        Form(UpdatePerDomainUpstreamForm {
+            index: 0,
+            original_domains: "corp.example".to_string(),
+            original_servers: "10.0.0.53:53".to_string(),
+            original_weights: "2".to_string(),
+            domains: "corp.example".to_string(),
+            servers: "10.0.0.53:53".to_string(),
+            weights: "3".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(weight_stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        ctx.config.load().upstream.per_domain[0].weights,
+        Vec::<u32>::new()
+    );
+
     let response = upstreams_per_domain_delete_handler(
         State(ctx.clone()),
         Extension(ApplyHooks::default()),
@@ -5309,6 +5334,7 @@ async fn test_upstreams_per_domain_add_edit_delete_round_trip() {
             index: 0,
             original_domains: "corp.example".to_string(),
             original_servers: "10.0.0.53:53".to_string(),
+            original_weights: "1".to_string(),
         }),
     )
     .await;
@@ -5356,6 +5382,12 @@ async fn test_upstreams_per_domain_validation_and_viewer_read_only() {
             "lan".to_string(),
             "192.168.1.1:53".to_string(),
             "101".to_string(),
+        ),
+        // Positional parsing: an empty middle entry must not shift weights.
+        (
+            "lan".to_string(),
+            "192.168.1.1:53, 192.168.1.2:53".to_string(),
+            "3,,1".to_string(),
         ),
     ] {
         let response = upstreams_per_domain_add_handler(
@@ -5435,6 +5467,7 @@ async fn test_upstreams_per_domain_validation_and_viewer_read_only() {
             index: 0,
             original_domains: "lan".to_string(),
             original_servers: "192.168.1.1:53".to_string(),
+            original_weights: "2".to_string(),
             domains: "other.example".to_string(),
             servers: "10.0.0.53:53".to_string(),
             weights: String::new(),
@@ -5450,6 +5483,7 @@ async fn test_upstreams_per_domain_validation_and_viewer_read_only() {
             index: 0,
             original_domains: "lan".to_string(),
             original_servers: "192.168.1.1:53".to_string(),
+            original_weights: "2".to_string(),
         }),
     )
     .await;
@@ -5528,6 +5562,104 @@ async fn test_upstreams_weight_route_requires_csrf_token() {
         .unwrap();
     assert_eq!(with_token.status(), StatusCode::SEE_OTHER);
     assert_eq!(ctx.config.load().upstream.weights, vec![4, 1]);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// WP-F: every per-domain route sits behind the global CSRF middleware.
+#[tokio::test]
+async fn test_upstreams_per_domain_routes_require_csrf_token() {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sito_ui_upstreams_per_domain_csrf_{}",
+        rand::random::<u64>()
+    ));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let ctx = mock_context(&temp_dir).await;
+    ctx.auth_mgr
+        .update_user_password("admin", "TestPassword123!")
+        .await;
+    ctx.set_setup_pending(false);
+    let LoginResult::Success(session) = ctx
+        .auth_mgr
+        .login("admin", "TestPassword123!", "127.0.0.1")
+        .await
+    else {
+        panic!("admin login failed");
+    };
+    let cookie = format!(
+        "{}; {}",
+        session.to_cookie_header_secure(false),
+        crate::auth::session::build_csrf_cookie(&session.csrf_token, 3600, false)
+    );
+
+    let app = crate::create_router(ctx.clone());
+    let missing_token_bodies = [
+        (
+            "/ui/upstreams/per-domain/add",
+            "domains=lan&servers=192.168.1.1:53&weights=2",
+        ),
+        (
+            "/ui/upstreams/per-domain/update",
+            "index=0&original_domains=lan&original_servers=192.168.1.1:53&original_weights=2&domains=corp.example&servers=10.0.0.53:53&weights=3",
+        ),
+        (
+            "/ui/upstreams/per-domain/delete",
+            "index=0&original_domains=lan&original_servers=192.168.1.1:53&original_weights=2",
+        ),
+    ];
+    for (uri, body) in missing_token_bodies {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, cookie.clone())
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{uri} must require the CSRF token"
+        );
+        assert_eq!(
+            ctx.config.load().upstream.per_domain,
+            Vec::<sito_core::config::PerDomainUpstream>::new(),
+            "{uri} must not mutate configuration without a token"
+        );
+    }
+
+    let with_token = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/ui/upstreams/per-domain/add")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={}&domains=lan&servers=192.168.1.1:53&weights=2",
+                    session.csrf_token
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_token.status(), StatusCode::SEE_OTHER);
+    let stored = ctx.config.load().upstream.per_domain.clone();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].weights, vec![2]);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

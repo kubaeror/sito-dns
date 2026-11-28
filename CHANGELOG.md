@@ -32,9 +32,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Weighted upstream balancing: optional `upstream.weights` and
   `per_domain.weights` (1–100, default 1) with weighted `load_balance`
   selection, ordered failover fallback, upstream-page add/edit controls,
-  REST `UpstreamConfigDto.weights`, and HA bundle replication. Global weights
-  apply to `upstream.servers`; per-domain weights are config-file-only and
-  per-client scoped upstream lists remain unweighted (round-robin).
+  REST `UpstreamConfigDto.weights`/`per_domain`, and HA bundle replication.
+  Global weights apply to `upstream.servers`; per-domain rules and their
+  weights are editable through the API and the upstream page. Per-client
+  scoped upstream lists remain unweighted (round-robin).
 
 ### Fixed
 - Stale upstream metrics are now pruned across every upstream scope. The

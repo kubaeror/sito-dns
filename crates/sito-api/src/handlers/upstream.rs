@@ -31,8 +31,14 @@ pub async fn get_upstream_config(
     State(ctx): State<ServerContext>,
 ) -> Json<UpstreamConfigDto> {
     let cfg = ctx.config.load();
-    let up = &cfg.upstream;
+    Json(upstream_config_dto(&cfg.upstream))
+}
 
+/// Builds the wire DTO from the effective upstream configuration.
+///
+/// Shared by GET and PUT so a PUT response always reports the state that was
+/// actually applied, including fields the request omitted and had preserved.
+fn upstream_config_dto(up: &UpstreamConfig) -> UpstreamConfigDto {
     let strategy_str = match up.strategy {
         UpstreamStrategy::Failover => "failover",
         UpstreamStrategy::Parallel => "parallel",
@@ -56,7 +62,7 @@ pub async fn get_upstream_config(
             .collect()
     });
 
-    Json(UpstreamConfigDto {
+    UpstreamConfigDto {
         servers: up.servers.clone(),
         bootstrap: bootstrap_strs,
         strategy: strategy_str.to_string(),
@@ -69,7 +75,7 @@ pub async fn get_upstream_config(
         // Same rule for per-domain rules: omitting an empty list keeps the
         // response shape of unconfigured deployments stable.
         per_domain,
-    })
+    }
 }
 
 /// Update upstream DNS configuration.
@@ -121,9 +127,10 @@ pub async fn update_upstream_config(
         .unwrap_or_else(|| new_config.upstream.weights.clone());
     // Same legacy contract for per-domain rules: omitting the field preserves
     // the stored list, while `[]` clears it. Within a submitted rule an
-    // omitted `weights` preserves the stored weights when the rule at the same
-    // index still has the same domains and servers; otherwise it is
-    // unweighted. An explicit `[]` always clears that rule's weights.
+    // omitted `weights` preserves the stored weights when the server list at
+    // the same index is unchanged (a domains-only edit keeps its weights);
+    // otherwise it is unweighted. An explicit `[]` always clears that rule's
+    // weights.
     let existing_per_domain = new_config.upstream.per_domain.clone();
     let per_domain = dto.per_domain.as_ref().map_or_else(
         || existing_per_domain.clone(),
@@ -137,9 +144,7 @@ pub async fn update_upstream_config(
                     weights: rule.weights.clone().unwrap_or_else(|| {
                         existing_per_domain
                             .get(index)
-                            .filter(|existing| {
-                                existing.domains == rule.domains && existing.servers == rule.servers
-                            })
+                            .filter(|existing| existing.servers == rule.servers)
                             .map_or_else(Vec::new, |existing| existing.weights.clone())
                     }),
                 })
@@ -165,7 +170,11 @@ pub async fn update_upstream_config(
     apply_and_persist_config_locked(&ctx, &new_config, FilterApply::Deferred, hooks.as_dyn())
         .await?;
 
-    Ok(Json(dto))
+    // Return the effective configuration rather than echoing the request: a
+    // legacy PUT omits fields that were preserved, and clients need the full
+    // applied state to verify the result.
+    let effective = ctx.config.load().upstream.clone();
+    Ok(Json(upstream_config_dto(&effective)))
 }
 
 /// Test upstream server latency and availability.
@@ -663,6 +672,41 @@ mod tests {
             "unchanged rules keep their stored weights"
         );
 
+        // A domains-only edit keeps the weights because they align with the
+        // (unchanged) server list.
+        let domain_only: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
+            "servers": ["1.1.1.1:53"],
+            "bootstrap": ["9.9.9.9"],
+            "strategy": "load_balance",
+            "timeout_ms": 3000,
+            "probe_domain": "example.com",
+            "pool_size": 2,
+            "per_domain": [
+                {
+                    "domains": ["renamed.lan"],
+                    "servers": ["192.168.1.1:53", "192.168.1.2:53"]
+                },
+                {
+                    "domains": ["corp.example"],
+                    "servers": ["10.0.0.53:53"]
+                }
+            ]
+        }))
+        .expect("domain-only payload");
+        let _ = update_upstream_config(
+            operator.clone(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(domain_only),
+        )
+        .await
+        .expect("domain-only edit applies");
+        assert_eq!(
+            ctx.config.load().upstream.per_domain[0].weights,
+            vec![4, 1],
+            "a domains-only edit must keep weights aligned with the same servers"
+        );
+
         // Changing the rule (different servers) without weights drops the old
         // alignment instead of applying it to the new server list.
         let changed: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
@@ -733,7 +777,7 @@ mod tests {
         }))
         .expect("legacy payload without per_domain");
         assert!(legacy.per_domain.is_none());
-        let _ = update_upstream_config(
+        let legacy_response = update_upstream_config(
             operator.clone(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
@@ -742,6 +786,16 @@ mod tests {
         .await
         .expect("legacy payload must preserve rules");
         assert_eq!(ctx.config.load().upstream.per_domain, stored);
+        let echoed = legacy_response
+            .0
+            .per_domain
+            .expect("PUT must return the effective rules, not just the request");
+        assert_eq!(echoed.len(), 2);
+        assert_eq!(
+            echoed[0].weights,
+            Some(vec![4, 1]),
+            "PUT must report preserved weights"
+        );
 
         // Explicit [] clears every rule.
         let cleared: UpstreamConfigDto = serde_json::from_value(serde_json::json!({
@@ -833,7 +887,21 @@ mod tests {
                     "domains": [""],
                     "servers": ["192.168.1.1:53"]
                 }]),
-                "upstream.per_domain[0].domains",
+                "upstream.per_domain[0].domains[0]",
+            ),
+            (
+                serde_json::json!([{
+                    "domains": ["bad..example.com"],
+                    "servers": ["192.168.1.1:53"]
+                }]),
+                "upstream.per_domain[0].domains[0]",
+            ),
+            (
+                serde_json::json!([{
+                    "domains": ["xn--"],
+                    "servers": ["192.168.1.1:53"]
+                }]),
+                "upstream.per_domain[0].domains[0]",
             ),
             (
                 serde_json::json!([{

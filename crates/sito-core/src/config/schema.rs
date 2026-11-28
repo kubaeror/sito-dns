@@ -1325,11 +1325,17 @@ impl UpstreamConfig {
                     bootstrap_configured,
                 )?;
             }
-            if rule.domains.iter().all(|d| d.trim().is_empty()) {
+            if rule.domains.is_empty() {
                 return Err(ConfigError::validation(
                     format!("upstream.per_domain[{i}].domains"),
                     "per-domain rule must list at least one non-empty domain",
                 ));
+            }
+            for (domain_index, domain) in rule.domains.iter().enumerate() {
+                Self::validate_per_domain_suffix(
+                    domain,
+                    &format!("upstream.per_domain[{i}].domains[{domain_index}]"),
+                )?;
             }
             if rule.servers.iter().all(|s| s.trim().is_empty()) {
                 return Err(ConfigError::validation(
@@ -1338,6 +1344,34 @@ impl UpstreamConfig {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Validates one per-domain suffix using the same domain normalization as
+    /// the runtime router.
+    ///
+    /// The runtime accepts a leading wildcard or dot as a suffix marker and
+    /// then normalizes the remaining name (IDNA to punycode, lowercasing,
+    /// trailing-dot removal). Validating the same candidate here rejects a
+    /// suffix that could only be silently filtered at apply time, while still
+    /// accepting the documented `*.lan` form. Internal wildcard labels, empty
+    /// labels, the root and invalid IDNA are rejected.
+    fn validate_per_domain_suffix(domain: &str, field: &str) -> Result<(), ConfigError> {
+        let candidate = domain
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches('.');
+        if candidate.is_empty() || candidate.contains('*') {
+            return Err(ConfigError::validation(
+                field,
+                format!(
+                    "invalid per-domain suffix '{domain}': expected a domain name or '*.suffix'"
+                ),
+            ));
+        }
+        NormalizedDomain::parse(candidate).map_err(|e| {
+            ConfigError::validation(field, format!("invalid per-domain suffix '{domain}': {e}"))
+        })?;
         Ok(())
     }
 
