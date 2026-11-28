@@ -341,6 +341,13 @@ pub(super) fn init_ha(
                         data_dir: config.server.data_dir.clone(),
                         master_pubkey,
                         configured_cert: ha_config.cert.clone(),
+                        configured_key: ha_config.key.clone(),
+                        configured_ca: ha_config.ca.clone(),
+                        witness_ca: ha_config.promotion.witness.ca.clone(),
+                        server_name: ha_config
+                            .master_url
+                            .as_deref()
+                            .and_then(sito_ha::distribution::stable_endpoint_name),
                     })
                     .map_err(|e| {
                         anyhow::anyhow!("Invalid state distribution configuration: {e}")

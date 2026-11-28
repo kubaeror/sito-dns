@@ -2360,6 +2360,9 @@ fn bounded_distribution_reason(value: &str) -> &'static str {
         "state_distribution_pending_baseline",
         "state_distribution_install_failed",
         "state_distribution_unsupported_mode",
+        "state_distribution_unauthorized",
+        "state_distribution_too_large",
+        "state_distribution_pending_staged",
     ];
     REASONS
         .iter()
@@ -2903,6 +2906,41 @@ sito_build_info{version="1.0.0",commit="abc1234"} 1
             assert!(
                 !rendered.contains(forbidden),
                 "{forbidden} must not be a label"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ha_state_distribution_metrics_never_contain_secrets() {
+        let reg = MetricsRegistry::new("1.0.0", "test");
+        reg.init_ha_state_distribution_metrics(true);
+        reg.inc_ha_state_distribution_request("sent");
+        reg.inc_ha_state_distribution_request("installed");
+        reg.inc_ha_state_distribution_request("rejected");
+        reg.add_ha_state_distribution_bytes("sent", 123.0);
+        reg.add_ha_state_distribution_bytes("received", 456.0);
+        reg.set_ha_state_distribution_last_success_seconds(1_760_000_000);
+        reg.inc_ha_state_distribution_rejection("state_distribution_forked");
+        reg.inc_ha_state_distribution_capability_missing();
+        let rendered = reg.render_prometheus();
+        assert!(rendered.contains("sito_ha_state_distribution_enabled 1"));
+        assert!(rendered.contains(r#"sito_ha_state_distribution_requests_total{result="sent"} 1"#));
+        assert!(rendered.contains(
+            r#"sito_ha_state_distribution_rejections_total{reason="state_distribution_forked"} 1"#
+        ));
+        assert!(
+            rendered.contains("sito_ha_state_distribution_bytes_total{direction=\"sent\"} 123")
+        );
+        assert!(rendered.contains("sito_ha_state_distribution_capability_missing_total 1"));
+        for forbidden in [
+            "PRIVATE KEY",
+            "ed25519:",
+            "slave_token",
+            "BEGIN CERTIFICATE",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{forbidden} leaked into metrics"
             );
         }
     }

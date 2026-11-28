@@ -6,6 +6,7 @@
 //! part of a payload. Distribution never grants authority: the candidate still
 //! acquires the lease, quiesces and reconciles before publishing.
 
+pub mod identity;
 pub mod manifest;
 pub mod slave;
 
@@ -19,13 +20,17 @@ use sito_ha_types::distribution::CAPABILITY_STATE_DISTRIBUTION;
 
 use crate::error::HaError;
 
+pub use identity::{
+    certificate_ders, verify_leaf_chain_and_san, verify_private_key_pairs_with_leaf,
+    verify_witness_ca,
+};
 pub use manifest::{
     CertificateMaterial, build_payload, leaf_fingerprint, normalize_fingerprint, pem_der,
     sign_manifest, verify_manifest_signature,
 };
 pub use slave::{
     DISTRIBUTION_CERT_DIR, DISTRIBUTION_METADATA_FILE, DISTRIBUTION_PENDING_FILE,
-    DistributionError, InstallOutcome, SlaveDistribution, StagedDistribution,
+    DistributionError, InstallOutcome, InstallPhase, SlaveDistribution, StagedDistribution,
 };
 
 /// Distribution capability exchanged in `Hello.capabilities`.
@@ -96,6 +101,8 @@ pub struct MasterDistribution {
     pub cluster_id: String,
     /// Node id of the master (the sender).
     pub node_id: String,
+    /// Authorized candidate node id (exactly one recipient).
+    pub candidate_node_id: String,
     /// Public certificate bundle sent to a candidate.
     pub certificates: CertificateMaterial,
 }
@@ -129,6 +136,16 @@ impl MasterDistribution {
                 field: "ha.promotion.node_id".to_string(),
                 reason: "node_id is required for automatic state distribution".to_string(),
             })?;
+        let candidate_node_id = ha_config
+            .promotion
+            .candidate_node_id
+            .clone()
+            .ok_or_else(|| HaError::Validation {
+                field: "ha.promotion.candidate_node_id".to_string(),
+                reason:
+                    "candidate_node_id is required on a master for automatic state distribution"
+                        .to_string(),
+            })?;
         let certificates = CertificateMaterial::read(
             ha_config.cert.as_deref(),
             ha_config.ca.as_deref(),
@@ -139,6 +156,7 @@ impl MasterDistribution {
             mode,
             cluster_id,
             node_id,
+            candidate_node_id,
             certificates,
         }))
     }
@@ -156,6 +174,28 @@ impl MasterDistribution {
     }
 }
 
+/// Extracts the stable endpoint host from an HA `master_url`.
+///
+/// Used to verify the distributed leaf's SAN against the endpoint remaining
+/// slaves will use after promotion. Returns `None` for a malformed URL.
+#[must_use]
+pub fn stable_endpoint_name(master_url: &str) -> Option<String> {
+    let (_, rest) = master_url.split_once("://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, _) = stripped.split_once(']')?;
+        return Some(host.to_string());
+    }
+    Some(
+        authority
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or(authority, |(host, _)| host)
+            .to_string(),
+    )
+    .filter(|host| !host.is_empty())
+}
+
 /// Candidate-side distribution settings.
 #[derive(Debug, Clone)]
 pub struct SlaveDistributionConfig {
@@ -171,4 +211,12 @@ pub struct SlaveDistributionConfig {
     pub master_pubkey: [u8; 32],
     /// Configured master/slave certificate used after promotion, if any.
     pub configured_cert: Option<PathBuf>,
+    /// Configured TLS private key paired with the promoted certificate.
+    pub configured_key: Option<PathBuf>,
+    /// Configured CA bundle used for the replicated endpoint.
+    pub configured_ca: Option<PathBuf>,
+    /// Local witness CA file, for fingerprint comparison when enabled.
+    pub witness_ca: Option<PathBuf>,
+    /// Stable replication endpoint name (SAN) derived from `ha.master_url`.
+    pub server_name: Option<String>,
 }

@@ -284,14 +284,15 @@ schema also fails the fixture test.
 - The 2.0 reserved fields are optional and inert until their feature lands:
   `web.idempotency_enabled` (default `true`), `web.idempotency_ttl_hours`
   (default `24`, range `1`–`168`), `web.idempotency_max_entries` (default
-  `10000`, range `100`–`100000`), `stats.watermark_skip` (default `false`),
-  `ha.promotion.state_distribution` (default `"manual"`; allowed
-  `"manual"`/`"public_artifacts"`/`"encrypted_key"`; `public_artifacts`
-  enables phase-1 public state/certificate distribution and the reserved phase-2
-  `encrypted_key` value still uses phase 1 until T10b lands) and the raw
-  `clients.entries[].upstream_weights` table (target → `1`–`100`, empty table
-  allowed). They load, validate and serialize, but no runtime path reads them
-  in 2.0.
+  `10000`, range `100`–`100000`), `stats.watermark_skip` (default `false`)
+  and the raw `clients.entries[].upstream_weights` table (target → `1`–`100`,
+  empty table allowed). They load, validate and serialize, but no runtime path
+  reads them in 2.0.
+- `ha.promotion.state_distribution` (default `"manual"`) is not reserved:
+  `"public_artifacts"` enables phase-1 public state/certificate distribution
+  (see the HA runbook §9), and `"encrypted_key"` currently uses phase 1 until
+  the phase-2 envelope lands in T10b. `ha.promotion.candidate_node_id` names the
+  single authorized recipient on the master.
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including
   `/api/v2/config/restart-required`.

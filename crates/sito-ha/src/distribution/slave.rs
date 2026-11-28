@@ -2,7 +2,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
@@ -86,6 +86,15 @@ pub enum InstallOutcome {
         /// Published/distributed version.
         version: u64,
     },
+    /// The payload was verified and durably staged as `pending_install`.
+    Pending {
+        /// Distribution id.
+        distribution_id: String,
+        /// Distributed term.
+        term: u64,
+        /// Published/distributed version.
+        version: u64,
+    },
     /// The same distribution id was already installed; nothing changed.
     AlreadyInstalled {
         /// Distribution id.
@@ -105,11 +114,32 @@ impl InstallOutcome {
             Self::Installed {
                 distribution_id, ..
             }
+            | Self::Pending {
+                distribution_id, ..
+            }
             | Self::AlreadyInstalled {
                 distribution_id, ..
             } => distribution_id,
         }
     }
+
+    /// Whether the payload is now pending install.
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+}
+
+/// Durable install state machine for one candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPhase {
+    /// No staged or in-flight distribution.
+    Idle,
+    /// A verified distribution is on disk waiting for the supervisor's
+    /// pre-acquisition install barrier.
+    Pending,
+    /// An install is currently in progress.
+    Installing,
 }
 
 /// Persisted staged distribution (pending install).
@@ -133,6 +163,8 @@ struct DistributionMetadata {
     term: u64,
     version: u64,
     bundle_hash: String,
+    #[serde(default)]
+    published_hash: String,
     state_hash: String,
     payload_hash: String,
     cert_fingerprint: String,
@@ -148,7 +180,14 @@ pub struct SlaveDistribution {
     data_dir: PathBuf,
     master_pubkey: [u8; 32],
     configured_cert: Option<PathBuf>,
-    installing: AtomicBool,
+    configured_key: Option<PathBuf>,
+    configured_ca: Option<PathBuf>,
+    witness_ca: Option<PathBuf>,
+    server_name: Option<String>,
+    phase: Mutex<InstallPhase>,
+    install_lock: Mutex<()>,
+    #[cfg(test)]
+    fail_after_cert_write: std::sync::atomic::AtomicBool,
 }
 
 impl SlaveDistribution {
@@ -160,15 +199,92 @@ impl SlaveDistribution {
                 "manual distribution has no runtime",
             ));
         }
-        Ok(Self {
+        let runtime = Self {
             mode: config.mode,
             cluster_id: config.cluster_id,
             node_id: config.node_id,
             data_dir: config.data_dir,
             master_pubkey: config.master_pubkey,
             configured_cert: config.configured_cert,
-            installing: AtomicBool::new(false),
-        })
+            configured_key: config.configured_key,
+            configured_ca: config.configured_ca,
+            witness_ca: config.witness_ca,
+            server_name: config.server_name,
+            phase: Mutex::new(InstallPhase::Idle),
+            install_lock: Mutex::new(()),
+            #[cfg(test)]
+            fail_after_cert_write: std::sync::atomic::AtomicBool::new(false),
+        };
+        // Resume a durable pending install after a cold restart. If backup
+        // files exist with a pending offer, the previous process died in the
+        // middle of an install: restore every backup before re-verifying and
+        // retrying, so a partial write is never treated as installed.
+        if runtime.pending_path().exists() {
+            runtime.restore_incomplete_install()?;
+            match runtime.load_pending() {
+                Ok(Some(_)) => runtime.set_phase(InstallPhase::Pending),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        reason = %error,
+                        "Ignoring a corrupt pending state distribution; the candidate stays read-only"
+                    );
+                }
+            }
+        }
+        Ok(runtime)
+    }
+
+    fn install_artifact_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![
+            self.state_path(),
+            self.metadata_path(),
+            self.cert_dir().join("master_leaf.pem"),
+            self.cert_dir().join("ca.pem"),
+            self.cert_dir().join("witness-ca.pem"),
+            self.cert_dir().join("pinned-slave-fingerprints.json"),
+        ];
+        paths.extend(self.configured_cert.clone());
+        paths.extend(self.configured_ca.clone());
+        paths
+    }
+
+    fn restore_incomplete_install(&self) -> Result<(), DistributionError> {
+        for path in self.install_artifact_paths() {
+            let backup = backup_path(&path);
+            if backup.exists() {
+                std::fs::rename(&backup, &path).map_err(Self::io)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_after_cert_write(&self) {
+        self.fail_after_cert_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_install_failure(&self) {
+        self.fail_after_cert_write
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Current durable install phase.
+    #[must_use]
+    pub fn phase(&self) -> InstallPhase {
+        *sito_core::sync::lock_or_recover(&self.phase)
+    }
+
+    /// Whether a verified distribution is waiting at the install barrier.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.phase() == InstallPhase::Pending
+    }
+
+    fn set_phase(&self, phase: InstallPhase) {
+        *sito_core::sync::lock_or_recover(&self.phase) = phase;
     }
 
     /// Capability to advertise in `Hello` so the master offers a distribution.
@@ -183,12 +299,10 @@ impl SlaveDistribution {
         &self.node_id
     }
 
-    /// Whether an install is currently in progress. The promotion supervisor
-    /// waits for this to clear before it attempts lease acquisition, so a
-    /// distribution is installed **before** acquisition.
+    /// Whether an install is currently in progress.
     #[must_use]
     pub fn is_installing(&self) -> bool {
-        self.installing.load(Ordering::SeqCst)
+        self.phase() == InstallPhase::Installing
     }
 
     fn state_path(&self) -> PathBuf {
@@ -239,6 +353,7 @@ impl SlaveDistribution {
         payload_b64: &str,
         watermark: Option<&AppliedWatermark>,
     ) -> Result<Option<StagedDistribution>, DistributionError> {
+        let _install_guard = sito_core::sync::lock_or_recover(&self.install_lock);
         let verified = self.verify(manifest, payload_b64, watermark)?;
         if verified.already_installed {
             return Ok(None);
@@ -256,19 +371,77 @@ impl SlaveDistribution {
         })?;
         std::fs::create_dir_all(&self.data_dir).map_err(Self::io)?;
         write_atomic_private(&self.pending_path(), &bytes).map_err(Self::io)?;
+        self.set_phase(InstallPhase::Pending);
         Ok(Some(staged))
     }
 
-    /// Installs a staged distribution atomically.
+    /// Loads and installs a durable pending distribution.
     ///
-    /// The previous `ha_state.toml` and metadata are backed up first; any
-    /// failure restores them and leaves the node read-only. On success the
-    /// pending file is removed.
-    pub fn install_staged(
+    /// The promotion supervisor calls this only at its pre-acquisition barrier
+    /// (after master loss and before requesting the lease). The staged offer is
+    /// re-verified against the current watermark/state, so a pending file that
+    /// became stale, expired or forked while the process was down is rejected
+    /// instead of installed.
+    pub fn install_pending(
+        &self,
+        watermark: Option<&AppliedWatermark>,
+    ) -> Result<Option<InstallOutcome>, DistributionError> {
+        let _install_guard = sito_core::sync::lock_or_recover(&self.install_lock);
+        if self.phase() == InstallPhase::Installing {
+            return Ok(None);
+        }
+        let Some(staged) = self.load_pending()? else {
+            self.set_phase(InstallPhase::Idle);
+            return Ok(None);
+        };
+        self.set_phase(InstallPhase::Installing);
+        let result = (|| -> Result<InstallOutcome, DistributionError> {
+            let verified = self.verify(&staged.manifest, &staged.payload_b64, watermark)?;
+            if verified.already_installed {
+                return Ok(InstallOutcome::AlreadyInstalled {
+                    distribution_id: staged.manifest.distribution_id.clone(),
+                    term: staged.manifest.term,
+                    version: staged.manifest.version,
+                });
+            }
+            self.install_staged_inner(&staged)
+        })();
+        // A rejected install leaves the node read-only and does not retry the
+        // same staged bytes forever.
+        if result.is_err() {
+            let _ = std::fs::remove_file(self.pending_path());
+        }
+        self.set_phase(InstallPhase::Idle);
+        result.map(Some)
+    }
+
+    /// Verifies and durably stages an offer. The normal session path never
+    /// installs directly: the supervisor's barrier decides when it is safe.
+    pub fn handle_offer(
+        &self,
+        manifest: &StateDistributionManifest,
+        payload_b64: &str,
+        watermark: Option<&AppliedWatermark>,
+    ) -> Result<InstallOutcome, DistributionError> {
+        if let Some(_staged) = self.stage_offer(manifest, payload_b64, watermark)? {
+            return Ok(InstallOutcome::Pending {
+                distribution_id: manifest.distribution_id.clone(),
+                term: manifest.term,
+                version: manifest.version,
+            });
+        }
+        Ok(InstallOutcome::AlreadyInstalled {
+            distribution_id: manifest.distribution_id.clone(),
+            term: manifest.term,
+            version: manifest.version,
+        })
+    }
+
+    /// Installs already-loaded staged bytes with backup/restore.
+    fn install_staged_inner(
         &self,
         staged: &StagedDistribution,
     ) -> Result<InstallOutcome, DistributionError> {
-        let _guard = InstallGuard::new(&self.installing);
         let payload_bytes = BASE64_STANDARD
             .decode(&staged.payload_b64)
             .map_err(|error| {
@@ -284,11 +457,13 @@ impl SlaveDistribution {
                     format!("payload is not valid JSON: {error}"),
                 )
             })?;
+        assert_public_payload(&payload)?;
 
         let state_path = self.state_path();
         let metadata_path = self.metadata_path();
         let state_backup = backup_path(&state_path);
         let metadata_backup = backup_path(&metadata_path);
+        let cert_backups = self.certificate_backups()?;
 
         // Certificate files first: they are public and the state file is only
         // switched after they are durable.
@@ -304,6 +479,16 @@ impl SlaveDistribution {
 
         let result = (|| -> Result<(), DistributionError> {
             write_atomic_private(&state_path, payload.state_json.as_bytes()).map_err(Self::io)?;
+            #[cfg(test)]
+            if self
+                .fail_after_cert_write
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(DistributionError::new(
+                    "state_distribution_install_failed",
+                    "injected failure after certificate write",
+                ));
+            }
             let metadata = DistributionMetadata {
                 schema: DISTRIBUTION_SCHEMA,
                 distribution_id: staged.manifest.distribution_id.clone(),
@@ -312,6 +497,7 @@ impl SlaveDistribution {
                 term: staged.manifest.term,
                 version: staged.manifest.version,
                 bundle_hash: staged.manifest.bundle_hash.clone(),
+                published_hash: staged.manifest.published_hash.clone(),
                 state_hash: staged.manifest.state_hash.clone(),
                 payload_hash: staged.manifest.payload_hash.clone(),
                 cert_fingerprint: staged.manifest.cert_fingerprint.clone(),
@@ -328,26 +514,32 @@ impl SlaveDistribution {
         })();
 
         if let Err(error) = result {
-            // Restore the previous state and metadata; a partial install must
-            // never leave the candidate claiming a baseline it did not fully
-            // verify and write.
-            if had_state {
-                let _ = std::fs::rename(&state_backup, &state_path);
-            } else {
-                let _ = std::fs::remove_file(&state_path);
+            // Restore the previous state, metadata and certificate set; a
+            // partial install must never leave the candidate claiming a
+            // baseline or a certificate it did not fully verify and write.
+            restore_backup(&state_path, &state_backup, had_state);
+            restore_backup(&metadata_path, &metadata_backup, metadata_backup.exists());
+            for (path, backup, existed) in &cert_backups {
+                restore_backup(path, backup, *existed);
             }
-            if metadata_backup.exists() {
-                let _ = std::fs::rename(&metadata_backup, &metadata_path);
-            } else {
-                let _ = std::fs::remove_file(&metadata_path);
+            if let Err(cleanup) = std::fs::remove_file(self.pending_path())
+                && cleanup.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(error = %cleanup, "Failed to remove a rejected pending distribution");
             }
-            let _ = std::fs::remove_file(self.pending_path());
             return Err(error);
         }
 
-        let _ = std::fs::remove_file(self.pending_path());
-        let _ = std::fs::remove_file(&state_backup);
-        let _ = std::fs::remove_file(&metadata_backup);
+        cleanup_backup(&state_backup);
+        cleanup_backup(&metadata_backup);
+        for (_, backup, _) in &cert_backups {
+            cleanup_backup(backup);
+        }
+        if let Err(cleanup) = std::fs::remove_file(self.pending_path())
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %cleanup, "Failed to remove the installed pending distribution");
+        }
         Ok(InstallOutcome::Installed {
             distribution_id: staged.manifest.distribution_id.clone(),
             term: staged.manifest.term,
@@ -355,20 +547,18 @@ impl SlaveDistribution {
         })
     }
 
-    /// Verifies, stages and installs one offer (the normal session path).
-    pub fn handle_offer(
-        &self,
-        manifest: &StateDistributionManifest,
-        payload_b64: &str,
-        watermark: Option<&AppliedWatermark>,
-    ) -> Result<InstallOutcome, DistributionError> {
-        if let Some(staged) = self.stage_offer(manifest, payload_b64, watermark)? {
-            return self.install_staged(&staged);
-        }
-        Ok(InstallOutcome::AlreadyInstalled {
-            distribution_id: manifest.distribution_id.clone(),
-            term: manifest.term,
-            version: manifest.version,
+    fn load_pending(&self) -> Result<Option<StagedDistribution>, DistributionError> {
+        let path = self.pending_path();
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Self::io(error)),
+        };
+        serde_json::from_slice(&data).map(Some).map_err(|error| {
+            DistributionError::new(
+                "state_distribution_invalid_payload",
+                format!("pending distribution is corrupt: {error}"),
+            )
         })
     }
 
@@ -530,30 +720,41 @@ impl SlaveDistribution {
             }
         }
 
-        if let Some(path) = &self.configured_cert {
-            let local = std::fs::read_to_string(path).map_err(|error| {
+        if manifest_fp != "none" {
+            let key_path = self.configured_key.as_ref().ok_or_else(|| {
                 DistributionError::new(
                     "state_distribution_identity_mismatch",
-                    format!(
-                        "cannot read the configured certificate '{}': {error}",
-                        path.display()
-                    ),
+                    "no local TLS private key is configured; phase 1 distributes only the public certificate and keeps the TLS private key operator-provisioned",
                 )
             })?;
-            let local_der = pem_der(&local).map_err(|error| {
+            super::identity::verify_private_key_pairs_with_leaf(key_path, &bundle.master_leaf_pem)
+                .map_err(|error| {
+                    DistributionError::new(
+                        "state_distribution_identity_mismatch",
+                        format!("local TLS key/certificate pairing failed: {error}"),
+                    )
+                })?;
+            super::identity::verify_leaf_chain_and_san(
+                &bundle.master_leaf_pem,
+                bundle.ca_pem.as_deref(),
+                self.server_name.as_deref(),
+            )
+            .map_err(|error| {
                 DistributionError::new(
-                    "state_distribution_identity_mismatch",
-                    format!("configured certificate is malformed: {error}"),
+                    "state_distribution_cert_mismatch",
+                    format!("distributed certificate chain/SAN check failed: {error}"),
                 )
             })?;
-            let local_fp =
-                normalize_fingerprint(&blake3_prefixed(&local_der)).map_err(Self::binding)?;
-            if manifest_fp == "none" || local_fp != manifest_fp {
-                return Err(DistributionError::new(
-                    "state_distribution_identity_mismatch",
-                    "local certificate does not match the distributed master certificate; provision the matching TLS key/certificate (phase 1 keeps the private TLS key manual)",
-                ));
-            }
+            super::identity::verify_witness_ca(
+                bundle.witness_ca_pem.as_deref(),
+                self.witness_ca.as_deref(),
+            )
+            .map_err(|error| {
+                DistributionError::new(
+                    "state_distribution_cert_mismatch",
+                    format!("distributed witness CA check failed: {error}"),
+                )
+            })?;
         }
         Ok(())
     }
@@ -732,6 +933,9 @@ impl SlaveDistribution {
                 Some(&metadata.bundle_hash),
                 "installed distribution",
             )?;
+            if metadata.term == manifest.term && metadata.version == manifest.version {
+                Self::compare_install_identity(manifest, &metadata)?;
+            }
         }
         if let Ok(LoadedState::Present {
             state,
@@ -774,6 +978,17 @@ impl SlaveDistribution {
                 ),
             ));
         }
+        // A higher term never permits a version rollback: the local node has
+        // newer content and the distribution must not overwrite it.
+        if manifest.term > local_term && manifest.version < local_version {
+            return Err(DistributionError::new(
+                "state_distribution_stale",
+                format!(
+                    "manifest term {} raised the term but version {} is below the {source} version {local_version}; a term bump cannot roll content back",
+                    manifest.term, manifest.version
+                ),
+            ));
+        }
         if manifest.term == local_term
             && manifest.version == local_version
             && let Some(local_hash) = local_hash
@@ -786,6 +1001,42 @@ impl SlaveDistribution {
                     manifest.term, manifest.version
                 ),
             ));
+        }
+        Ok(())
+    }
+
+    fn compare_install_identity(
+        manifest: &StateDistributionManifest,
+        metadata: &DistributionMetadata,
+    ) -> Result<(), DistributionError> {
+        let pairs = [
+            ("state hash", &metadata.state_hash, &manifest.state_hash),
+            (
+                "payload hash",
+                &metadata.payload_hash,
+                &manifest.payload_hash,
+            ),
+            (
+                "certificate fingerprint",
+                &metadata.cert_fingerprint,
+                &manifest.cert_fingerprint,
+            ),
+            (
+                "published hash",
+                &metadata.published_hash,
+                &manifest.published_hash,
+            ),
+        ];
+        for (label, installed, incoming) in pairs {
+            if !fingerprints_equal(installed, incoming).map_err(Self::binding)? {
+                return Err(DistributionError::new(
+                    "state_distribution_forked",
+                    format!(
+                        "same term/version ({}, {}) has a different {label}: trust or content change requires a strictly higher term/version",
+                        manifest.term, manifest.version
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -820,6 +1071,10 @@ impl SlaveDistribution {
             && fingerprints_equal(&metadata.state_hash, &manifest.state_hash)
                 .map_err(Self::binding)?
             && fingerprints_equal(&metadata.payload_hash, &manifest.payload_hash)
+                .map_err(Self::binding)?
+            && fingerprints_equal(&metadata.published_hash, &manifest.published_hash)
+                .map_err(Self::binding)?
+            && fingerprints_equal(&metadata.cert_fingerprint, &manifest.cert_fingerprint)
                 .map_err(Self::binding)?)
     }
 
@@ -836,9 +1091,18 @@ impl SlaveDistribution {
                 bundle.master_leaf_pem.as_bytes(),
             )
             .map_err(Self::io)?;
+            // Provision the live listener certificate too, so a candidate that
+            // already has the matching TLS private key does not need a manual
+            // certificate copy. The backup was taken before this write.
+            if let Some(path) = &self.configured_cert {
+                write_atomic_private(path, bundle.master_leaf_pem.as_bytes()).map_err(Self::io)?;
+            }
         }
         if let Some(ca) = &bundle.ca_pem {
             write_atomic_private(&dir.join("ca.pem"), ca.as_bytes()).map_err(Self::io)?;
+            if let Some(path) = &self.configured_ca {
+                write_atomic_private(path, ca.as_bytes()).map_err(Self::io)?;
+            }
         }
         if let Some(ca) = &bundle.witness_ca_pem {
             write_atomic_private(&dir.join("witness-ca.pem"), ca.as_bytes()).map_err(Self::io)?;
@@ -855,6 +1119,29 @@ impl SlaveDistribution {
         Ok(())
     }
 
+    fn certificate_backups(&self) -> Result<Vec<(PathBuf, PathBuf, bool)>, DistributionError> {
+        let mut paths = vec![
+            self.cert_dir().join("master_leaf.pem"),
+            self.cert_dir().join("ca.pem"),
+            self.cert_dir().join("witness-ca.pem"),
+            self.cert_dir().join("pinned-slave-fingerprints.json"),
+        ];
+        paths.extend(self.configured_cert.clone());
+        paths.extend(self.configured_ca.clone());
+        let mut backups = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !path.exists() {
+                let backup = backup_path(&path);
+                backups.push((path, backup, false));
+                continue;
+            }
+            let backup = backup_path(&path);
+            copy_private(&path, &backup).map_err(Self::io)?;
+            backups.push((path, backup, true));
+        }
+        Ok(backups)
+    }
+
     #[allow(clippy::needless_pass_by_value)]
     fn io(error: std::io::Error) -> DistributionError {
         DistributionError::new(
@@ -868,18 +1155,24 @@ struct Verified {
     already_installed: bool,
 }
 
-struct InstallGuard<'a>(&'a AtomicBool);
-
-impl<'a> InstallGuard<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        Self(flag)
+fn restore_backup(path: &Path, backup: &Path, existed: bool) {
+    if existed && backup.exists() {
+        if let Err(error) = std::fs::rename(backup, path) {
+            tracing::warn!(path = %path.display(), error = %error, "Failed to restore a distribution backup");
+        }
+    } else if !existed
+        && let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), error = %error, "Failed to remove a partial distribution file");
     }
 }
 
-impl Drop for InstallGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+fn cleanup_backup(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), error = %error, "Failed to remove a distribution backup");
     }
 }
 

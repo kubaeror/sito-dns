@@ -961,6 +961,7 @@ token_file = "/etc/sito/witness.token"  # 0600, one shared cluster token
 |---|---|---|---|
 | `promotion.enabled` | boolean | `false` | Master gate for automatic promotion. When false, bounds are not validated and the feature is inert. |
 | `promotion.candidate` | boolean | `false` | Exactly one slave in the cluster may try to acquire the lease. Requires `server.role = "slave"` when enabled; when disabled it is inert (a `true` value on a master only logs a startup warning). |
+| `promotion.candidate_node_id` | string | `None` | Stable `node_id` of the designated candidate. Required on every node when `state_distribution` is not `"manual"`; on the candidate it must equal `node_id`, and the master refuses to distribute state to any other peer. 1–64 characters from `[A-Za-z0-9._-]`; validated even when disabled. |
 | `promotion.cluster_id` | string | `None` | Stable cluster identifier, 1–64 characters from `[A-Za-z0-9._-]`; must match the witness. Required when enabled. |
 | `promotion.node_id` | string | `None` | Stable per-node identifier, 1–64 characters from `[A-Za-z0-9._-]`; unique per node. Required when enabled. |
 | `promotion.backend` | string | `"witness"` | Lease backend. Only `"witness"` is supported in 2.0; any other value is rejected as `unsupported_lease_backend` even when disabled. |

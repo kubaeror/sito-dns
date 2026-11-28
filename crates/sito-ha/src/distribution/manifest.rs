@@ -33,6 +33,12 @@ pub struct CertificateMaterial {
 
 impl CertificateMaterial {
     /// Reads and validates the configured public certificate files.
+    ///
+    /// Only `CERTIFICATE` PEM blocks are retained. Any private-key block
+    /// (`PRIVATE KEY`, `ENCRYPTED PRIVATE KEY`, `RSA PRIVATE KEY`, ...) or any
+    /// other unsupported PEM block is a hard error **before** anything can be
+    /// queued for a peer. A combined cert+key file therefore cannot leak the
+    /// key over the replication channel.
     pub fn read(
         cert_path: Option<&Path>,
         ca_path: Option<&Path>,
@@ -40,7 +46,7 @@ impl CertificateMaterial {
         pinned_slave_fingerprints: &[String],
     ) -> Result<Self, HaError> {
         let master_leaf_pem = match cert_path {
-            Some(path) => read_public(path, "ha.cert")?,
+            Some(path) => read_public_certificates(path, "ha.cert")?,
             None => String::new(),
         };
         let leaf_fingerprint = if master_leaf_pem.trim().is_empty() {
@@ -49,31 +55,28 @@ impl CertificateMaterial {
             leaf_fingerprint(&master_leaf_pem)?
         };
         let ca_pem = match ca_path {
-            Some(path) => Some(read_public(path, "ha.ca")?),
+            Some(path) => Some(read_public_certificates(path, "ha.ca")?),
             None => None,
         };
         let witness_ca_pem = match witness_ca_path {
-            Some(path) => Some(read_public(path, "ha.promotion.witness.ca")?),
+            Some(path) => Some(read_public_certificates(path, "ha.promotion.witness.ca")?),
             None => None,
         };
-        let bundle = CertificateBundle {
+        let material = Self {
             master_leaf_pem,
             ca_pem,
             witness_ca_pem,
             pinned_slave_fingerprints: pinned_slave_fingerprints.to_vec(),
+            leaf_fingerprint,
+            bundle_hash: String::new(),
         };
-        let bundle_hash = blake3_prefixed(
-            &serde_json::to_vec(&bundle)
+        let mut material = material;
+        material.bundle_hash = blake3_prefixed(
+            &serde_json::to_vec(&material.bundle())
                 .map_err(|error| HaError::Serialization(format!("certificate bundle: {error}")))?,
         );
-        Ok(Self {
-            master_leaf_pem: bundle.master_leaf_pem,
-            ca_pem: bundle.ca_pem,
-            witness_ca_pem: bundle.witness_ca_pem,
-            pinned_slave_fingerprints: bundle.pinned_slave_fingerprints,
-            leaf_fingerprint,
-            bundle_hash,
-        })
+        assert_public_certificate_material(&material)?;
+        Ok(material)
     }
 
     /// The wire representation of the public certificate set.
@@ -88,14 +91,155 @@ impl CertificateMaterial {
     }
 }
 
-fn read_public(path: &Path, field: &str) -> Result<String, HaError> {
-    std::fs::read_to_string(path).map_err(|error| HaError::Validation {
+/// Rejects any secret/private-key marker in the certificate material.
+///
+/// This is defense in depth on top of [`CertificateMaterial::read`] and is
+/// also called before a master builds and queues a payload.
+pub fn assert_public_certificate_material(material: &CertificateMaterial) -> Result<(), HaError> {
+    let bundle = material.bundle();
+    let mut haystacks = vec![bundle.master_leaf_pem.as_str()];
+    if let Some(ca) = &bundle.ca_pem {
+        haystacks.push(ca);
+    }
+    if let Some(ca) = &bundle.witness_ca_pem {
+        haystacks.push(ca);
+    }
+    for text in haystacks {
+        for marker in FORBIDDEN_SECRET_MARKERS {
+            if text.contains(marker) {
+                return Err(HaError::Validation {
+                    field: "state_distribution.certificates".to_string(),
+                    reason: format!(
+                        "public certificate material contains forbidden secret marker '{marker}'; only CERTIFICATE PEM blocks may be distributed"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Secret markers that must never appear in a phase-1 public payload.
+pub const FORBIDDEN_SECRET_MARKERS: &[&str] = &[
+    "PRIVATE KEY",
+    "ENCRYPTED PRIVATE KEY",
+    "client_id_secrets",
+    "slave_token",
+    "token_file",
+    "witness.token",
+    "session_cookie",
+    "password_hash",
+];
+
+/// Rejects forbidden secret markers in a public state projection.
+pub fn assert_public_state_json(state_json: &str) -> Result<(), HaError> {
+    for marker in FORBIDDEN_SECRET_MARKERS {
+        if state_json.contains(marker) {
+            return Err(HaError::Validation {
+                field: "state_distribution.state_json".to_string(),
+                reason: format!(
+                    "public state projection contains forbidden secret marker '{marker}'"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reads a PEM file and keeps only `CERTIFICATE` blocks.
+///
+/// The output is canonicalized (64-column base64, no surrounding prose) so a
+/// cert+key file cannot smuggle a key block into the payload.
+fn read_public_certificates(path: &Path, field: &str) -> Result<String, HaError> {
+    let input = std::fs::read_to_string(path).map_err(|error| HaError::Validation {
         field: field.to_string(),
         reason: format!(
             "cannot read public certificate material '{}': {error}",
             path.display()
         ),
+    })?;
+    extract_certificates(&input).map_err(|error| HaError::Validation {
+        field: field.to_string(),
+        reason: format!(
+            "refusing public certificate material '{}': {error}",
+            path.display()
+        ),
     })
+}
+
+/// Extracts canonical `CERTIFICATE` PEM blocks from `input`.
+pub fn extract_certificates(input: &str) -> Result<String, HaError> {
+    let mut output = String::new();
+    let mut in_certificate = false;
+    let mut body = String::new();
+    let mut found = 0usize;
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if let Some(label) = pem_begin_label(line) {
+            if in_certificate {
+                return Err(HaError::Crypto("nested PEM certificate block".to_string()));
+            }
+            if label != "CERTIFICATE" {
+                if label.contains("PRIVATE KEY") {
+                    return Err(HaError::Crypto(format!(
+                        "private key PEM block '{label}' is not public material and must never be distributed"
+                    )));
+                }
+                return Err(HaError::Crypto(format!(
+                    "unsupported PEM block '{label}'; only CERTIFICATE blocks are public material"
+                )));
+            }
+            in_certificate = true;
+            body.clear();
+            continue;
+        }
+        if line == "-----END CERTIFICATE-----" {
+            if !in_certificate {
+                return Err(HaError::Crypto(
+                    "malformed PEM: END CERTIFICATE before BEGIN".to_string(),
+                ));
+            }
+            let der = BASE64_STANDARD.decode(body.trim()).map_err(|error| {
+                HaError::Crypto(format!("malformed certificate base64 body: {error}"))
+            })?;
+            if der.is_empty() {
+                return Err(HaError::Crypto("empty certificate block".to_string()));
+            }
+            output.push_str("-----BEGIN CERTIFICATE-----\n");
+            let encoded = BASE64_STANDARD.encode(&der);
+            for chunk in encoded.as_bytes().chunks(64) {
+                output.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+                output.push('\n');
+            }
+            output.push_str("-----END CERTIFICATE-----\n");
+            found += 1;
+            in_certificate = false;
+            body.clear();
+            continue;
+        }
+        if in_certificate {
+            body.push_str(line);
+        }
+    }
+
+    if in_certificate {
+        return Err(HaError::Crypto(
+            "unterminated PEM certificate block".to_string(),
+        ));
+    }
+    if found == 0 {
+        return Err(HaError::Crypto(
+            "no CERTIFICATE PEM block found".to_string(),
+        ));
+    }
+    Ok(output)
+}
+
+fn pem_begin_label(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("-----BEGIN ")?;
+    let label = rest.strip_suffix("-----")?;
+    Some(label)
 }
 
 /// Computes the prefixed BLAKE3 fingerprint of a PEM certificate's DER body.
@@ -106,6 +250,17 @@ pub fn leaf_fingerprint(pem: &str) -> Result<String, HaError> {
 
 /// Extracts the DER body of the first certificate in a PEM document.
 pub fn pem_der(pem: &str) -> Result<Vec<u8>, HaError> {
+    // A private-key block must be rejected even if the caller bypassed
+    // `CertificateMaterial::read`.
+    for line in pem.lines() {
+        if let Some(label) = pem_begin_label(line.trim())
+            && label != "CERTIFICATE"
+        {
+            return Err(HaError::Crypto(format!(
+                "refusing PEM block '{label}' in public certificate material"
+            )));
+        }
+    }
     let mut body = String::new();
     let mut in_certificate = false;
     for line in pem.lines() {
@@ -160,6 +315,8 @@ pub fn build_payload(
     state_json: String,
     certificates: &CertificateMaterial,
 ) -> Result<(StateDistributionPayload, String), HaError> {
+    assert_public_certificate_material(certificates)?;
+    assert_public_state_json(&state_json)?;
     let payload = StateDistributionPayload {
         state_json,
         certificates: certificates.bundle(),
@@ -261,6 +418,43 @@ mod tests {
             normalize_fingerprint(certs.master_fingerprint.as_deref().unwrap()).unwrap()
         );
         assert!(material.bundle_hash.starts_with("blake3:"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn combined_certificate_and_private_key_file_never_leaks_the_key() {
+        let dir = temp_dir("combined");
+        let certs = generate_ha_certs(&dir, true, false).unwrap();
+        let cert_pem = certs.master_cert_pem.clone().expect("master cert PEM");
+        let key_pem = certs.master_key_pem.clone().expect("master key PEM");
+        assert!(key_pem.contains("PRIVATE KEY"));
+
+        let combined = dir.join("combined.pem");
+        std::fs::write(&combined, format!("{cert_pem}\n{key_pem}\n")).unwrap();
+        let error = CertificateMaterial::read(Some(&combined), None, None, &[])
+            .expect_err("a combined cert+key file must be refused before queueing");
+        assert!(
+            error.to_string().contains("private key"),
+            "the error must name the private-key block: {error}"
+        );
+
+        // A certificate-only file still extracts exactly the public blocks.
+        let cert_only = dir.join("cert-only.pem");
+        std::fs::write(&cert_only, format!("prose before\n{cert_pem}\n")).unwrap();
+        let material = CertificateMaterial::read(Some(&cert_only), None, None, &[]).unwrap();
+        assert!(!material.master_leaf_pem.contains("PRIVATE KEY"));
+        assert_eq!(
+            normalize_fingerprint(&material.leaf_fingerprint).unwrap(),
+            normalize_fingerprint(certs.master_fingerprint.as_deref().unwrap()).unwrap()
+        );
+        assert_public_certificate_material(&material).unwrap();
+
+        let key_only = dir.join("key-only.pem");
+        std::fs::write(&key_only, key_pem).unwrap();
+        assert!(
+            CertificateMaterial::read(Some(&key_only), None, None, &[]).is_err(),
+            "a key-only file must be refused, not distributed"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

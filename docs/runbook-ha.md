@@ -1244,10 +1244,17 @@ witness lease, quiesces, reconciles and publishes as described in §2.
 [ha.promotion]
 enabled = true
 candidate = true          # on the designated candidate only
+candidate_node_id = "sito-node-b"  # every node must name the candidate
 cluster_id = "home-dns"
 node_id = "sito-node-b"
 state_distribution = "public_artifacts"
 ```
+
+Every node requires `[ha.promotion] candidate_node_id` when automatic
+distribution is enabled (on the candidate it must equal `node_id`). It is the
+only authorized recipient; any other
+authenticated peer that advertises the capability and requests state is refused
+(`state_distribution_unauthorized`) without a frame.
 
 Every HA node must run a build that advertises the
 `ha_state_distribution_v1` capability. A mixed-version peer that lacks it is
@@ -1264,33 +1271,45 @@ What the candidate verifies before installing:
   fork);
 - the payload hash, state hash, bundle hash, signing-key fingerprint and the
   certificate-set contents;
-- the local `ha_signing.key` matches the distributed signing key, and the
-  local configured certificate matches the distributed leaf (the TLS
-  certificate/key pairing remains an operator-provisioned prerequisite);
+- the local `ha_signing.key` matches the distributed signing key;
+- the local TLS private key (`ha.key`) pairs with the distributed leaf, the
+  leaf chains to the distributed CA and its SAN covers the stable
+  `ha.master_url` endpoint, and the distributed witness CA matches the local
+  `ha.promotion.witness.ca`;
 - the public payload contains no private key, bearer token, cookie or client
-  secret.
+  secret. The master itself accepts only `CERTIFICATE` PEM blocks and refuses a
+  combined cert+key file before anything is queued.
 
-The install is atomic: the public state is written `0600` through a temp file,
-`fsync` and rename after a `0600` backup, and the public certificate files are
-written under `<data_dir>/ha_distribution/`. A failed install restores the
-backup and the candidate stays read-only. The previous state and distribution
-metadata are kept as `ha_state.toml.distribution.bak` and
-`ha_distribution.state.json.bak`; the staged offer is
-`ha_distribution.pending.json`.
+A verified offer is durable `pending_install`, not an immediate overwrite. The
+candidate promotion supervisor installs it only at its pre-acquisition barrier
+(after master loss and before the lease request), and re-verifies it at that
+point so a cold-restarted pending file that became stale/expired/forked is
+rejected. The install is atomic: state, metadata, `ha.cert` and `ha.ca` are
+written `0600` through temp files and renamed after `0600` backups, and public
+certificate files are also kept under `<data_dir>/ha_distribution/`. Any
+failure restores state, metadata and the previous certificate set; the
+candidate then stays read-only. The staged offer is
+`ha_distribution.pending.json`; backups use the `.distribution.bak` suffix and
+are removed after a successful install.
 
 Operating notes:
 
 - The master offers state only while it holds a valid lease and is not fenced or
   in hello-only reconciliation. A fenced/read-only master sends nothing.
-- Offers are rate-limited and use the per-slave queue budget. A slow or
-  queue-full candidate never blocks normal configuration pushes; it falls back
+- Offers are rate-limited, checked against the WebSocket `MAX_WS_MESSAGE_SIZE`
+  cap before queueing, and use the per-slave queue budget. A slow, queue-full
+  or oversize candidate never blocks normal configuration pushes; it falls back
   to the manual procedure on reconnect.
-- The candidate applies it as a `pending_install` before lease acquisition and
-  never publishes as a side effect of receiving a distribution.
+- A candidate that sends its catch-up request but receives no offer within the
+  negotiation timeout logs `state_distribution_capability_missing` and counts
+  `sito_ha_state_distribution_capability_missing_total`; this is the pre-T10a
+  peer path and keeps the manual procedure. A rejected pending install blocks
+  lease acquisition until the operator fixes it or the process restarts.
+- The candidate never publishes as a side effect of receiving a distribution.
 - Phase 2 (`encrypted_key`) adds the encrypted signing-key envelope in a
   follow-up; until then it behaves as phase 1. A candidate that still lacks the
-  private signing key or a matching TLS certificate is refused with
-  `state_distribution_identity_mismatch` and stays read-only.
+  private signing key, the TLS private key or a matching TLS certificate is
+  refused with `state_distribution_identity_mismatch` and stays read-only.
 
 Inspect the result with the normal promotion status
 (`GET /api/v2/ha/status`) and the distribution metrics

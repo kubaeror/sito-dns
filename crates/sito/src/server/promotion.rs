@@ -273,9 +273,27 @@ async fn run_supervisor(state: Arc<PromotionRuntimeState>, mut shutdown_rx: watc
                 state.write_gate.block("not_candidate");
                 return;
             };
+            let distribution = tracker.distribution();
+            let mut distribution_rejected = false;
             loop {
                 if *shutdown_rx.borrow() {
                     return;
+                }
+                if distribution_rejected
+                    && distribution
+                        .as_ref()
+                        .is_some_and(|distribution| distribution.has_pending())
+                {
+                    // A new verified offer arrived; allow the barrier to try it.
+                    distribution_rejected = false;
+                }
+                if distribution_rejected {
+                    state.write_gate.block("state_distribution_rejected");
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = shutdown_rx.changed() => { if *shutdown_rx.borrow() { return; } }
+                    }
+                    continue;
                 }
                 let seen_master = tracker.seconds_since_master_frame().is_some();
                 let master_alive = tracker.master_alive(heartbeat);
@@ -294,15 +312,35 @@ async fn run_supervisor(state: Arc<PromotionRuntimeState>, mut shutdown_rx: watc
                     }
                     continue;
                 }
-                if tracker
-                    .distribution()
-                    .is_some_and(|distribution| distribution.is_installing())
-                {
-                    // Install the distributed public state/certificates before
-                    // any lease acquisition so the candidate acquires against
-                    // the verified baseline, never an old local file.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
+                if let Some(distribution) = distribution.as_ref() {
+                    // Install barrier: a staged distribution is consumed only
+                    // here, after master loss and before lease acquisition.
+                    if distribution.has_pending() {
+                        match distribution.install_pending(tracker.get_watermark().as_ref()) {
+                            Ok(Some(outcome)) => {
+                                state.metrics.inc_ha_state_distribution_request("installed");
+                                info!(
+                                    distribution_id = %outcome.distribution_id(),
+                                    "Installed the pending public distribution before lease acquisition"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                state.metrics.inc_ha_state_distribution_request("rejected");
+                                state
+                                    .metrics
+                                    .inc_ha_state_distribution_rejection(error.code());
+                                warn!(
+                                    reason = %error,
+                                    "Pending distribution was rejected; the candidate stays read-only"
+                                );
+                                state.write_gate.block("state_distribution_rejected");
+                                distribution_rejected = true;
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 match engine.candidate_attempt(false).await {
                     PromotionOutcome::Master => {

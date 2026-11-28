@@ -81,6 +81,17 @@ impl MasterCoordinator {
                 .inc_ha_state_distribution_request("fallback_manual");
             return true;
         }
+        if node_id != distribution.candidate_node_id {
+            warn!(
+                instance = %instance,
+                requested_node_id = %node_id,
+                authorized_node_id = %distribution.candidate_node_id,
+                "state_distribution_unauthorized: refusing a distribution request from a peer that is not the configured candidate"
+            );
+            self.metrics
+                .inc_ha_state_distribution_rejection("state_distribution_unauthorized");
+            return true;
+        }
 
         {
             let mut last_sent = sito_core::sync::lock_or_recover(&self.distribution_last_sent);
@@ -102,6 +113,17 @@ impl MasterCoordinator {
         match self.build_distribution_offer(instance, node_id, &distribution) {
             Ok(offer) => {
                 let bytes = wire_size(&offer);
+                if bytes == 0 || bytes > MAX_WS_MESSAGE_SIZE {
+                    warn!(
+                        instance = %instance,
+                        bytes,
+                        limit = MAX_WS_MESSAGE_SIZE,
+                        "Distribution offer exceeds the WebSocket message cap; no frame sent"
+                    );
+                    self.metrics
+                        .inc_ha_state_distribution_rejection("state_distribution_too_large");
+                    return true;
+                }
                 if let Err(error) =
                     self.try_queue_accounted(instance, connection_id, &sender, bytes, offer)
                 {
