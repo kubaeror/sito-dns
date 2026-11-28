@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use tracing::{error, info};
 
 use sito_clients::ClientsConfig;
-use sito_core::config::{Config, FilterListConfig};
+use sito_core::config::Config;
 use sito_rewrites::RewritesConfig;
 
 use crate::bundle::{
@@ -18,6 +18,7 @@ use crate::slave::state::SlaveStatusTracker;
 
 use super::SlaveAppHandles;
 use super::config_merge::{build_persisted_config, local_client_id_secrets};
+use super::{MergedPushConfig, PushApplyError, PushMerge};
 
 /// Applies a configuration push to the local server handles.
 ///
@@ -106,8 +107,9 @@ pub async fn apply_config_push(
         }
     };
 
-    // 3. Staging configuration validation
-    let mut staging_config = match Config::from_toml_str(&substituted_toml) {
+    // 3. Staging configuration validation: the pushed document must parse
+    //    before node-local state is merged into it.
+    let _staging_config = match Config::from_toml_str(&substituted_toml) {
         Ok(cfg) => cfg,
         Err(e) => {
             let reason = format!("Staging configuration validation failed: {e}");
@@ -118,7 +120,6 @@ pub async fn apply_config_push(
             });
         }
     };
-
     // The structured bundle fields are authoritative: a `null` `rewrites`
     // value means "remove the local rewrites", not "keep the previous ones".
     // Validate the typed rewrites here; the raw value is copied verbatim into
@@ -155,100 +156,101 @@ pub async fn apply_config_push(
         },
         None => None,
     };
-    // Node-local state is read from the live runtime snapshot, not re-read
-    // from disk: the file may be unreadable or mid-edit, and the running
-    // configuration is the authoritative node-local state.
-    let live_config = handles.runtime.config_handle().load_full();
-    if let Some(ref mut clients) = staging_clients {
-        for (name, secret) in local_client_id_secrets(&live_config) {
-            clients.client_id_secrets.entry(name).or_insert(secret);
-        }
-    }
+    // 4/5. Merge and apply under the configuration apply lock. Node-local
+    // state (identity, listener/TLS, secrets, logging) is read from the live
+    // snapshot *inside* the applier while it holds the apply lock, and that
+    // lock is held through the persist. A node-local edit therefore serializes
+    // entirely before this merge (and is preserved) or entirely after it (and
+    // reads the pushed configuration), so it can never be silently reverted.
+    // The lock is not held across network I/O: the callback only reads the
+    // node-local file and builds the document.
+    let config_path = handles.config_path.clone();
+    let tracker_for_merge = tracker.clone();
+    let bundle_for_merge = bundle.clone();
+    let merge: PushMerge<'_> = Box::new(move |live_config: &Config| {
+        Box::pin(async move {
+            if let Some(ref mut clients) = staging_clients {
+                for (name, secret) in local_client_id_secrets(live_config) {
+                    clients.client_id_secrets.entry(name).or_insert(secret);
+                }
+            }
+            // The authoritative typed clients table (including the preserved
+            // node-local secrets) replaces the raw pushed value.
+            let clients_value = match staging_clients {
+                Some(ref clients) => match toml::Value::try_from(clients) {
+                    Ok(value) => Some(value),
+                    Err(e) => {
+                        let reason =
+                            format!("Failed to serialize staged clients configuration: {e}");
+                        tracker_for_merge.mark_degraded(reason.clone());
+                        return Err(HaError::Validation {
+                            field: "clients".to_string(),
+                            reason,
+                        });
+                    }
+                },
+                None => None,
+            };
 
-    // Mirror the authoritative fields into the parsed Config so the snapshot,
-    // the filter engine and the persisted file cannot disagree.
-    staging_config.clients = match staging_clients {
-        Some(ref clients) => {
-            Some(
-                toml::Value::try_from(clients).map_err(|e| HaError::Validation {
-                    field: "clients".to_string(),
-                    reason: format!("Failed to serialize staged clients configuration: {e}"),
-                })?,
+            let document = match build_persisted_config(
+                &substituted_toml,
+                &bundle_for_merge,
+                config_path.as_deref(),
+                live_config,
+                clients_value,
             )
-        }
-        None => None,
-    };
-    staging_config.rewrites.clone_from(&bundle.rewrites);
-    staging_config
-        .filtering
-        .custom_rules
-        .clone_from(&bundle.custom_rules);
-    staging_config.filtering.lists = bundle
-        .lists
-        .iter()
-        .map(|meta| FilterListConfig {
-            name: meta.name.clone(),
-            url: meta.url.clone(),
-            enabled: meta.enabled,
-            refresh_hours: meta.refresh_hours,
+            .await
+            {
+                Ok(document) => document,
+                Err(e) => {
+                    let reason = format!(
+                        "Refusing to persist pushed configuration without the node-local configuration: {e}"
+                    );
+                    error!(error = %e, "Refusing to apply pushed configuration");
+                    tracker_for_merge.mark_degraded(reason.clone());
+                    return Err(HaError::Rollback(reason));
+                }
+            };
+            let apply_config = match Config::from_toml_str(&document) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let reason = format!("Merged pushed configuration is invalid: {e}");
+                    tracker_for_merge.mark_degraded(reason.clone());
+                    return Err(HaError::Validation {
+                        field: "config".to_string(),
+                        reason,
+                    });
+                }
+            };
+            Ok(MergedPushConfig {
+                config: apply_config,
+                document,
+            })
         })
-        .collect();
+    });
 
-    // 4. Build the document that will be persisted. Node-local settings
-    //    (`[ha]`, instance identity, RouterOS credentials) are merged back in,
-    //    and the bundle's structured clients/rewrites/lists remain
-    //    authoritative. Applying exactly this document guarantees the running
-    //    configuration and the file a restart loads cannot diverge.
-    let document = match build_persisted_config(
-        &substituted_toml,
-        &bundle,
-        handles.config_path.as_deref(),
-        &live_config,
-        staging_config.clients.clone(),
-    )
-    .await
-    {
+    // Single apply/persist path. The applier applies every component
+    // (including the hook-owned DNSSEC/listener/scoped-upstream pieces) and
+    // persists the document atomically under the apply lock. It rolls the
+    // in-memory apply back when the persist fails, so on `Err` nothing has
+    // changed durably or live, the version does not advance, and the caller
+    // ACKs `applied: false`.
+    let document = match handles.applier.apply_and_persist(merge).await {
         Ok(document) => document,
-        Err(e) => {
-            let reason = format!(
-                "Refusing to persist pushed configuration without the node-local configuration: {e}"
+        Err(PushApplyError::Merge(error)) => {
+            // The merge callback already recorded the degraded reason.
+            return Err(error);
+        }
+        Err(PushApplyError::Apply(detail)) => {
+            let reason = format!("Failed to apply pushed configuration: {detail}");
+            error!(
+                error = %detail,
+                "Failed to apply pushed configuration; refusing to acknowledge the push"
             );
-            error!(error = %e, "Refusing to apply pushed configuration");
             tracker.mark_degraded(reason.clone());
             return Err(HaError::Rollback(reason));
         }
     };
-    let apply_config = match Config::from_toml_str(&document) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            let reason = format!("Merged pushed configuration is invalid: {e}");
-            tracker.mark_degraded(reason.clone());
-            return Err(HaError::Validation {
-                field: "config".to_string(),
-                reason,
-            });
-        }
-    };
-
-    // 5. Single apply/persist path. The applier applies every component
-    //    (including the hook-owned DNSSEC/listener/scoped-upstream pieces) and
-    //    persists the document atomically. It rolls the in-memory apply back
-    //    when the persist fails, so on `Err` nothing has changed durably or
-    //    live, the version does not advance, and the caller ACKs
-    //    `applied: false`.
-    if let Err(e) = handles
-        .applier
-        .apply_and_persist(&apply_config, &document)
-        .await
-    {
-        let reason = format!("Failed to apply pushed configuration: {e}");
-        error!(
-            error = %e,
-            "Failed to apply pushed configuration; refusing to acknowledge the push"
-        );
-        tracker.mark_degraded(reason.clone());
-        return Err(HaError::Rollback(reason));
-    }
 
     // Persist the applied-version watermark and the digest of the shared
     // projection of the document that was applied before acknowledging: a

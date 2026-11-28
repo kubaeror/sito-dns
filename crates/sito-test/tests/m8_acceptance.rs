@@ -85,22 +85,31 @@ impl HarnessApplier {
 impl SlaveConfigApplier for HarnessApplier {
     fn apply_and_persist<'a>(
         &'a self,
-        cfg: &'a Config,
-        document: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        merge: sito_ha::PushMerge<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, sito_ha::PushApplyError>> + Send + 'a>> {
         Box::pin(async move {
+            let live = self.runtime.snapshot().config.clone();
+            let sito_ha::MergedPushConfig { config, document } =
+                merge(&live).await.map_err(sito_ha::PushApplyError::Merge)?;
+            let cfg = &config;
             let previous = self.runtime.snapshot();
             let previous_config = previous.config.clone();
             self.filter
                 .reload_with_config(&cfg.filtering)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| sito_ha::PushApplyError::Apply(e.to_string()))?;
             let clients: sito_clients::ClientsConfig = match cfg.clients.as_ref() {
-                Some(value) => value.clone().try_into().map_err(|e| format!("{e}"))?,
+                Some(value) => value
+                    .clone()
+                    .try_into()
+                    .map_err(|e| sito_ha::PushApplyError::Apply(format!("{e}")))?,
                 None => sito_clients::ClientsConfig::default(),
             };
             let rewrites: sito_rewrites::RewritesConfig = match cfg.rewrites.as_ref() {
-                Some(value) => value.clone().try_into().map_err(|e| format!("{e}"))?,
+                Some(value) => value
+                    .clone()
+                    .try_into()
+                    .map_err(|e| sito_ha::PushApplyError::Apply(format!("{e}")))?,
                 None => sito_rewrites::RewritesConfig::default(),
             };
             self.runtime.replace(sito_runtime::RuntimeSnapshot {
@@ -113,16 +122,16 @@ impl SlaveConfigApplier for HarnessApplier {
                 ..(*previous).clone()
             });
             if let Some(path) = self.config_path.as_deref()
-                && let Err(e) = tokio::fs::write(path, document).await
+                && let Err(e) = tokio::fs::write(path, &document).await
             {
                 self.runtime.replace((*previous).clone());
                 let _ = self
                     .filter
                     .reload_with_config(&previous_config.filtering)
                     .await;
-                return Err(e.to_string());
+                return Err(sito_ha::PushApplyError::Apply(e.to_string()));
             }
-            Ok(())
+            Ok(document)
         })
     }
 }

@@ -22,7 +22,7 @@ point-in-time audits remain historical and are not rewritten.
 |---|---|
 | Open P0 | **None.** P0-1 (ACME bootstrap) and P0-2 (DNSSEC delegation denial) remain closed and have named regression tests. |
 | Open P1 | **R-1 DNAME only.** It is fail-closed in `validate`/`strict` mode and is accepted for 2.0.0 as an availability/compatibility limitation (§4). P1-2 through P1-27 remain closed and mapped to named tests. |
-| Test matrix integrity | Every backticked test/script name in `docs/audit6-test-matrix.md` resolves (`python3 scripts/check_test_matrix.py`, **821** unique tokens on this tree). |
+| Test matrix integrity | Every backticked test/script name in `docs/audit6-test-matrix.md` resolves (`python3 scripts/check_test_matrix.py`, **823** unique tokens on this tree). |
 | API surface | `/api/v2` is the only mounted administrative API; `/api/v1` is `404` with no alias, redirect or facade. Auth/RBAC, CSRF, re-auth, account rate limits, cursor binding and WebSocket credentials reviewed. |
 | DNS client ACL | ADR-0011 deny-by-default for fresh wizard installs that keep the checked default, compatibility `allow` for upgrades/headless/opt-out, typed default, HA capability and provisioning gate, bundle sanitization, hot reload and data-plane ordering reviewed. |
 | Client identity | `clients.trust_arp` is default false and MAC-only; identity is registry/provenance based; ARP snapshot changes invalidate positive and negative caches. |
@@ -39,7 +39,7 @@ validate/strict path fails closed; the other P1 findings remain closed.
 Every P0 (`P0-1`..`P0-2`) and P1 (`P1-1`..`P1-27`) row in
 [`docs/audit6-test-matrix.md`](audit6-test-matrix.md) maps to at least one
 backticked named test or script. `python3 scripts/check_test_matrix.py`
-resolves all 821 unique backticked tokens against this tree.
+resolves all 823 unique backticked tokens against this tree.
 
 ## 2. Method and evidence
 
@@ -150,6 +150,8 @@ watermark serves the persisted applied configuration.
 `test_wizard_manual_catch_all_requires_allow_all_confirmation`,
 `test_wizard_setup_token_recovery_preserves_existing_acl`,
 `test_ha_dns_gate_waits_for_setup_and_applied_bundle`,
+`test_r16_ha_dns_gate_over_real_listener_socket`,
+`test_r16_invalid_acl_bundle_keeps_dns_gate_closed`,
 `test_fresh_slave_is_acl_unprovisioned_until_first_bundle`,
 `test_restarted_slave_with_watermark_serves_persisted_config`,
 `test_ha_invalid_acl_bundle_rejects_whole_push`,
@@ -161,10 +163,16 @@ Focused reruns: all 21 `sito-clients` ACL tests and
 **Residual risk.** The ACL is not a blanket default-deny for upgrades,
 headless installs or hand-written configuration; those keep `allow` until the
 operator opts in. `dns.bind` still defaults to wildcard, so a host firewall
-and/or a non-wildcard bind remains defense in depth. The HA DNS gate is tested
-through the startup seam, not with a full socket-level listener integration
-test. A trusted reverse proxy necessarily makes the proxy address the ACL
-source; allow the proxy network and enforce client policy at the proxy.
+and/or a non-wildcard bind remains defense in depth. The HA DNS gate is
+exercised over a real `DnsListenerManager` and UDP socket: an
+ACL-unprovisioned/setup-pending slave binds no listener, so an unbound-port UDP
+query gets no answer (the fail-closed observation); the first durable
+watermark opens the gate and a local rewrite answers, a restart restores the
+gate from the watermark, and a rejected invalid ACL bundle keeps it closed
+(`test_r16_ha_dns_gate_over_real_listener_socket`,
+`test_r16_invalid_acl_bundle_keeps_dns_gate_closed`). A trusted reverse proxy
+necessarily makes the proxy address the ACL source; allow the proxy network and
+enforce client policy at the proxy.
 
 ### 3.3 Client identity and `clients.trust_arp`
 
@@ -408,6 +416,8 @@ state or publishes a bundle.
 `term_only_witness_bump_unblocks_a_rotated_master`,
 `lease_admin_term_only_raises_the_term_on_an_equal_version_and_hash`,
 `test_fresh_slave_is_acl_unprovisioned_until_first_bundle`,
+`test_ha_push_merge_holds_apply_lock_and_preserves_concurrent_local_edit`,
+`test_ha_push_does_not_use_a_snapshot_read_before_apply_lock`,
 `test_mixed_version_acl_capability_is_required_only_for_deny`.
 Focused reruns: `corrupt_v1_and_foreign_state_fail_closed`,
 `test_state_persists_and_restores_across_restart`,
@@ -427,7 +437,9 @@ rejected at edit time; drift is detected after the write and requires a full
 apply (role/logging/legacy auth keys are excluded from the projection). A
 partitioned slave keeps serving its last applied configuration while not-ready.
 The witness is a single point of availability and a trusted safety authority
-(R-15). The DNS gate is startup-seam tested (R-16).
+(R-15). The HA DNS gate is exercised over a real `DnsListenerManager` and UDP
+socket (`test_r16_ha_dns_gate_over_real_listener_socket`,
+`test_r16_invalid_acl_bundle_keeps_dns_gate_closed`).
 
 ### 3.9 Statistics, query log and PII
 
@@ -851,8 +863,9 @@ Evidence: `test_server_ca_only_verification_and_wrong_ca`,
 
 The CA-only mode is documented in the HA runbook and configuration reference;
 it does not require the insecure opt-out. The remaining HA risks are
-operational (witness availability/trust, direct-edit drift, startup-seam ACL
-gate, no automatic promotion unless opted in) and are listed in §13.
+operational (witness availability/trust, direct-edit drift, no automatic
+promotion unless opted in) and are listed in §13. The DNS ACL gate is now
+socket-level tested rather than startup-seam only.
 
 ## 10. DNSSEC threat update
 
@@ -957,8 +970,8 @@ Focused H4/H5 reruns:
 | `cargo test -p sito-stats --all-features --lib test_anonymize_query_log_chunk_boundary_and_resume` | 1 passed |
 | `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` (expected `advisory-not-detected` warning for basic-toml) |
 | `python3 scripts/generate-catalog.py --check` | `catalog check passed` |
-| `python3 scripts/check_test_matrix.py` | 821 unique named tests/checks resolve |
-| `python3 scripts/check_markdown_links.py` | Internal Markdown links OK (82 files) |
+| `python3 scripts/check_test_matrix.py` | 823 unique named tests/checks resolve |
+| `python3 scripts/check_markdown_links.py` | Internal Markdown links OK (84 files) |
 | `python3 scripts/check_migration_guide.py` | 12 breaking-change IDs each map to a migration step and affected doc/test |
 | `git diff --check` | Pass |
 
@@ -971,7 +984,7 @@ Focused H4/H5 reruns:
 | R-3 | Installer/container `config.toml` auto-migration remains deferred; config v1→v2 and the SQLite schema/PII migration are delivered | Migration scope | Documented product scope; owner ops; the config migration command is the supported path |
 | R-4 | Image scan fails only on **fixed** HIGH/CRITICAL findings and depends on the scanner/runner | Release evidence | Accepted; owner release manager; unfixed findings are visible but non-blocking |
 | R-5 | DNS ACL typed default is `allow`; only fresh wizard installs write `deny`; `dns.bind` defaults to wildcard | Exposure | Accepted compatibility trade-off; owner security reviewer; firewall/bind restriction is defense in depth |
-| R-6 | HA shared `config.toml` edits are drift-detected after the write, not rejected at edit time; the filtering/clients/rewrites/upstreams UI residual is closed because those pages now render read-only on a replica | Availability/operability | **Closed for 2.0.0**; the replica renders filtering/clients/rewrites/upstreams read-only with a “Managed by the master” notice and master URL, the slave middleware and RBAC/CSRF checks remain defense in depth (`test_shared_pages_are_read_only_on_a_replica_slave`). Remaining residuals: the System reload action is middleware-blocked only, direct hand edits still reconcile on the next push/restart, direct role/logging/legacy-auth edits are not drift-detected, a pre-upgrade watermark may force one full apply, and the push merge can race a concurrent node-local write |
+| R-6 | HA shared `config.toml` edits are drift-detected after the write, not rejected at edit time; the filtering/clients/rewrites/upstreams UI residual is closed because those pages now render read-only on a replica | Availability/operability | **Closed for 2.0.0**; the replica renders filtering/clients/rewrites/upstreams read-only with a “Managed by the master” notice and master URL, the slave middleware and RBAC/CSRF checks remain defense in depth (`test_shared_pages_are_read_only_on_a_replica_slave`). Remaining residuals: the System reload action is middleware-blocked only, direct hand edits still reconcile on the next push/restart, direct role/logging/legacy-auth edits are not drift-detected, and a pre-upgrade watermark may force one full apply. The push merge now reads the node-local snapshot and persists under `apply_lock` (`test_ha_push_merge_holds_apply_lock_and_preserves_concurrent_local_edit`) |
 | R-7 | Live query-log anonymization is forward-only; existing rows need the explicit offline `sito db anonymize --all`; capacity tests are gated | Privacy/capacity | Accepted; owner stats maintainer; the explicit command and 0600 backup path are documented |
 | R-8 | `chrono` is unmaintained and reachable in production | Supply chain | Suppression accepted; owner security reviewer; review by 2027-01-31 |
 | R-9 | `basic-toml` is unmaintained and build-time only | Supply chain | Suppression accepted; owner security reviewer; review by 2027-01-31 |
@@ -981,7 +994,7 @@ Focused H4/H5 reruns:
 | R-13 | macOS `pktinfo`/`getifaddrs` paths are compile-gated but not CI-covered | Platform coverage | Accepted; owner platform maintainer; Linux is the tested platform |
 | R-14 | Config/`users.toml` temp files are created `0600` at open (`OpenOptionsExt::mode`) with `create_new`; existing wider temp files are refused, and an owner-bit umask is repaired before content is written | Local-only low | **Closed for 2.0.0**; `test_config_temp_file_is_0600_from_creation`, `test_config_temp_mode_repairs_owner_bit_umask`, `test_config_write_path_final_file_is_0600`, `test_users_temp_file_is_0600_from_creation`, `test_secret_file_write_path_is_0600_under_permissive_umask`, `test_existing_wider_temp_file_is_never_written` |
 | R-15 | The promotion witness is a single point of availability and a trusted safety authority; its compromise can break the single-writer guarantee | HA availability/trust | Accepted; owner HA maintainer; run on a separate hardened host and back up `lease.json`; review by 2027-01-31 |
-| R-16 | The slave DNS/ACL gate is tested through the startup seam, not a full socket-level listener integration test | Test depth | Accepted; owner HA maintainer; startup predicate and worker/apply paths are covered separately |
+| R-16 | The slave DNS/ACL gate was tested through the startup seam, not a full socket-level listener integration test | Test depth | **Closed for 2.0.0**; `test_r16_ha_dns_gate_over_real_listener_socket` drives the real `DnsListenerManager` over a UDP socket: an unprovisioned/setup-pending slave binds no listener and an unbound-port UDP query gets no answer (fail-closed), the first durable watermark opens the gate and a local rewrite answers, and restart-from-watermark reopens it. `test_r16_invalid_acl_bundle_keeps_dns_gate_closed` proves a rejected invalid ACL bundle writes no watermark and keeps the gate closed, with a valid-bundle positive control that opens it. |
 | R-17 | `trust_arp` MAC identity can be spoofed by an on-link attacker | Network identity | Accepted; default off; owner security reviewer; use secrets/segmentation where identity matters |
 | R-18 | `WitnessCert` and `GeneratedCerts` use manual redacted `Debug` impls (paths/fingerprints/SANs; every key PEM `<redacted>`), so no formatting path can print a private key | Latent secret exposure | **Closed for 2.0.0**; `test_witness_cert_debug_redacts_private_key` |
 | R-19 | The 1M-row/90-day capacity/soak tests are `#[ignore]`/gated, not default CI | Capacity evidence | Accepted (gated by design); owner stats maintainer. Evidence re-run on the final integrated tree at `84eb87a` on 2026-11-28: `4 passed; 0 failed`; exact samples and command in [release verification § Capacity evidence](release-verification.md#capacity-evidence-b6). The default `stats.watermark_skip` remains `false`; the dense flag-on run is a no-regression check, not a speedup |

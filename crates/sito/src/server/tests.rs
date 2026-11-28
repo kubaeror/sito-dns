@@ -1350,9 +1350,21 @@ fn listener_test_acceptors(alpn: Vec<Vec<u8>>, dir: &Path) -> TlsAcceptorManager
 }
 
 async fn listener_test_pipeline(config: &Config, dir: &Path) -> Arc<DnsPipeline> {
+    listener_test_pipeline_with_rewrites(
+        config,
+        dir,
+        sito_rewrites::RewriteTable::new(sito_rewrites::RewritesConfig::default()),
+    )
+    .await
+}
+
+async fn listener_test_pipeline_with_rewrites(
+    config: &Config,
+    dir: &Path,
+    rewrites: sito_rewrites::RewriteTable,
+) -> Arc<DnsPipeline> {
     use sito_clients::{ClientRegistry, ParentalRegistry, ServiceRegistry};
     use sito_filter::HostsFilterEngine;
-    use sito_rewrites::{RewriteTable, RewritesConfig};
     use std::sync::atomic::AtomicUsize;
 
     std::fs::create_dir_all(dir).unwrap();
@@ -1383,9 +1395,7 @@ async fn listener_test_pipeline(config: &Config, dir: &Path) -> Arc<DnsPipeline>
         )))),
         Arc::new(ParentalRegistry::try_bundled().expect("bundled parental lists must load")),
         Arc::new(ServiceRegistry::try_bundled().expect("bundled services must load")),
-        Arc::new(ArcSwap::new(Arc::new(RewriteTable::new(
-            RewritesConfig::default(),
-        )))),
+        Arc::new(ArcSwap::new(Arc::new(rewrites))),
         Arc::new(AtomicUsize::new(0)),
     ))
 }
@@ -2117,4 +2127,497 @@ token_file = "{}"
 
     let _ = shutdown_tx.send(true);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Test hooks for the HA push/applier tests: the lock ordering under test is
+/// in `HaConfigApplier`, not in the listener/DNSSEC components, so the hooks
+/// are deliberately inert.
+#[cfg(feature = "ha")]
+struct HaTestNoopHooks;
+
+#[cfg(feature = "ha")]
+impl sito_api::config_apply::ConfigApplyHooks for HaTestNoopHooks {
+    fn prepare<'a>(
+        &'a self,
+        cfg: &'a Config,
+        _clients: &'a sito_clients::ClientsConfig,
+    ) -> sito_api::config_apply::PrepareFuture<'a> {
+        Box::pin(async move {
+            Ok(sito_api::config_apply::PreparedHooks {
+                dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
+                commit: Box::new(()),
+            })
+        })
+    }
+
+    fn commit(
+        &self,
+        _prepared: sito_api::config_apply::PreparedHooks,
+    ) -> sito_api::config_apply::ApplyFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// T11: the HA push merges the pushed bundle with the live node-local snapshot
+/// while holding `apply_lock`, and persists under the same guard. A node-local
+/// edit that starts during the merge must block instead of committing in the
+/// window between the snapshot read and the persist; once it runs it applies on
+/// top of the pushed configuration. Logging is node-local and excluded from the
+/// shared digest, so a silently reverted edit would not even be flagged as
+/// drift.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_ha_push_merge_holds_apply_lock_and_preserves_concurrent_local_edit() {
+    use sito_api::config_apply::FilterApply;
+    use sito_ha::SlaveConfigApplier as _;
+
+    let dir = sito_api::test_support::temp_dir("sito_ha_push_apply_lock_race");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+
+    // Start from a known node-local log level and persist it.
+    let mut seeded = (**ctx.config.load()).clone();
+    seeded.server.log_level = "info".to_string();
+    ctx.set_config(seeded.clone());
+    tokio::fs::write(&ctx.config_path, toml::to_string_pretty(&seeded).unwrap())
+        .await
+        .unwrap();
+
+    let applier = Arc::new(HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks)));
+    applier.mark_listeners_ready();
+
+    let (merge_entered_tx, merge_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // The production applier invokes this only after acquiring `apply_lock`,
+    // with the live node-local snapshot. It pauses so the test can start a
+    // concurrent local edit while the push "merge" is in flight.
+    let merge: sito_ha::PushMerge<'_> = Box::new(move |live: &Config| {
+        let live = live.clone();
+        Box::pin(async move {
+            let _ = merge_entered_tx.send(());
+            release_rx.await.expect("test releases the merge");
+            // Keep node-local fields from the live snapshot, take a shared
+            // field from the "pushed" bundle, and persist exactly that.
+            let mut config = live;
+            config.upstream.servers = vec!["9.9.9.9".to_string()];
+            let document = toml::to_string_pretty(&config).expect("serialize merged config");
+            Ok(sito_ha::MergedPushConfig { config, document })
+        })
+    });
+
+    let push_applier = applier.clone();
+    let push = tokio::spawn(async move { push_applier.apply_and_persist(merge).await });
+
+    tokio::time::timeout(Duration::from_secs(5), merge_entered_rx)
+        .await
+        .expect("the push must enter its merge")
+        .expect("merge signal");
+    assert!(
+        ctx.apply_lock.try_lock().is_err(),
+        "the production applier must hold apply_lock while merging the push"
+    );
+
+    // Real node-local write path (same ordering as the config/UI handlers):
+    // acquire the apply lock, re-read the current config, edit one node-local
+    // field, then apply and persist under the already-held lock.
+    let edit_ctx = ctx.clone();
+    let mut edit = tokio::spawn(async move {
+        let _guard = edit_ctx.lock_config_apply().await;
+        let mut candidate = (**edit_ctx.config.load()).clone();
+        candidate.server.log_level = "debug".to_string();
+        sito_api::config_apply::apply_and_persist_config_locked(
+            &edit_ctx,
+            &candidate,
+            FilterApply::Sync,
+            None,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.detail)
+    });
+
+    // While the push merge holds the lock the local edit must not commit.
+    tokio::select! {
+        result = &mut edit => panic!(
+            "node-local edit committed during the push merge instead of blocking on apply_lock: {result:?}"
+        ),
+        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+    }
+
+    release_tx.send(()).expect("release the push merge");
+    let document = push.await.expect("push task").expect("push must apply");
+    assert!(
+        document.contains("log_level = \"info\""),
+        "the push merge must use the live node-local snapshot: {document}"
+    );
+    edit.await
+        .expect("edit task")
+        .expect("local edit must apply");
+
+    // Both writes survive: the shared field from the push and the node-local
+    // edit applied after it, instead of the push silently reverting the edit.
+    let persisted =
+        Config::from_toml_str(&tokio::fs::read_to_string(&ctx.config_path).await.unwrap())
+            .expect("persisted config parses");
+    assert_eq!(persisted.upstream.servers, vec!["9.9.9.9".to_string()]);
+    assert_eq!(
+        persisted.server.log_level, "debug",
+        "the concurrent node-local edit must survive the push"
+    );
+    assert_eq!(ctx.config.load().server.log_level, "debug");
+    assert_eq!(
+        ctx.config.load().upstream.servers,
+        vec!["9.9.9.9".to_string()]
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// T11: a stale node-local snapshot read taken *before* `apply_lock` must not
+/// win over a local edit committed under the lock. The test holds the lock,
+/// starts the push (a buggy pre-lock read captures `info` and then blocks),
+/// commits a real node-local edit directly under the held guard, releases, and
+/// requires the push's persisted result to keep the edit.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_ha_push_does_not_use_a_snapshot_read_before_apply_lock() {
+    use sito_api::config_apply::FilterApply;
+    use sito_ha::SlaveConfigApplier as _;
+
+    let dir = sito_api::test_support::temp_dir("sito_ha_push_stale_snapshot");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+    let mut seeded = (**ctx.config.load()).clone();
+    seeded.server.log_level = "info".to_string();
+    ctx.set_config(seeded.clone());
+    tokio::fs::write(&ctx.config_path, toml::to_string_pretty(&seeded).unwrap())
+        .await
+        .unwrap();
+
+    let applier = Arc::new(HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks)));
+    applier.mark_listeners_ready();
+
+    // The push merge keeps node-local fields from whatever snapshot it is
+    // given and takes the shared upstream list from the pushed bundle.
+    let merge: sito_ha::PushMerge<'_> = Box::new(move |live: &Config| {
+        let config = live.clone();
+        Box::pin(async move {
+            let mut config = config;
+            config.upstream.servers = vec!["9.9.9.9".to_string()];
+            let document = toml::to_string_pretty(&config).expect("serialize merged config");
+            Ok(sito_ha::MergedPushConfig { config, document })
+        })
+    });
+
+    // Hold the same lock every node-local write uses. A correct applier blocks
+    // here before reading the live snapshot; a stale pre-lock read happens now.
+    let guard = ctx.lock_config_apply().await;
+    let push_applier = applier.clone();
+    let push = tokio::spawn(async move { push_applier.apply_and_persist(merge).await });
+    // Give the spawned task time to run up to its lock acquisition (or, under
+    // the stale-read mutation, to capture the pre-edit snapshot and block).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Commit the node-local edit directly under the held guard, exactly as the
+    // config/UI handlers do after acquiring apply_lock.
+    let mut candidate = (**ctx.config.load()).clone();
+    candidate.server.log_level = "debug".to_string();
+    sito_api::config_apply::apply_and_persist_config_locked(
+        &ctx,
+        &candidate,
+        FilterApply::Sync,
+        None,
+    )
+    .await
+    .expect("local edit applies under the held guard");
+    drop(guard);
+
+    let document = push.await.expect("push task").expect("push must apply");
+    assert!(
+        document.contains("log_level = \"debug\""),
+        "the push must merge the post-edit snapshot, not a pre-lock read: {document}"
+    );
+    let persisted =
+        Config::from_toml_str(&tokio::fs::read_to_string(&ctx.config_path).await.unwrap())
+            .expect("persisted config parses");
+    assert_eq!(persisted.upstream.servers, vec!["9.9.9.9".to_string()]);
+    assert_eq!(
+        persisted.server.log_level, "debug",
+        "a pre-lock snapshot read must not overwrite the concurrent local edit"
+    );
+    assert_eq!(ctx.config.load().server.log_level, "debug");
+    assert_eq!(
+        ctx.config.load().upstream.servers,
+        vec!["9.9.9.9".to_string()]
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// Sends one real UDP DNS query to `127.0.0.1:port` and returns the first A
+/// answer, or `None` when nothing answers within the timeout (the fail-closed
+/// observation when no listener is bound).
+#[cfg(feature = "ha")]
+async fn r16_udp_query_answer(port: u16, qname: &str) -> Option<String> {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{Name, RData, RecordType};
+    use std::str::FromStr;
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.ok()?;
+    let mut query = Message::new(0x5231, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(Query::query(Name::from_str(qname).ok()?, RecordType::A));
+    socket
+        .send_to(&query.to_vec().ok()?, ("127.0.0.1", port))
+        .await
+        .ok()?;
+    let mut buf = [0u8; 4096];
+    let (len, _) = tokio::time::timeout(Duration::from_millis(400), socket.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let response = Message::from_vec(&buf[..len]).ok()?;
+    response
+        .answers
+        .iter()
+        .find_map(|record| match &record.data {
+            RData::A(a) => Some(a.0.to_string()),
+            _ => None,
+        })
+}
+
+/// R-16: the HA DNS gate is exercised over a real `DnsListenerManager` and a
+/// real UDP socket. A fresh/ACL-unprovisioned slave (setup pending or setup
+/// complete without an applied bundle) binds no listener and answers nothing;
+/// after the first durable bundle watermark the gate opens and a local rewrite
+/// answers over the socket; a restart restored from the watermark gate-opens
+/// without a new push.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_r16_ha_dns_gate_over_real_listener_socket() {
+    use std::net::Ipv4Addr;
+
+    let dir = std::env::temp_dir().join(format!(
+        "sito_r16_socket_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut port_reservation = sito_test_support::reserve_tcp_udp_port().unwrap();
+    let mut config = Config::default();
+    config.dns.bind = vec![Ipv4Addr::LOCALHOST.into()];
+    config.dns.port = port_reservation.port();
+    // Let the real listeners bind a port that no other test can steal; the
+    // reservation keeps it out of the pool until this lease is dropped.
+    port_reservation.release_sockets();
+    config.dns.dot_port = 0;
+    config.dns.doh_port = 0;
+    config.dns.doq_port = 0;
+    config.dns.doh3_port = 0;
+    config.filtering.enabled = false;
+    config.dns.dnssec.validate = false;
+
+    let pipeline = listener_test_pipeline_with_rewrites(
+        &config,
+        &dir,
+        sito_rewrites::RewriteTable::new(sito_rewrites::RewritesConfig {
+            auto_ptr: false,
+            ttl: 60,
+            entries: vec![sito_rewrites::RewriteEntryConfig {
+                domain: "printer.lan".to_string(),
+                r#type: "A".to_string(),
+                answer: "192.0.2.77".to_string(),
+                exception_clients: Vec::new(),
+            }],
+        }),
+    )
+    .await;
+
+    let acceptors = ListenerAcceptors {
+        dot: None,
+        doh: None,
+        doq: None,
+        doh3: None,
+        acme_challenges: AcmeChallengeAvailability::default(),
+    };
+    let rate_limiters: Arc<Mutex<Vec<Arc<sito_transport::RateLimiter>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    let watermark_path = dir.join("ha_watermark.toml");
+    let tracker = sito_ha::SlaveStatusTracker::new("r16-socket".to_string(), 0, None)
+        .with_watermark_path(watermark_path.clone())
+        .unwrap();
+    tracker.mark_acl_unprovisioned();
+
+    // Setup pending, no bundle: the real startup predicate keeps listeners
+    // unbound. Setup alone is also insufficient for a slave without a bundle.
+    assert!(!dns_start_ready(false, true, Some(&tracker)));
+    assert!(
+        !dns_start_ready(true, true, Some(&tracker)),
+        "setup completion alone must not open the HA DNS gate"
+    );
+    assert!(
+        r16_udp_query_answer(config.dns.port, "printer.lan.")
+            .await
+            .is_none(),
+        "an unprovisioned slave must not answer DNS before the first bundle"
+    );
+
+    // First valid bundle applied durably: the watermark opens the gate.
+    tracker.persist_watermark(1, 0, &"ab".repeat(32)).unwrap();
+    tracker.mark_synced(1);
+    tracker.signal_dns_ready();
+    assert!(dns_start_ready(true, true, Some(&tracker)));
+    assert!(
+        watermark_path.exists(),
+        "the gate must only open after a durable watermark"
+    );
+
+    let mut manager = DnsListenerManager::start(
+        &config,
+        pipeline.clone(),
+        acceptors.clone(),
+        rate_limiters.clone(),
+    )
+    .await
+    .expect("the real listener must bind once the gate is open");
+    assert_eq!(
+        r16_udp_query_answer(config.dns.port, "printer.lan.")
+            .await
+            .expect("an open gate must answer the local rewrite over UDP"),
+        "192.0.2.77"
+    );
+    manager.stop().await;
+
+    // Restart with the watermark: a fresh tracker restores the applied bundle
+    // from disk and the gate opens without a new push.
+    let restarted = sito_ha::SlaveStatusTracker::new("r16-socket".to_string(), 0, None)
+        .with_watermark_path(watermark_path)
+        .unwrap();
+    assert!(restarted.has_applied_bundle());
+    assert!(
+        dns_start_ready(true, true, Some(&restarted)),
+        "a restart restored from the watermark must serve DNS"
+    );
+    let mut manager = DnsListenerManager::start(&config, pipeline, acceptors, rate_limiters)
+        .await
+        .expect("the restarted listener must bind");
+    assert_eq!(
+        r16_udp_query_answer(config.dns.port, "printer.lan.")
+            .await
+            .expect("the restarted gate must answer"),
+        "192.0.2.77"
+    );
+    manager.stop().await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R-16: a rejected (invalid ACL) first bundle must not open the DNS gate. The
+/// real `apply_config_push` path is used against the production
+/// `HaConfigApplier`; duplicate canonical ACL prefixes are rejected while the
+/// merged document is validated, so nothing is applied/persisted, no watermark
+/// is written and the startup gate stays closed. A valid bundle is then applied
+/// as a positive control: it succeeds and opens the gate, proving the rejection
+/// above is the ACL error and not an unrelated harness failure.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_r16_invalid_acl_bundle_keeps_dns_gate_closed() {
+    let dir = sito_api::test_support::temp_dir("sito_r16_invalid_acl");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+
+    // A real node-local document and live configuration must exist: the push
+    // merge reads/validates it before the ACL-typed document is accepted.
+    let live_doc = "config_version = 2\n[server]\nrole = \"slave\"\n[filtering]\nenabled = false\n";
+    ctx.set_config(Config::from_toml_str(live_doc).expect("node-local config"));
+    tokio::fs::write(&ctx.config_path, live_doc)
+        .await
+        .expect("write node-local config");
+
+    let applier = Arc::new(HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks)));
+    applier.mark_listeners_ready();
+    let handles = sito_ha::SlaveAppHandles {
+        runtime: ctx.runtime.clone(),
+        filter: ctx.filter.clone(),
+        metrics: ctx.metrics.clone(),
+        config_path: Some(ctx.config_path.clone()),
+        applier,
+    };
+    let watermark_path = dir.join("ha_watermark.toml");
+    let tracker = sito_ha::SlaveStatusTracker::new("r16-acl".to_string(), 0, None)
+        .with_watermark_path(watermark_path.clone())
+        .expect("tracker");
+
+    let pushed_doc =
+        "config_version = 2\n[server]\nrole = \"slave\"\n[filtering]\nenabled = false\n";
+    let signing_key = sito_ha::Ed25519SigningKey::generate().unwrap();
+
+    // Duplicate canonical prefixes are an ACL configuration error.
+    let invalid = sito_ha::ConfigBundle {
+        version: 1,
+        timestamp: 1,
+        config_toml: pushed_doc.to_string(),
+        clients: Some(
+            toml::from_str(
+                "default_policy = \"deny\"\n[acl]\nallow = [\"198.51.100.0/24\", \"198.51.100.0/24\"]\n",
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let push = sito_ha::build_and_sign_push(&invalid, &signing_key).unwrap();
+    let error = sito_ha::apply_config_push(&push, &tracker, &handles, &signing_key.public_key())
+        .await
+        .expect_err("an invalid ACL bundle must be rejected");
+    assert!(
+        error.to_string().contains("duplicate canonical prefix"),
+        "the rejection must be the ACL validation error, not a harness/IO error: {error}"
+    );
+    assert_eq!(tracker.get_version(), 0);
+    assert!(
+        tracker.get_watermark().is_none(),
+        "a rejected bundle must not record a watermark"
+    );
+    assert!(
+        !watermark_path.exists(),
+        "a rejected bundle must not write a durable watermark"
+    );
+    assert!(
+        !tracker.has_applied_bundle(),
+        "a rejected bundle must not create an applied bundle"
+    );
+    assert!(
+        !dns_start_ready(true, true, Some(&tracker)),
+        "the DNS gate must stay closed after a rejected ACL bundle"
+    );
+
+    // Positive control: the same harness applies a valid ACL bundle and opens
+    // the gate. If the ACL check were bypassed, the invalid bundle above would
+    // reach this path instead of being rejected.
+    let valid = sito_ha::ConfigBundle {
+        version: 2,
+        timestamp: 2,
+        config_toml: pushed_doc.to_string(),
+        clients: Some(
+            toml::from_str("default_policy = \"deny\"\n[acl]\nallow = [\"198.51.100.0/24\"]\n")
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let push = sito_ha::build_and_sign_push(&valid, &signing_key).unwrap();
+    sito_ha::apply_config_push(&push, &tracker, &handles, &signing_key.public_key())
+        .await
+        .expect("a valid ACL bundle must apply");
+    assert!(
+        watermark_path.exists(),
+        "the valid bundle must write the durable watermark"
+    );
+    assert!(tracker.has_applied_bundle());
+    assert!(
+        dns_start_ready(true, true, Some(&tracker)),
+        "a valid applied bundle must open the DNS gate"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }

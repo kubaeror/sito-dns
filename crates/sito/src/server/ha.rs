@@ -510,9 +510,10 @@ impl HaConfigApplier {
 impl sito_ha::SlaveConfigApplier for HaConfigApplier {
     fn apply_and_persist<'a>(
         &'a self,
-        cfg: &'a Config,
-        document: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        merge: sito_ha::PushMerge<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, sito_ha::PushApplyError>> + Send + 'a>,
+    > {
         // Never acknowledge a push before the listener generation and shared
         // rate limiters exist: otherwise a listener/rate-limit change would be
         // silently skipped while the rest is applied and persisted.
@@ -521,20 +522,32 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Box::pin(async {
-                Err("DNS listeners and rate limiters are not initialized yet".to_string())
+                Err(sito_ha::PushApplyError::Apply(
+                    "DNS listeners and rate limiters are not initialized yet".to_string(),
+                ))
             });
         }
 
         Box::pin(async move {
+            // Read the live node-local snapshot and build the merged document
+            // while holding `apply_lock`, then apply/persist under the same
+            // guard. A concurrent node-local write either completed before this
+            // merge (and is preserved by the snapshot) or blocks until after
+            // the persist (and then re-reads the pushed configuration); it can
+            // no longer be overwritten in between.
+            let _apply_guard = self.ctx.apply_lock.lock().await;
+            let live = (**self.ctx.config.load()).clone();
+            let merged = merge(&live).await.map_err(sito_ha::PushApplyError::Merge)?;
+
             // A restart-only field cannot take effect in this process. The HA
             // persist path rejects such a push *before* applying or persisting
             // anything: the worker then ACKs `applied: false`, and the live
             // configuration and the persisted file both keep the previous
             // state instead of claiming a change only a restart could honor.
-            match sito_api::config_apply::apply_and_persist_document_rejecting_restart(
+            match sito_api::config_apply::apply_and_persist_document_rejecting_restart_locked(
                 &self.ctx,
-                cfg,
-                document,
+                &merged.config,
+                &merged.document,
                 sito_api::config_apply::FilterApply::Sync,
                 Some(&*self.hooks),
             )
@@ -552,9 +565,9 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
                     // DNS ungating lives in the slave worker after the
                     // watermark is persisted, not here: a failed watermark
                     // write must keep a fresh slave's listeners unbound.
-                    Ok(())
+                    Ok(merged.document)
                 }
-                Err(e) => Err(e.detail),
+                Err(e) => Err(sito_ha::PushApplyError::Apply(e.detail)),
             }
         })
     }
