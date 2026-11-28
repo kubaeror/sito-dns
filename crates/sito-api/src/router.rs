@@ -505,6 +505,14 @@ fn create_router_inner(ctx: ServerContext, hooks: crate::config_apply::ApplyHook
         // Software Update
         .route("/system/update/check", get(update::check_update))
         .route("/system/update/apply", post(update::apply_update))
+        // Idempotency runs inside the HA read-only gate (a slave must not
+        // replay a mutation) and outside handlers (a replay must not execute
+        // one). It authenticates, charges the API budget and enforces the
+        // handler role before a replay is returned.
+        .layer(axum::middleware::from_fn_with_state(
+            ctx.clone(),
+            crate::idempotency::idempotency_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             ctx.clone(),
             slave_read_only_middleware,

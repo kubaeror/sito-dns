@@ -362,6 +362,27 @@ pub async fn run_server_with_lease(
     // manager.
     let acme_challenges = AcmeChallengeAvailability::new(false, false);
 
+    // Node-local API replay store. A store that cannot be opened does not
+    // prevent startup: unkeyed requests keep working, keyed requests fail
+    // closed with 503 until the store is repaired or the kill switch is off.
+    let idempotency = match sito_api::idempotency::IdempotencyStore::open(
+        config.server.data_dir.join("idempotency.db"),
+    )
+    .await
+    {
+        Ok(store) => {
+            let web = config.get_web_config();
+            if let Err(error) = store.cleanup(web.idempotency_max_entries).await {
+                tracing::warn!(error = %error, "Idempotency store startup cleanup failed");
+            }
+            store
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "Idempotency store could not be opened");
+            sito_api::idempotency::IdempotencyStore::disabled()
+        }
+    };
+
     let server_ctx = sito_api::ServerContext {
         config: config_arc.clone(),
         runtime: runtime.clone(),
@@ -369,6 +390,7 @@ pub async fn run_server_with_lease(
         config_path: config_path_buf.clone(),
         auth_mgr,
         stats_db: stats_db.clone(),
+        idempotency,
         querylog_sender: querylog_sender.clone(),
         metrics: metrics.clone(),
         filter: filter_engine.clone(),

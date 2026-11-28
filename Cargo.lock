@@ -3208,6 +3208,7 @@ dependencies = [
  "sito-stats",
  "sito-transport",
  "sito-upstream",
+ "sqlx",
  "subtle",
  "tar",
  "thiserror",

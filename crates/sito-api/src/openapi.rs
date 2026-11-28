@@ -283,6 +283,7 @@ impl OpenApi for ApiDoc {
         {
             document = document.merge_from(HaApiDoc::openapi());
         }
+        crate::idempotency::IdempotencyOpenApi.modify(&mut document);
         ProblemJsonErrorContent.modify(&mut document);
         document
     }
@@ -679,7 +680,15 @@ mod tests {
         for (path, method, absent) in unreachable {
             let operation = &document["paths"][*path][*method];
             let statuses = response_statuses(operation);
+            // Idempotency adds 400/409/413/503 to allowlisted operations even
+            // though the handler itself cannot reach those conflict paths.
+            let idempotent = crate::idempotency::ALLOWLIST
+                .iter()
+                .any(|entry| entry.template == *path && entry.method.eq_ignore_ascii_case(method));
             for status in *absent {
+                if idempotent && matches!(*status, "400" | "409" | "413" | "503") {
+                    continue;
+                }
                 assert!(
                     !statuses.contains(*status),
                     "{method} {path} must not document unreachable {status}, got {statuses:?}"

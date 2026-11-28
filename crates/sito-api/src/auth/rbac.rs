@@ -49,7 +49,7 @@ struct ApiRateCharged;
 /// unauthenticated login/TOTP endpoints never consume an account bucket. The
 /// marker in the request extensions guarantees that a handler using more than
 /// one auth extractor is charged at most once.
-fn charge_api_rate_limit(
+pub(crate) fn charge_api_rate_limit(
     parts: &mut Parts,
     auth_mgr: &AuthManager,
     user: &AuthUser,

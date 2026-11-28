@@ -174,6 +174,8 @@ pub struct ServerContext {
     pub config_path: PathBuf,
     pub auth_mgr: Arc<AuthManager>,
     pub stats_db: StatsDb,
+    /// Node-local API replay store (`idempotency.db`), separate from stats.
+    pub idempotency: crate::idempotency::IdempotencyStore,
     pub querylog_sender: QueryLogSender,
     pub metrics: MetricsRegistry,
     pub filter: Arc<HostsFilterEngine>,

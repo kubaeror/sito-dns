@@ -868,6 +868,7 @@ mod tests {
             config_path: temp_dir.join("config.toml"),
             auth_mgr,
             stats_db,
+            idempotency: crate::idempotency::IdempotencyStore::disabled(),
             querylog_sender,
             metrics,
             filter,
