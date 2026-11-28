@@ -283,6 +283,16 @@ pub enum ConfigCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Internal: migrate a v1 document only when it is still v1
+    ///
+    /// Used by `contrib/install.sh` before the statistics-database migration so
+    /// the installer and the container entrypoint share one migration path.
+    #[command(hide = true)]
+    AutoMigrate {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 /// Statistics database subcommands.
@@ -589,6 +599,29 @@ pub struct ConfigMigrateOptions {
     pub json: bool,
 }
 
+/// Result of a `sito config migrate` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigMigrateOutcome {
+    /// The private v1 backup written when `--backup` was passed.
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Picks a `0600` backup path that never overwrites an existing document.
+///
+/// The first migration in a directory uses `<config>.v1.bak`; a later
+/// migration (for example after a manual rollback) gets `.v1.bak.1`,
+/// `.v1.bak.2`, ... so an operator's earlier rollback copy is preserved.
+fn unique_config_backup_path(config_path: &Path) -> PathBuf {
+    let base = format!("{}.v1.bak", config_path.display());
+    let mut candidate = PathBuf::from(&base);
+    let mut suffix = 0u32;
+    while candidate.exists() {
+        suffix += 1;
+        candidate = PathBuf::from(format!("{base}.{suffix}"));
+    }
+    candidate
+}
+
 /// Executes the `config migrate` subcommand (D4).
 ///
 /// Behavior-preserving by default: every known v1 value is copied. The
@@ -599,7 +632,7 @@ pub fn run_config_migrate(
     from: &str,
     to: &str,
     options: ConfigMigrateOptions,
-) -> Result<(), anyhow::Error> {
+) -> Result<ConfigMigrateOutcome, anyhow::Error> {
     if from != "v1" || to != "v2" {
         anyhow::bail!(
             "Unsupported migration '{from}' -> '{to}'; this build supports `sito config migrate --from v1 --to v2 --backup`"
@@ -620,11 +653,20 @@ pub fn run_config_migrate(
     let outcome = Config::migrate_v1_to_v2(&source, &migration_options)
         .map_err(|e| anyhow::anyhow!("Migration of '{}' failed: {e}", config_path.display()))?;
 
+    // Capture the original identity before writing anything: both the backup
+    // and the replacement must keep the owner/mode the running service can
+    // read, not the uid/gid of whoever invoked the migration.
+    let identity = capture_file_identity(config_path)?;
+
     let backup_path = if options.backup {
-        let mut backup_name = config_path.as_os_str().to_os_string();
-        backup_name.push(".v1.bak");
-        let backup_path = PathBuf::from(backup_name);
-        write_file_atomic_private(&backup_path, source.as_bytes()).map_err(|e| {
+        let backup_path = unique_config_backup_path(config_path);
+        write_file_atomic_preserving(
+            &backup_path,
+            source.as_bytes(),
+            Some(&identity),
+            Some(0o600),
+        )
+        .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to write the 0600 backup '{}': {e}",
                 backup_path.display()
@@ -635,8 +677,15 @@ pub fn run_config_migrate(
         None
     };
 
-    // Atomic replace: private sibling, fsync, rename, fsync the directory.
-    write_file_atomic_private(config_path, outcome.document.as_bytes()).map_err(|e| {
+    // Atomic replace: private sibling, fsync, rename, fsync the directory. The
+    // original owner, mode and xattrs are applied to the temp before rename.
+    write_file_atomic_preserving(
+        config_path,
+        outcome.document.as_bytes(),
+        Some(&identity),
+        None,
+    )
+    .map_err(|e| {
         anyhow::anyhow!(
             "Failed to replace '{}' with the migrated document: {e}",
             config_path.display()
@@ -647,7 +696,7 @@ pub fn run_config_migrate(
         let rendered = serde_json::to_string_pretty(&outcome.report)
             .map_err(|e| anyhow::anyhow!("Failed to render the migration report: {e}"))?;
         println!("{rendered}");
-        return Ok(());
+        return Ok(ConfigMigrateOutcome { backup_path });
     }
 
     println!(
@@ -683,13 +732,13 @@ pub fn run_config_migrate(
         println!("  warning {warning}");
     }
     match backup_path {
-        Some(path) => println!(
+        Some(ref path) => println!(
             "Backup written to '{}' (mode 0600). Restore it and the binary to roll back.",
             path.display()
         ),
         None => println!("No backup written; pass --backup to keep the v1 document."),
     }
-    Ok(())
+    Ok(ConfigMigrateOutcome { backup_path })
 }
 
 /// Options for `sito db migrate`.
@@ -1228,6 +1277,218 @@ async fn probe_dns(addr: SocketAddr, timeout_ms: u64) -> Result<(), anyhow::Erro
     Ok(())
 }
 
+/// Ownership and metadata captured before an atomic replacement.
+///
+/// The installer and container entrypoint run unprivileged services against a
+/// root-created config. Replacing the file with a fresh `0600` temp must not
+/// silently transfer ownership to the writer (root) or drop SELinux/xattr
+/// labels, or the service can no longer read its own configuration.
+#[derive(Debug, Clone)]
+pub(crate) struct FileIdentity {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Captures owner, mode and extended attributes from `path`.
+pub(crate) fn capture_file_identity(path: &Path) -> Result<FileIdentity, anyhow::Error> {
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to read metadata for '{}' before replacing it: {e}",
+            path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileIdentity {
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            mode: metadata.mode() & 0o7777,
+            xattrs: capture_xattrs(path),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Ok(FileIdentity {
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+            xattrs: Vec::new(),
+        })
+    }
+}
+
+/// Applies a captured identity to `path` before it is renamed into place.
+///
+/// Ownership is mandatory: if the writer cannot preserve a different owner,
+/// the replacement fails instead of handing the service a config it cannot
+/// read. Extended attributes are best effort (some are not readable or
+/// settable unprivileged); a failure is logged, not fatal.
+pub(crate) fn apply_file_identity(
+    path: &Path,
+    identity: &FileIdentity,
+    mode_override: Option<u32>,
+) -> Result<(), anyhow::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // Compare with the temp file itself, not the process ids: a setgid
+        // directory or a default ACL can give the temp a different group than
+        // the writer's egid even when the owner matches.
+        let temp = std::fs::metadata(path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to read metadata for temporary config '{}': {e}",
+                path.display()
+            )
+        })?;
+        if identity.uid != temp.uid() || identity.gid != temp.gid() {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let c_path = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| anyhow::anyhow!("Path '{}' contains a NUL byte", path.display()))?;
+            let rc = unsafe { libc::chown(c_path.as_ptr(), identity.uid, identity.gid) };
+            if rc != 0 {
+                return Err(anyhow::anyhow!(
+                    "Failed to preserve the owner {}:{} of '{}': {}. Run the migration as root \
+                     (or as the file owner) instead of leaving the service unable to read it.",
+                    identity.uid,
+                    identity.gid,
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+
+        let mode = mode_override.unwrap_or(identity.mode) & 0o7777;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to preserve mode {:04o} on '{}': {e}",
+                mode,
+                path.display()
+            )
+        })?;
+        apply_xattrs(path, &identity.xattrs);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (identity, mode_override);
+    }
+    Ok(())
+}
+
+/// Lists all extended attributes on `path` (Linux). Other targets return an
+/// empty set; ownership and mode are still preserved.
+#[cfg(target_os = "linux")]
+fn capture_xattrs(path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return Vec::new();
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; a null buffer with a
+    // zero size asks only for the required length.
+    let size = unsafe { libc::listxattr(c_path.as_ptr(), std::ptr::null_mut(), 0) };
+    if size <= 0 {
+        return Vec::new();
+    }
+    let mut names = vec![0u8; usize::try_from(size).unwrap_or(0)];
+    let written = unsafe {
+        libc::listxattr(
+            c_path.as_ptr(),
+            names.as_mut_ptr().cast::<libc::c_char>(),
+            names.len(),
+        )
+    };
+    if written <= 0 {
+        return Vec::new();
+    }
+    names.truncate(usize::try_from(written).unwrap_or(0));
+
+    let mut out = Vec::new();
+    for name in names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let Ok(c_name) = CString::new(name) else {
+            continue;
+        };
+        // SAFETY: `c_name` is NUL-terminated; a null value buffer asks for the
+        // attribute length.
+        let value_size =
+            unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        if value_size < 0 {
+            continue;
+        }
+        let mut value = vec![0u8; usize::try_from(value_size).unwrap_or(0)];
+        if value_size > 0 {
+            // SAFETY: `value` is at least `value_size` bytes.
+            let read = unsafe {
+                libc::getxattr(
+                    c_path.as_ptr(),
+                    c_name.as_ptr(),
+                    value.as_mut_ptr().cast::<libc::c_void>(),
+                    value.len(),
+                )
+            };
+            if read < 0 {
+                continue;
+            }
+            value.truncate(usize::try_from(read).unwrap_or(0));
+        }
+        out.push((name.to_vec(), value));
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_xattrs(_path: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+    Vec::new()
+}
+
+/// Copies captured extended attributes onto `path`, warning on attributes the
+/// current writer cannot set (for example a SELinux label without privileges).
+#[cfg(target_os = "linux")]
+fn apply_xattrs(path: &Path, xattrs: &[(Vec<u8>, Vec<u8>)]) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    for (name, value) in xattrs {
+        let Ok(c_name) = CString::new(name.as_slice()) else {
+            continue;
+        };
+        // SAFETY: both buffers are valid for their advertised lengths.
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_ptr().cast::<libc::c_void>(),
+                value.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            eprintln!(
+                "warning: could not preserve extended attribute '{}' on '{}': {}",
+                String::from_utf8_lossy(name),
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_xattrs(_path: &Path, _xattrs: &[(Vec<u8>, Vec<u8>)]) {}
+
 /// Creates or replaces a file with owner-only (0600) permissions and fsyncs it.
 fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error> {
     use std::io::Write;
@@ -1252,10 +1513,15 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error>
     Ok(())
 }
 
-/// Writes `contents` to a unique 0600 sibling, fsyncs it, atomically renames
-/// it over `path`, and fsyncs the parent directory (best effort, matching the
-/// other atomic writers).
-fn write_file_atomic_private(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error> {
+/// Writes `contents` to a unique 0600 sibling, fsyncs it, optionally applies a
+/// captured owner/mode/xattrs, atomically renames it over `path`, and fsyncs
+/// the parent directory (best effort, matching the other atomic writers).
+pub(crate) fn write_file_atomic_preserving(
+    path: &Path,
+    contents: &[u8],
+    identity: Option<&FileIdentity>,
+    mode_override: Option<u32>,
+) -> Result<(), anyhow::Error> {
     let file_name = path.file_name().map_or_else(
         || "config.toml".to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -1266,6 +1532,12 @@ fn write_file_atomic_private(path: &Path, contents: &[u8]) -> Result<(), anyhow:
         rand::random::<u64>()
     ));
     write_private_file(&tmp_path, contents)?;
+    if let Some(identity) = identity
+        && let Err(e) = apply_file_identity(&tmp_path, identity, mode_override)
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         if let Err(cleanup) = std::fs::remove_file(&tmp_path)
             && cleanup.kind() != std::io::ErrorKind::NotFound

@@ -97,7 +97,9 @@ index is BC-1 through BC-12:
    `totp.key`, `stats.db`, `stats-salt`, `querylog_cursor.key`, ACME material
    and HA state/watermark).
 2. Stop the service.
-3. Migrate the config and review the report:
+3. Migrate the config. The installer and container entrypoint do this
+   automatically before the database migration/start (0600 `.v1.bak`,
+   `check-config`, rollback on failure). For a manual install, run and review:
 
    ```bash
    sudo sito config migrate --from v1 --to v2 --backup --config /etc/sito/config.toml
@@ -113,8 +115,8 @@ index is BC-1 through BC-12:
    ```
 
    Startup fails closed by default when `stats.db` is still schema 1. Installer
-   and container upgrades run the explicit `sito db migrate` step before the
-   new server starts; they do not rewrite `config.toml`.
+   and container upgrades run both the config auto-migration and the explicit
+   `sito db migrate` step before the new server starts.
 5. Start 2.0 and verify DNS, `/health`, and authenticated `/api/v2/status`.
 6. HA only: follow the coordinated v1→v2 procedure in
    [`docs/runbook-ha.md`](runbook-ha.md#7-ha-protocol-v2-upgrade-and-downgrade).
@@ -135,12 +137,22 @@ SITO_IMAGE=ghcr.io/kubaeror/sito-dns:2.0.0 docker compose up -d
 ```
 
 The shipped `docker-compose.yml` remains pinned to `1.9.5` until the release
-manager's final-tag step.
+manager's final-tag step. On an upgrade, reinstall or a fresh install that
+preserved a config, both the installer and the container entrypoint migrate an
+existing v1 `config.toml` before the database migration/start: v2 is a no-op,
+v1 gets a unique 0600 `<config>.v1.bak` that keeps the original owner and a
+`check-config`-validated v2 replacement that preserves owner/mode/xattrs, and
+any failure restores the original config (the installer also restores the
+previous binary). `--no-config-migrate` and `SITO_NO_CONFIG_MIGRATE=1` fail
+closed on v1; the database `--no-migrate`/`SITO_NO_MIGRATE=1` remains
+database-only. The tagged release-profile image remains H10; a distroless
+`cc-debian13` runtime E2E with the locally built candidate binary passed.
 
 ## Rollback
 
 - Keep the previous binary/container tag and the pre-upgrade data/config backup.
-- A 2.0 config is not readable by 1.9.x; restore `config.toml.v1.bak`.
+- A 2.0 config is not readable by 1.9.x; restore the actual (possibly suffixed)
+  newest `config.toml.v1.bak*`.
 - Statistics schema v2 is additive and a 1.9.5 binary can still open a migrated
   data directory, but the migration itself is forward-only: for the exact
   pre-migration state, restore the `stats.db.v<found>.bak` snapshot before
@@ -190,9 +202,6 @@ before the remaining rows pass.
 - **DNAME (P1-1)** remains a documented DNSSEC residual; `validate`/`strict`
   fails closed with SERVFAIL/AD=0. Accepted for 2.0.0 with owner DNSSEC
   maintainer and re-review by 2027-01-31 or a hickory upgrade.
-- **Installer/container `config.toml` auto-migration** is deferred; the CLI
-  `sito config migrate` is the supported path. Database migration *is*
-  delivered and runs explicitly (BC-11).
 - **Maintained external parental/service data** is deferred. The bundled
   `adult`/`gambling` and service lists are minimal fallbacks; use
   `[integrations.lists]` for broader coverage.

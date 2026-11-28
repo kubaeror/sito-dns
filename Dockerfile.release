@@ -10,8 +10,11 @@ VOLUME ["/var/lib/sito"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/usr/bin/sito", "--config", "/etc/sito/config.toml", "healthcheck", "--setup-fallback"]
 # The runtime is distroless and has no shell, so the entrypoint is the binary
-# in its hidden `--container-entrypoint` mode: it runs the explicit
-# `sito db migrate` path first when <server.data_dir>/stats.db already exists,
-# then starts the server. Set SITO_NO_MIGRATE=1 to skip the migration; the
-# server then refuses an old database (fail closed) until the migration runs.
+# in its hidden `--container-entrypoint` mode: it first migrates an existing v1
+# config.toml (0600 .v1.bak, check-config, original owner/mode/xattrs and bytes
+# restored on failure), then runs the explicit `sito db migrate` path when
+# <server.data_dir>/stats.db already exists, then starts the server. Set
+# SITO_NO_MIGRATE=1 to skip only the database migration; set
+# SITO_NO_CONFIG_MIGRATE=1 to fail closed on a v1 config. The server refuses an
+# old database (fail closed) until it is migrated.
 ENTRYPOINT ["/usr/bin/sito", "--config", "/etc/sito/config.toml", "--container-entrypoint"]

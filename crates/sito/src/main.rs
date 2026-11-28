@@ -221,6 +221,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                     return Ok(());
                 }
+                sito::cli::ConfigCommands::AutoMigrate { config } => {
+                    let config_path = config.unwrap_or(default_config_path.clone());
+                    if let Err(e) = sito::config_auto_migrate::run_config_auto_migrate(&config_path)
+                    {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
             },
             Commands::Db { command } => match command {
                 sito::cli::DbCommands::Migrate {

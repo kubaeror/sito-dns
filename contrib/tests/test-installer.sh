@@ -10,9 +10,12 @@
 set -euo pipefail
 
 INSTALLER="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/contrib/install.sh"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REAL_SITO="${ROOT_DIR}/target/debug/sito"
 TMP="$(mktemp -d)"
 HOLD_PID=""
-trap 'if [ -n "${HOLD_PID}" ]; then kill "${HOLD_PID}" 2>/dev/null || true; fi; rm -rf "${TMP}"' EXIT
+DNS_STUB_PID=""
+trap 'if [ -n "${HOLD_PID}" ]; then kill "${HOLD_PID}" 2>/dev/null || true; fi; if [ -n "${DNS_STUB_PID}" ]; then kill "${DNS_STUB_PID}" 2>/dev/null || true; fi; rm -rf "${TMP}"' EXIT
 
 SANDBOX="${TMP}/sandbox"
 INSTALLER_OUT="${TMP}/installer.out"
@@ -40,6 +43,56 @@ assert_file_missing() {
     [ ! -e "$1" ] || fail "expected $1 to be absent"
 }
 
+# Minimal UDP+TCP DNS responder for installer health checks on a real port.
+# The installer's health probe checks the response ID and NoError, so echo the
+# query with QR/RA set and no answers.
+start_dns_stub() {
+    local port="$1"
+    python3 - "${port}" <<'PY' &
+import socket
+import sys
+import threading
+
+port = int(sys.argv[1])
+
+
+def udp_loop():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", port))
+    while True:
+        data, addr = sock.recvfrom(4096)
+        if len(data) >= 12:
+            sock.sendto(data[:2] + b"\x81\x80" + data[4:6] + b"\x00\x00\x00\x00\x00\x00" + data[12:], addr)
+
+
+def tcp_loop():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", port))
+    sock.listen()
+    while True:
+        conn, _ = sock.accept()
+        data = conn.recv(4096)
+        if len(data) >= 6:
+            conn.sendall(data[:2] + b"\x81\x80" + data[4:6] + b"\x00\x00\x00\x00\x00\x00" + data[12:])
+        conn.close()
+
+
+threading.Thread(target=tcp_loop, daemon=True).start()
+udp_loop()
+PY
+    DNS_STUB_PID=$!
+    sleep 0.3
+}
+
+stop_dns_stub() {
+    if [ -n "${DNS_STUB_PID}" ]; then
+        kill "${DNS_STUB_PID}" 2>/dev/null || true
+        wait "${DNS_STUB_PID}" 2>/dev/null || true
+        DNS_STUB_PID=""
+    fi
+}
+
 # The held-process upgrade test needs a real ELF executable: bash closes a
 # script's file descriptor before the final `exec`, so `cp -f` over a running
 # shell script does not reproduce ETXTBSY. Compile a tiny binary that answers
@@ -52,6 +105,7 @@ write_fake_binary() {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>
 
 static void log_argv(int argc, char **argv) {
@@ -105,16 +159,92 @@ static int copy_file(const char *src, const char *dst) {
     return 0;
 }
 
+static const char *arg_value(int argc, char **argv, const char *name) {
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], name) == 0) {
+            return argv[i + 1];
+        }
+    }
+    return NULL;
+}
+
+static int has_arg(int argc, char **argv, const char *name) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Simulates the config auto-migrate command: writes a unique 0600 v1 backup and
+   rewrites the top-level config_version to 2. FAKE_CONFIG_MIGRATE selects a
+   failure mode so the installer rollback paths are exercised. */
+static int migrate_config_file(const char *path) {
+    const char *mode = getenv("FAKE_CONFIG_MIGRATE");
+    if (mode != NULL && strcmp(mode, "noop") == 0) {
+        return 0;
+    }
+    if (mode != NULL && strcmp(mode, "fail") == 0) {
+        fprintf(stderr, "simulated config migration failure\n");
+        return 1;
+    }
+    char backup[4096];
+    snprintf(backup, sizeof(backup), "%s.v1.bak", path);
+    for (int suffix = 1; access(backup, F_OK) == 0 && suffix < 1000; suffix++) {
+        snprintf(backup, sizeof(backup), "%s.v1.bak.%d", path, suffix);
+    }
+    char cmd[16384];
+    snprintf(cmd, sizeof(cmd), "cp -p '%s' '%s' && chmod 600 '%s'", path, backup, backup);
+    if (system(cmd) != 0) {
+        fprintf(stderr, "simulated config backup failure\n");
+        return 1;
+    }
+    snprintf(cmd, sizeof(cmd),
+             "tmp=\$(mktemp '%s.XXXXXX') && awk '"
+             "BEGIN{done=0} "
+             "/^[[:space:]]*config_version[[:space:]]*=/ {if(!done){print \"config_version = 2\"; done=1} next} "
+             "{print} "
+             "END{if(!done) print \"config_version = 2\"}' '%s' > \"\$tmp\" && "
+             "chmod 600 \"\$tmp\" && mv -f \"\$tmp\" '%s'",
+             path, path, path);
+    if (system(cmd) != 0) {
+        fprintf(stderr, "simulated config rewrite failure\n");
+        return 1;
+    }
+    if (mode != NULL && strcmp(mode, "partial") == 0) {
+        fprintf(stderr, "simulated post-write config migration failure\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     log_argv(argc, argv);
     if (argc > 1 && strcmp(argv[1], "--version") == 0) {
         printf("sito ${version}\\n");
         return 0;
     }
-    if (argc > 2 && strcmp(argv[1], "config") == 0 && strcmp(argv[2], "migrate") == 0) {
-        return 0;
+    if (argc > 2 && strcmp(argv[1], "config") == 0
+        && (strcmp(argv[2], "migrate") == 0 || strcmp(argv[2], "auto-migrate") == 0)) {
+        const char *path = arg_value(argc, argv, "--config");
+        if (path == NULL) {
+            path = getenv("FAKE_CONFIG_FILE");
+        }
+        if (path == NULL) {
+            return 1;
+        }
+        return migrate_config_file(path);
     }
     if (argc > 2 && strcmp(argv[1], "db") == 0 && strcmp(argv[2], "migrate") == 0) {
+        if (has_arg(argc, argv, "--dry-run")) {
+            const char *real = getenv("FAKE_REAL_SITO_DB_INSPECT");
+            if (real != NULL && real[0] != '\0') {
+                execv(real, argv);
+                fprintf(stderr, "could not exec %s: %s\n", real, strerror(errno));
+                return 127;
+            }
+        }
         if (getenv("FAKE_DB_MIGRATE_PARTIAL") != NULL
             && strcmp(getenv("FAKE_DB_MIGRATE_PARTIAL"), "1") == 0) {
             const char *db = getenv("FAKE_DB_PATH");
@@ -274,9 +404,12 @@ run_installer() {
             SITO_CONFIG_DIR="${SANDBOX}/etc/sito" \
             SITO_DATA_DIR="${SANDBOX}/var/lib/sito" \
             SITO_NO_MIGRATE="${SITO_NO_MIGRATE_FOR_TEST:-0}" \
+            SITO_NO_CONFIG_MIGRATE="${SITO_NO_CONFIG_MIGRATE_FOR_TEST:-0}" \
             SITO_INSTALL_COSIGN="${SITO_INSTALL_COSIGN_FOR_TEST:-0}" \
             SITO_INSTALL_COSIGN_BIN="${SANDBOX}/install/cosign" \
             FAKE_SITO_LOG="${SANDBOX}/logs/sito.log" \
+            FAKE_CONFIG_MIGRATE="${FAKE_CONFIG_MIGRATE:-}" \
+            FAKE_REAL_SITO_DB_INSPECT="${FAKE_REAL_SITO_DB_INSPECT:-}" \
             FAKE_DB_MIGRATE_RC="${FAKE_DB_MIGRATE_RC:-0}" \
             FAKE_DB_MIGRATE_PARTIAL="${FAKE_DB_MIGRATE_PARTIAL:-0}" \
             FAKE_DB_PATH="${SANDBOX}/var/lib/sito/stats.db" \
@@ -603,39 +736,540 @@ if grep -q 'systemctl restart sito' "${SANDBOX}/logs/events.log"; then
     fail "missing-v1-backup rollback restarted a pre-2.0 binary against config v2"
 fi
 
-# A v1 config must leave the newly installed 2.0 binary in place so the exact
-# config-migration command printed by the guard is runnable immediately.
+# A v1 config is migrated automatically before the database migration and the
+# service start. The installed 2.0 binary writes the 0600 backup and the
+# installer only sequences it.
 reset_sandbox
 write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
-SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "v1-config guard setup failed"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "auto-config migration setup failed"
+write_test_config 1
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.auto"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "upgrade with a v1 config failed"
+assert_eq "sito 2.0.0" "$(installed_version)" "auto-config migration binary version"
+grep -Fq -- "sito config auto-migrate --config ${SANDBOX}/etc/sito/config.toml" "${SANDBOX}/logs/sito.log" ||
+    fail "upgrade did not run the installed binary's config auto-migrate"
+grep -Fq -- "sito db migrate --config ${SANDBOX}/etc/sito/config.toml" "${SANDBOX}/logs/sito.log" ||
+    fail "upgrade did not run db migrate after the config migration"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "automatic config migration did not write config v2"
+assert_eq "600" "$(stat -c '%a' "${SANDBOX}/etc/sito/config.toml.v1.bak")" "automatic config backup mode"
+cmp -s "${TMP}/config.v1.auto" "${SANDBOX}/etc/sito/config.toml.v1.bak" ||
+    fail "automatic config backup does not match the pre-upgrade document"
+stop_line="$(grep -n 'systemctl stop sito' "${SANDBOX}/logs/events.log" | head -n 1 | cut -d: -f1)"
+config_line="$(grep -n 'sito config auto-migrate' "${SANDBOX}/logs/events.log" | head -n 1 | cut -d: -f1)"
+migrate_line="$(grep -n 'sito db migrate' "${SANDBOX}/logs/events.log" | head -n 1 | cut -d: -f1)"
+start_line="$(grep -n 'systemctl start sito' "${SANDBOX}/logs/events.log" | head -n 1 | cut -d: -f1)"
+[ -n "${stop_line}" ] && [ -n "${config_line}" ] && [ -n "${migrate_line}" ] && [ -n "${start_line}" ] ||
+    fail "auto-config upgrade did not log stop/config/db/start"
+[ "${stop_line}" -lt "${config_line}" ] || fail "config migration ran before the old service stopped"
+[ "${config_line}" -lt "${migrate_line}" ] || fail "config migration did not run before db migrate"
+[ "${migrate_line}" -lt "${start_line}" ] || fail "db migrate did not run before the new server started"
+
+# A v1 config without a stats database also auto-migrates and starts; the
+# database migration is skipped because there is no database to migrate.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "config-only upgrade setup failed"
+write_test_config 1
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "config-only upgrade failed"
+grep -q 'sito config auto-migrate' "${SANDBOX}/logs/sito.log" ||
+    fail "config-only upgrade did not migrate the v1 config"
+if grep -q 'sito db migrate' "${SANDBOX}/logs/sito.log"; then
+    fail "config-only upgrade ran db migrate without a stats database"
+fi
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "config-only upgrade did not write config v2"
+grep -q 'systemctl start sito' "${SANDBOX}/logs/events.log" ||
+    fail "config-only upgrade did not start the new service"
+
+# A v2 config is a no-op: the installer must not invoke the auto-migration.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "v2 no-op setup failed"
+write_test_config 2
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "v2 upgrade failed"
+if grep -q 'sito config auto-migrate' "${SANDBOX}/logs/sito.log"; then
+    fail "installer migrated an already-v2 config"
+fi
+if [ -f "${SANDBOX}/etc/sito/config.toml.v1.bak" ]; then
+    fail "v2 no-op wrote a v1 backup"
+fi
+grep -q 'sito db migrate' "${SANDBOX}/logs/sito.log" || fail "v2 upgrade did not run db migrate"
+grep -q 'systemctl start sito' "${SANDBOX}/logs/events.log" || fail "v2 upgrade did not start the service"
+
+# A fresh install with a preserved v1 config (for example after --uninstall)
+# also migrates it; the config step is not upgrade-only.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+write_test_config 1
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "fresh install with a v1 config failed"
+grep -q 'sito config auto-migrate' "${SANDBOX}/logs/sito.log" ||
+    fail "fresh install did not migrate a preserved v1 config"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "fresh install did not write config v2"
+assert_eq "600" "$(stat -c '%a' "${SANDBOX}/etc/sito/config.toml.v1.bak")" "fresh config backup mode"
+grep -q 'systemctl start sito' "${SANDBOX}/logs/events.log" ||
+    fail "fresh install with a v1 config did not start the service"
+if grep -q 'sito db migrate' "${SANDBOX}/logs/sito.log"; then
+    fail "fresh install without stats.db ran db migrate"
+fi
+
+# A same-version reinstall with a preserved v1 config migrates too.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "reinstall setup failed"
+write_test_config 1
+: >"${SANDBOX}/logs/sito.log"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "reinstall with a v1 config failed"
+grep -q 'sito config auto-migrate' "${SANDBOX}/logs/sito.log" ||
+    fail "reinstall did not migrate a preserved v1 config"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "reinstall did not write config v2"
+
+# A fresh install (for example after --uninstall, which keeps data) must allow a
+# preserved *current* schema-2 database. The real binary inspects it read-only;
+# the fake installer binary delegates only the dry-run.
+if [ -x "${REAL_SITO}" ] && command -v python3 >/dev/null 2>&1; then
+    reset_sandbox
+    write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+    write_test_config 2
+    sed -i 's/^port = 0$/port = 25353/' "${SANDBOX}/etc/sito/config.toml"
+    python3 - "${SANDBOX}/var/lib/sito/stats.db" <<'PY'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1])
+con.execute("CREATE TABLE stats_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+con.execute("INSERT INTO stats_meta (key, value) VALUES ('schema_version', '2')")
+con.commit()
+con.close()
+PY
+    : >"${SANDBOX}/logs/sito.log"
+    : >"${SANDBOX}/logs/events.log"
+    start_dns_stub 25353
+    FAKE_REAL_SITO_DB_INSPECT="${REAL_SITO}" SITO_VERSION_FOR_TEST=2.0.0 \
+        run_installer >"${INSTALLER_OUT}" 2>&1 ||
+        fail "fresh install blocked on an already-current schema-2 database"
+    stop_dns_stub
+    grep -q 'is already current; continuing without a migration' "${INSTALLER_OUT}" ||
+        fail "fresh install did not report the current schema-2 database"
+    if grep -q 'Migrating stats database' "${INSTALLER_OUT}"; then
+        fail "fresh install migrated an already-current schema-2 database"
+    fi
+    grep -q 'systemctl start sito' "${SANDBOX}/logs/events.log" ||
+        fail "fresh install with a current database did not start the service"
+    assert_eq "sito 2.0.0" "$(installed_version)" "fresh current-DB install version"
+
+    # A preserved legacy database is migrated explicitly on the fresh path.
+    reset_sandbox
+    write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+    write_test_config 1
+    sed -i 's/^port = 0$/port = 25353/' "${SANDBOX}/etc/sito/config.toml"
+    python3 - "${SANDBOX}/var/lib/sito/stats.db" <<'PY'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1])
+con.execute("CREATE TABLE legacy_marker (id INTEGER)")
+con.commit()
+con.close()
+PY
+    : >"${SANDBOX}/logs/sito.log"
+    : >"${SANDBOX}/logs/events.log"
+    start_dns_stub 25353
+    FAKE_REAL_SITO_DB_INSPECT="${REAL_SITO}" SITO_VERSION_FOR_TEST=2.0.0 \
+        run_installer >"${INSTALLER_OUT}" 2>&1 ||
+        fail "fresh install failed to migrate a preserved legacy database"
+    stop_dns_stub
+    grep -q 'Fresh install found a preserved stats database; migrating it explicitly' "${INSTALLER_OUT}" ||
+        fail "fresh install did not announce the preserved legacy migration"
+    grep -q 'Migrating stats database' "${INSTALLER_OUT}" ||
+        fail "fresh install did not run the explicit database migration"
+    sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+        fail "fresh install did not migrate the preserved config"
+    grep -q 'systemctl start sito' "${SANDBOX}/logs/events.log" ||
+        fail "fresh install with a migrated legacy database did not start the service"
+
+    # A corrupt/uninspectable preserved database fails clearly, without a loop.
+    reset_sandbox
+    write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+    write_test_config 2
+    sed -i 's/^port = 0$/port = 25353/' "${SANDBOX}/etc/sito/config.toml"
+    printf 'not a sqlite database\n' >"${SANDBOX}/var/lib/sito/stats.db"
+    : >"${SANDBOX}/logs/events.log"
+    if FAKE_REAL_SITO_DB_INSPECT="${REAL_SITO}" SITO_VERSION_FOR_TEST=2.0.0 \
+        run_installer >"${INSTALLER_OUT}" 2>&1; then
+        fail "fresh install started with an uninspectable preserved database"
+    fi
+    grep -q 'could not inspect the preserved stats database' "${INSTALLER_OUT}" ||
+        fail "uninspectable fresh database did not fail clearly"
+    if grep -q 'systemctl start sito\|systemctl restart sito' "${SANDBOX}/logs/events.log"; then
+        fail "fresh install started a service with an uninspectable database"
+    fi
+else
+    echo "SKIP: real schema-2 fresh-DB checks require ${REAL_SITO} and python3" >&2
+fi
+
+# A same-version reinstall that migrates v1->v2 and then fails the database step
+# must keep the migrated v2 config; restoring the v1 backup would pair the 2.0
+# binary with a document it cannot read.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "reinstall-db-failure setup failed"
+write_test_config 1
+printf 'ORIGINAL DATABASE CONTENT\n' >"${SANDBOX}/var/lib/sito/stats.db"
+cp "${SANDBOX}/var/lib/sito/stats.db" "${TMP}/db.before-reinstall"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_DB_MIGRATE_PARTIAL=1 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "reinstall succeeded despite a database failure after config migration"
+fi
+grep -q 'Keeping the migrated config v2' "${INSTALLER_OUT}" ||
+    fail "reinstall rollback did not explain keeping config v2"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "reinstall database rollback restored a v1 config for the 2.0 binary"
+[ -f "${SANDBOX}/etc/sito/config.toml.v1.bak" ] ||
+    fail "reinstall database rollback lost the v1 config backup"
+cmp -s "${TMP}/db.before-reinstall" "${SANDBOX}/var/lib/sito/stats.db" ||
+    fail "reinstall database rollback did not restore the database"
+assert_eq "sito 2.0.0" "$(installed_version)" "reinstall database rollback restored the 2.0 binary"
+
+# A same-version reinstall whose config migration fails must not restart a 2.0
+# binary against the restored v1 config; it stays stopped with a manual path.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "reinstall-config-failure setup failed"
+write_test_config 1
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.reinstall-failure"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_CONFIG_MIGRATE=fail SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "reinstall succeeded despite a failed config migration"
+fi
+grep -q 'previous 2.0 binary cannot read it' "${INSTALLER_OUT}" ||
+    fail "reinstall config failure did not explain the incompatible pair"
+grep -q 'service stays stopped' "${INSTALLER_OUT}" ||
+    fail "reinstall config failure did not leave the service stopped"
+if grep -q 'systemctl start sito\|systemctl restart sito' "${SANDBOX}/logs/events.log"; then
+    fail "reinstall config failure restarted a 2.0 binary against a v1 config"
+fi
+cmp -s "${TMP}/config.v1.reinstall-failure" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "reinstall config failure did not restore the v1 config"
+assert_eq "sito 2.0.0" "$(installed_version)" "reinstall config failure restored the 2.0 binary"
+
+# Without systemd the config still migrates, but the opt-out must fail closed
+# instead of printing a success notice.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+write_test_config 1
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+: >"${SANDBOX}/logs/sito.log"
+SITO_SYSTEMCTL_FOR_TEST=/nonexistent/systemctl SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1 || fail "no-systemd fresh install with a v1 config failed"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "no-systemd install did not migrate a preserved v1 config"
+grep -q 'systemd is not available' "${INSTALLER_OUT}" ||
+    fail "no-systemd install did not warn that the service was not started"
+if grep -q 'sito db migrate' "${SANDBOX}/logs/sito.log"; then
+    fail "no-systemd install ran db migrate without service sequencing"
+fi
+
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+write_test_config 1
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.no-systemd-opt-out"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+if SITO_SYSTEMCTL_FOR_TEST=/nonexistent/systemctl SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer --no-config-migrate >"${INSTALLER_OUT}" 2>&1; then
+    fail "no-systemd install accepted --no-config-migrate with a v1 config"
+fi
+grep -q 'SITO_NO_CONFIG_MIGRATE/--no-config-migrate is set' "${INSTALLER_OUT}" ||
+    fail "no-systemd opt-out did not fail closed with the config message"
+cmp -s "${TMP}/config.v1.no-systemd-opt-out" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "no-systemd opt-out changed the v1 config"
+
+# --no-config-migrate fails closed on v1 and keeps the 2.0 binary installed so
+# the exact recovery command printed by the installer is runnable immediately.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "no-config-migrate setup failed"
+write_test_config 1
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.no-auto"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+if SITO_VERSION_FOR_TEST=2.0.0 run_installer --no-config-migrate >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded with --no-config-migrate on a v1 config"
+fi
+grep -q 'SITO_NO_CONFIG_MIGRATE/--no-config-migrate is set' "${INSTALLER_OUT}" ||
+    fail "--no-config-migrate did not name the opt-out"
+grep -Fq -- "${SANDBOX}/install/sito config migrate --from v1 --to v2 --backup --config ${SANDBOX}/etc/sito/config.toml" \
+    "${INSTALLER_OUT}" || fail "--no-config-migrate did not print the runnable manual command"
+if grep -q 'sito config auto-migrate\|sito db migrate' "${SANDBOX}/logs/sito.log"; then
+    fail "--no-config-migrate still attempted a migration"
+fi
+if grep -q 'systemctl start sito\|systemctl restart sito' "${SANDBOX}/logs/events.log"; then
+    fail "--no-config-migrate started a service"
+fi
+assert_eq "sito 2.0.0" "$(installed_version)" "--no-config-migrate must keep the 2.0 binary installed"
+cmp -s "${TMP}/config.v1.no-auto" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "--no-config-migrate changed the v1 config"
+[ ! -e "${SANDBOX}/etc/sito/config.toml.v1.bak" ] ||
+    fail "--no-config-migrate wrote a v1 backup"
+if ! FAKE_SITO_LOG="${SANDBOX}/logs/sito.log" \
+    "${SANDBOX}/install/sito" config migrate --from v1 --to v2 --backup \
+    --config "${SANDBOX}/etc/sito/config.toml" >"${INSTALLER_OUT}" 2>&1; then
+    fail "the --no-config-migrate recovery command is not runnable"
+fi
+
+# The environment equivalent is validated like the other installer switches.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "env no-config-migrate setup failed"
+write_test_config 1
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+if SITO_NO_CONFIG_MIGRATE_FOR_TEST=1 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "SITO_NO_CONFIG_MIGRATE=1 did not fail closed on a v1 config"
+fi
+grep -q 'SITO_NO_CONFIG_MIGRATE/--no-config-migrate is set' "${INSTALLER_OUT}" ||
+    fail "SITO_NO_CONFIG_MIGRATE=1 did not name the opt-out"
+if SITO_NO_CONFIG_MIGRATE_FOR_TEST=maybe SITO_VERSION_FOR_TEST=1.9.3 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "invalid SITO_NO_CONFIG_MIGRATE was accepted"
+fi
+grep -q 'SITO_NO_CONFIG_MIGRATE must be 0 or 1' "${INSTALLER_OUT}" ||
+    fail "invalid SITO_NO_CONFIG_MIGRATE did not report the accepted values"
+run_installer --help >"${INSTALLER_OUT}" 2>&1 || fail "installer --help failed"
+grep -q -- '--no-config-migrate' "${INSTALLER_OUT}" || fail "installer help does not document --no-config-migrate"
+grep -q 'SITO_NO_CONFIG_MIGRATE=1' "${INSTALLER_OUT}" || fail "installer help does not document SITO_NO_CONFIG_MIGRATE"
+
+# A failed automatic config migration restores the v1 config and the previous
+# binary, and never runs the database migration or starts a service.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "config-failure rollback setup failed"
+write_test_config 1
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.failure"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_CONFIG_MIGRATE=fail SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a failed automatic config migration"
+fi
+grep -q 'configuration migration failed' "${INSTALLER_OUT}" ||
+    fail "config migration failure did not produce a clear error"
+cmp -s "${TMP}/config.v1.failure" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "config migration failure did not restore the original v1 config"
+if grep -q 'sito db migrate' "${SANDBOX}/logs/sito.log"; then
+    fail "installer ran db migrate after a failed config migration"
+fi
+assert_eq "sito 1.9.3" "$(installed_version)" "config migration failure restored the previous binary"
+grep -q 'systemctl restart sito' "${SANDBOX}/logs/events.log" ||
+    fail "config migration failure did not restart the previous service"
+
+# A migration that wrote v2 but then failed must also restore the v1 bytes.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "partial config-failure setup failed"
+write_test_config 1
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.partial"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+if FAKE_CONFIG_MIGRATE=partial SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a post-write config migration failure"
+fi
+cmp -s "${TMP}/config.v1.partial" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "post-write config migration failure did not restore the v1 bytes"
+assert_eq "sito 1.9.3" "$(installed_version)" "post-write config failure restored the previous binary"
+
+# An existing v1 backup is never overwritten; the new backup gets a unique
+# suffix and a pre-2.0 rollback restores that actual suffixed path, not the
+# operator's earlier copy.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "existing-backup setup failed"
+write_test_config 1
+printf 'operator v1 backup\n' >"${SANDBOX}/etc/sito/config.toml.v1.bak"
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.existing-backup"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_SYSTEMCTL_ACTIVE=0 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a simulated failed health check with an existing v1 backup"
+fi
+assert_eq "operator v1 backup" "$(cat "${SANDBOX}/etc/sito/config.toml.v1.bak")" \
+    "automatic migration overwrote an existing v1 backup"
+[ -f "${SANDBOX}/etc/sito/config.toml.v1.bak.1" ] ||
+    fail "automatic migration did not use a unique backup suffix"
+cmp -s "${TMP}/config.v1.existing-backup" "${SANDBOX}/etc/sito/config.toml.v1.bak.1" ||
+    fail "the unique config backup does not match the pre-migration document"
+cmp -s "${TMP}/config.v1.existing-backup" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "failed-health rollback did not restore the pre-upgrade v1 config"
+grep -q 'systemctl restart sito' "${SANDBOX}/logs/events.log" ||
+    fail "failed-health rollback did not restart the previous service"
+assert_eq "sito 1.9.3" "$(installed_version)" "failed-health rollback restored the previous binary"
+
+# When the pre-upgrade config is already v2 (for example a manual migration) and
+# only a suffixed v1 backup exists, rollback must scan `.v1.bak*` and restore it
+# rather than assuming the unsuffixed path.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "suffixed-rollback setup failed"
+write_test_config 2
+printf 'config_version = 1\n[server]\ndata_dir = "%s"\n[dns]\nport = 0\n[web]\nenabled = false\n' \
+    "${SANDBOX}/var/lib/sito" >"${SANDBOX}/etc/sito/config.toml.v1.bak.1"
+cp "${SANDBOX}/etc/sito/config.toml.v1.bak.1" "${TMP}/config.v1.suffixed-rollback"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_SYSTEMCTL_ACTIVE=0 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a simulated failed health check with a suffixed v1 backup"
+fi
+grep -q 'Restoring matching v1 configuration from .*config.toml.v1.bak.1' "${INSTALLER_OUT}" ||
+    fail "rollback did not scan and restore the suffixed v1 backup"
+cmp -s "${TMP}/config.v1.suffixed-rollback" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "suffixed-backup rollback did not restore the v1 config"
+assert_eq "sito 1.9.3" "$(installed_version)" "suffixed-backup rollback restored the previous binary"
+
+# Without a recorded path, the newest `.v1.bak*` wins over an older unsuffixed
+# operator backup.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "newest-backup setup failed"
+write_test_config 2
+printf 'config_version = 1\n[server]\ndata_dir = "%s"\n[dns]\nport = 0\n[web]\nenabled = false\n' \
+    "${SANDBOX}/var/lib/sito" >"${SANDBOX}/etc/sito/config.toml.v1.bak"
+printf 'config_version = 1\n[server]\ndata_dir = "%s"\n[dns]\nport = 0\n[web]\nenabled = false\n# newest\n' \
+    "${SANDBOX}/var/lib/sito" >"${SANDBOX}/etc/sito/config.toml.v1.bak.1"
+cp "${SANDBOX}/etc/sito/config.toml.v1.bak.1" "${TMP}/config.v1.newest"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_SYSTEMCTL_ACTIVE=0 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a simulated failed health check with two v1 backups"
+fi
+grep -q 'Restoring matching v1 configuration from .*config.toml.v1.bak.1' "${INSTALLER_OUT}" ||
+    fail "rollback did not prefer the newest suffixed v1 backup"
+cmp -s "${TMP}/config.v1.newest" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "rollback did not restore the newest v1 backup content"
+
+# A symlinked config is backed up/restored as regular content by `cp -aL`.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "symlink setup failed"
+printf 'config_version = 1\n[server]\ndata_dir = "%s"\n[dns]\nport = 0\n[web]\nenabled = false\n' \
+    "${SANDBOX}/var/lib/sito" >"${SANDBOX}/etc/sito/config.real.toml"
+ln -s config.real.toml "${SANDBOX}/etc/sito/config.toml"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/events.log"
+if [ ! -L "${SANDBOX}/etc/sito/config.toml" ]; then
+    fail "symlink setup did not create a config symlink"
+fi
+if FAKE_SYSTEMCTL_ACTIVE=0 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a simulated failed health check with a symlinked config"
+fi
+if [ -L "${SANDBOX}/etc/sito/config.toml" ]; then
+    fail "rollback left a config symlink instead of restoring regular content"
+fi
+grep -qx 'config_version = 1' "${SANDBOX}/etc/sito/config.toml" ||
+    fail "symlinked-config rollback did not restore the v1 content"
+
+# An unversioned 1.9 config backup (no config_version key) is still config v1
+# and must be accepted for a pre-2.0 rollback.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "unversioned-rollback setup failed"
+write_test_config 2
+printf '[server]\ndata_dir = "%s"\n[dns]\nport = 0\n[web]\nenabled = false\n' \
+    "${SANDBOX}/var/lib/sito" >"${SANDBOX}/etc/sito/config.toml.v1.bak.1"
+cp "${SANDBOX}/etc/sito/config.toml.v1.bak.1" "${TMP}/config.unversioned-rollback"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_SYSTEMCTL_ACTIVE=0 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a simulated failed health check with an unversioned v1 backup"
+fi
+grep -q 'Restoring matching v1 configuration from .*config.toml.v1.bak.1' "${INSTALLER_OUT}" ||
+    fail "rollback rejected or missed the unversioned v1 backup"
+cmp -s "${TMP}/config.unversioned-rollback" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "unversioned-backup rollback did not restore the v1 config"
+assert_eq "sito 1.9.3" "$(installed_version)" "unversioned-backup rollback restored the previous binary"
+
+# A database failure after a successful config migration restores both the
+# database backup and the pre-migration v1 config (plus the previous binary).
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "db-after-config setup failed"
+write_test_config 1
+cp "${SANDBOX}/etc/sito/config.toml" "${TMP}/config.v1.db-failure"
+printf 'ORIGINAL DATABASE CONTENT\n' >"${SANDBOX}/var/lib/sito/stats.db"
+cp "${SANDBOX}/var/lib/sito/stats.db" "${TMP}/db.before-config-upgrade"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_DB_MIGRATE_PARTIAL=1 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a database failure after config migration"
+fi
+grep -q 'sito config auto-migrate' "${SANDBOX}/logs/sito.log" ||
+    fail "the database-failure path did not first migrate the config"
+cmp -s "${TMP}/db.before-config-upgrade" "${SANDBOX}/var/lib/sito/stats.db" ||
+    fail "database failure after config migration did not restore the database"
+cmp -s "${TMP}/config.v1.db-failure" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "database failure after config migration did not restore the v1 config"
+assert_eq "sito 1.9.3" "$(installed_version)" "database failure after config migration restored the previous binary"
+grep -q 'systemctl restart sito' "${SANDBOX}/logs/events.log" ||
+    fail "database failure after config migration did not restart the previous service"
+
+# --no-migrate is database-only: a v1 config is still migrated, the database
+# migration is skipped, and the B3 switch is pinned to 0.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "no-migrate config setup failed"
 write_test_config 1
 printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
 write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
 : >"${SANDBOX}/logs/sito.log"
 : >"${SANDBOX}/logs/events.log"
-if SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1; then
-    fail "installer upgraded a v1 config with an existing database"
-fi
+SITO_VERSION_FOR_TEST=2.0.0 run_installer --no-migrate >"${INSTALLER_OUT}" 2>&1 ||
+    fail "--no-migrate failed to migrate a v1 config"
+grep -q 'sito config auto-migrate' "${SANDBOX}/logs/sito.log" ||
+    fail "--no-migrate incorrectly skipped the config migration"
 if grep -q 'sito db migrate' "${SANDBOX}/logs/sito.log"; then
-    fail "installer ran db migrate before refusing a v1 config"
+    fail "--no-migrate still ran the database migration"
 fi
-grep -q 'is not config v2' "${INSTALLER_OUT}" ||
-    fail "v1 config failure did not explain the config version requirement"
-grep -Fq -- "${SANDBOX}/install/sito config migrate --from v1 --to v2 --backup --config ${SANDBOX}/etc/sito/config.toml" \
-    "${INSTALLER_OUT}" || fail "v1 config guard did not print the runnable installed-binary command"
-grep -q 'service is stopped' "${INSTALLER_OUT}" ||
-    fail "v1 config guard did not say the service is stopped"
-assert_eq "sito 2.0.0" "$(installed_version)"     "v1 config guard must keep the 2.0 binary installed for the recovery command"
-if grep -q 'systemctl start sito\|systemctl restart sito' "${SANDBOX}/logs/events.log"; then
-    fail "v1 config guard started a service before the config migration"
-fi
-if ! FAKE_SITO_LOG="${SANDBOX}/logs/sito.log" \
-    "${SANDBOX}/install/sito" config migrate --from v1 --to v2 --backup \
-    --config "${SANDBOX}/etc/sito/config.toml" >"${INSTALLER_OUT}" 2>&1; then
-    fail "the v1 guard recovery command is not runnable after the guard"
-fi
-grep -q 'sito config migrate --from v1 --to v2 --backup' "${SANDBOX}/logs/sito.log" ||
-    fail "the recovery command did not run the installed binary's config migrate"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "--no-migrate left the config at v1"
+grep -q '^SITO_DB_AUTO_MIGRATE=0$' "${SANDBOX}/etc/sito/sito.env" ||
+    fail "--no-migrate did not pin the B3 switch"
 
 # ---------------------------------------------------------------------------
 # Uninstall keeps config and data

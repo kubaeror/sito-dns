@@ -8,6 +8,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- Installer/container `config.toml` auto-migration. `contrib/install.sh` and
+  the image entrypoint migrate an existing v1/unversioned config before the
+  statistics-database migration and server start, including on reinstalls and
+  fresh installs with a preserved config: a v2 document is a no-op, v1 gets a
+  unique 0600 `<config>.v1.bak` that keeps the original owner and a
+  `check-config`-validated v2 replacement that preserves owner/mode/xattrs, and
+  any failure restores the original (the installer also restores the previous
+  binary). The new `--no-config-migrate` / `SITO_NO_CONFIG_MIGRATE=1` opt-out
+  fails closed on v1 and is separate from the database-only `--no-migrate` /
+  `SITO_NO_MIGRATE=1`. The hidden `sito config auto-migrate` command exposes the
+  same helper to the installer.
 - Edit-time read-only enforcement for HA replica slaves. `PUT /api/v2/config`
   now reaches the apply pipeline on a replica (the rest of the slave middleware
   is unchanged); a semantic shared-projection diff

@@ -209,50 +209,69 @@ A new install (no `stats.db`) creates the current schema normally without a
 backup, and an already-current database opens without one. A newer schema is
 refused without writes; a corrupt marker fails closed.
 
-**Installer and Docker upgrades run the explicit migration.** The supported
-package upgrade paths use the same `sito db migrate` command:
+**Installer and Docker upgrades run the config and explicit database
+migrations.** The supported package upgrade paths run the shared config helper
+and then the same `sito db migrate` command:
 
 - `contrib/install.sh` stops the old service, installs the new binary, and, for
-  a **2.0-or-newer target**, runs `sito db migrate --config
-  /etc/sito/config.toml` after the stop and before the new service starts. A
-  1.9.x → 1.9.x update never invokes this step. The database step requires an
-  already-migrated config v2 document; the installer does not rewrite
-  `config.toml`. If the document is still v1, the installer leaves the new 2.0
-  binary installed, keeps the service stopped, and prints the exact runnable
-  recovery command:
+  a **2.0-or-newer target**, first migrates an existing v1 `config.toml` with
+  the same `config auto-migrate` helper the container entrypoint uses. This
+  runs on upgrades, reinstalls and fresh installs that preserved a config, with
+  or without `stats.db`, and also when systemd is unavailable. A v2 document is
+  a no-op. A v1/unversioned document gets a `0600` `<config>.v1.bak` (a unique
+  `.1`, `.2`, … suffix when that backup already exists) owned by the original
+  config owner, an atomically replaced v2 document that preserves the original
+  owner/mode/xattrs, and a full `check-config` validation. If any step fails,
+  the installer restores the pre-upgrade config and binary and leaves the
+  service stopped. It then runs `sito db migrate --config
+  /etc/sito/config.toml` after the stop and before the new service starts, but
+  only when the configured `server.data_dir` already contains `stats.db`. A
+  1.9.x → 1.9.x update invokes neither migration. A fresh install (for example
+  after `--uninstall`, which keeps data) inspects a preserved `stats.db`
+  read-only: a current schema-2 database is allowed and starts normally, while
+  an old schema is migrated explicitly with the 0600 backup. An uninspectable
+  database fails clearly with the service stopped. `--no-migrate` skips this
+  database step with the normal fail-closed message.
+- The config opt-out is separate from the database opt-out:
+  `--no-config-migrate` (or `SITO_NO_CONFIG_MIGRATE=1`) fails closed on a v1
+  document and prints the exact runnable recovery command
   `sudo /usr/local/bin/sito config migrate --from v1 --to v2 --backup --config
   /etc/sito/config.toml`, followed by `sudo systemctl start sito` (or a re-run
-  of the installer after the config is migrated).
-  It only runs the database step when the configured `server.data_dir` already
-  contains `stats.db`, so fresh installs skip it.
-- If the migration fails after B2 wrote its pre-migration backup, the installer
-  restores that `<server.data_dir>/stats.db.v<found>.bak` (normally
-  `/var/lib/sito/stats.db.v1.bak`, mode `0600`) before rolling back. If no single
-  new backup can be identified, it leaves the 2.0 binary installed and the
-  service stopped with recovery instructions instead of restarting a server
-  against a database whose state is unknown.
+  of the installer after the config is migrated). The 2.0 binary stays
+  installed so that command works immediately.
+- If the **database** migration fails after B2 wrote its pre-migration backup,
+  the installer restores that `<server.data_dir>/stats.db.v<found>.bak`
+  (normally `/var/lib/sito/stats.db.v1.bak`, mode `0600`) and also restores the
+  pre-upgrade config and binary before restarting the previous service. If no
+  single new database backup can be identified, it leaves the 2.0 binary
+  installed and the service stopped with recovery instructions instead of
+  restarting a server against a database whose state is unknown.
 - On a pre-2.0 rollback, a 1.9.x binary is only paired with a matching v1
-  config: the installer restores `<config>.v1.bak` (written by
-  `sito config migrate --backup`) when the target configuration is v2. If that
-  file is missing, it refuses to restore the 1.9.x binary and keeps the 2.0
-  binary installed with the service stopped.
+  config: the installer restores the exact backup the config migration created,
+  including a suffixed `.v1.bak.1` when an older backup already existed, and
+  refuses a backup that is not config v1. If no matching v1 backup exists, it
+  refuses to restore the 1.9.x binary and keeps the 2.0 binary installed with
+  the service stopped.
 - `[clients] default_policy` and `[clients.acl]` are additive v2 keys with no
   `config_version` bump. An older 2.0 RC binary without ACL support rejects
   unknown keys, so before downgrading to such a binary remove
   `clients.default_policy` and `[clients.acl]`, then re-run `check-config`.
   A 1.9.x rollback uses the v1 backup as above.
-- The container image entrypoint runs that migration before the server when the
-  data volume already has a `stats.db`, and exits without starting DNS/API if it
-  fails. A fresh volume has no database and is created normally on first start.
+- The container image entrypoint runs the same config auto-migration and then
+  the database migration before the server when the data volume already has a
+  `stats.db`, and exits without starting DNS/API if either fails. A fresh volume
+  has no database and is created normally on first start.
 
 Pass `--no-migrate` to the installer or set `SITO_NO_MIGRATE=1` in the
-container to skip the migration for a controlled upgrade. The installer writes
+container to skip the **database** migration for a controlled upgrade; an
+existing v1 config is still migrated unless `--no-config-migrate` /
+`SITO_NO_CONFIG_MIGRATE=1` is also set. The installer writes
 `SITO_DB_AUTO_MIGRATE=0` to `/etc/sito/sito.env`, so a preserved B3 opt-in
 cannot override the explicit no-migrate choice. The container entrypoint also
 refuses the conflicting `SITO_NO_MIGRATE=1` + `SITO_DB_AUTO_MIGRATE=1` pair and
-exits before serving. With only the opt-out set, the new server fails closed on
-an old database with the B3 message; run the explicit command yourself, restart,
-and re-run the upgrade without the opt-out.
+exits before serving. With only the database opt-out set, the new server fails
+closed on an old database with the B3 message; run the explicit command
+yourself, restart, and re-run the upgrade without the opt-out.
 
 The command and startup both restore the data-directory ownership even under
 `sudo`: every file created or changed (`stats.db`, `-wal`/`-shm`, `stats-salt`,
@@ -540,27 +559,30 @@ location exists, `sito update` refuses to run instead of guessing the signature
 policy. `server.data_dir` must be an absolute path so the shared update lock
 cannot depend on each process's working directory.
 
-When the update crosses the 1.9.x → 2.0 line, migrate the configuration first
-(see [§1.1](#11-the-20-line)); the installer does not rewrite
-`config.toml` automatically. If the document is still v1, the installer leaves
-the new 2.0 binary installed, stops the service, and prints the exact
-`config migrate` command to run with that binary. For a 2.0 target, the
+When the update crosses the 1.9.x → 2.0 line, the installer migrates an existing
+v1 `config.toml` automatically (see [§1.1](#11-the-20-line)), including on a
+reinstall or a fresh install that preserved a config: it writes a `0600` unique
+`.v1.bak` owned by the original config owner, validates the v2 result with
+`check-config`, preserves the original config owner/mode/xattrs, and restores
+the original config plus binary if anything fails. For a 2.0 target, the
 installer then migrates the statistics database: after stopping the service and
 replacing the binary, it runs `sudo sito db migrate --config
 /etc/sito/config.toml` (only when the configured data directory already has
-`stats.db`) and then starts the new service. A 1.9.x → 1.9.x update skips this.
-The `0600` backup is `<server.data_dir>/stats.db.v1.bak` (normally
-`/var/lib/sito/stats.db.v1.bak`). On failure it restores that backup before a
-rollback; if no new backup exists it keeps the 2.0 binary installed and the
-service stopped with recovery instructions. For a controlled upgrade,
-`--no-migrate` (or `SITO_NO_MIGRATE=1`) skips the automatic migration and forces
-`SITO_DB_AUTO_MIGRATE=0` in `/etc/sito/sito.env`; the 2.0 server then fails
-closed until you run `sudo sito db migrate --config /etc/sito/config.toml`
-yourself. Use `--dry-run` first to confirm the plan and the backup path.
+`stats.db`) and then starts the new service. A 1.9.x → 1.9.x update skips both.
+The `0600` database backup is `<server.data_dir>/stats.db.v1.bak` (normally
+`/var/lib/sito/stats.db.v1.bak`). On failure it restores that backup and the
+pre-upgrade config/binary; if no new backup exists it keeps the 2.0 binary
+installed and the service stopped with recovery instructions. For a controlled
+upgrade, `--no-migrate` (or `SITO_NO_MIGRATE=1`) skips only the database
+migration and forces `SITO_DB_AUTO_MIGRATE=0` in `/etc/sito/sito.env`; the
+config still migrates. To skip (and fail closed on) the config rewrite, use
+`--no-config-migrate` (or `SITO_NO_CONFIG_MIGRATE=1`). Use `--dry-run` first to
+confirm the database plan and backup path.
 
 A health-check rollback after a *successful* migration restores the previous
-binary and config only when the previous binary is 2.0+, or when a matching
-`<config>.v1.bak` exists for a 1.9.x rollback. Otherwise the 2.0 binary stays
+binary and config only when the previous binary is 2.0+, or when the exact
+matching `<config>.v1.bak*` backup exists for a 1.9.x rollback. Otherwise the
+2.0 binary stays
 installed and the service stays stopped. A successful migration leaves the
 database at schema version 2; that is additive and 1.9.x can open it. To roll
 the database itself back, stop the service, remove `stats.db-wal`/`stats.db-shm`,
@@ -648,20 +670,33 @@ The image defines a healthcheck that probes DNS on the configured port and only
 accepts the admin web interface while the API reports first-boot setup pending
 (`sito healthcheck --setup-fallback`).
 
-> **Stats database upgrade.** The image entrypoint runs `sito db migrate`
-> before the server when `/var/lib/sito/stats.db` already exists. The migration
-> writes a consistent `0600` snapshot (`stats.db.v1.bak` for a 1.9.x database),
-> takes the service lease and migration lock, and only then starts DNS/API. A
-> failed migration exits the container without starting the server. Fresh
-> volumes and already-current databases start normally. To run the migration
-> yourself during a controlled upgrade, stop the container, run the explicit
-> command against the same volumes, then start it with `SITO_NO_MIGRATE=1` (or
-> `SITO_NO_MIGRATE: "1"` in Compose); the server then fails closed on an old
-> database until the migration has run. If `SITO_DB_AUTO_MIGRATE=1` is also set,
-> the entrypoint refuses the conflicting pair and exits without serving. Example:
+> **Config and stats database upgrade.** The image entrypoint first migrates an
+> existing v1 `config.toml`: a v2 document is a no-op, while a v1 document gets
+> a unique `0600` `config.toml.v1.bak` owned by the original config owner, a
+> `check-config`-validated v2 replacement that preserves the original
+> owner/mode/xattrs, and the original restored if anything fails. This config
+> step runs regardless of whether `stats.db` exists. It then runs
+> `sito db migrate` before the server when `/var/lib/sito/stats.db` already
+> exists. The database migration writes a consistent `0600` snapshot
+> (`stats.db.v1.bak` for a 1.9.x database), takes the service lease and
+> migration lock, and only then starts DNS/API. A failed config or database
+> migration exits the container without starting the server. Fresh volumes and
+> already-current databases start normally. For a controlled upgrade, stop the
+> container, run the migrations yourself against the same volumes, then start it
+> with `SITO_NO_MIGRATE=1` (or `SITO_NO_MIGRATE: "1"` in Compose) to skip the
+> database step; the server then fails closed on an old database until the
+> migration has run. `SITO_NO_CONFIG_MIGRATE=1` is the separate config opt-out
+> and fails closed on a v1 document. If `SITO_DB_AUTO_MIGRATE=1` is also set,
+> the entrypoint refuses the conflicting database pair and exits without
+> serving. Example:
 >
 > ```bash
-> docker stop sito
+> set -e
+> docker stop sito || true
+> docker run --rm \
+>   -v sito-data:/var/lib/sito \
+>   -v sito-config:/etc/sito \
+>   <new-image> config migrate --from v1 --to v2 --backup --config /etc/sito/config.toml
 > docker run --rm \
 >   -v sito-data:/var/lib/sito \
 >   -v sito-config:/etc/sito \
@@ -736,9 +771,10 @@ The `--setup-fallback` healthcheck flag keeps the container healthy while the
 first-boot wizard is active; once setup completes the DNS probe must succeed, so
 a broken DNS listener still turns the container unhealthy.
 
-The entrypoint migrates an existing stats database before starting the server
-(see [§3.1](#31-standard-container-docker-run)). For a controlled upgrade, add
-the opt-out to the service:
+The entrypoint migrates an existing v1 config first and then an existing stats
+database before starting the server (see
+[§3.1](#31-standard-container-docker-run)). For a controlled upgrade, add the
+database opt-out to the service:
 
 ```yaml
 environment:
@@ -747,9 +783,11 @@ environment:
 
 The server then fails closed on an un-migrated database; run
 `sito db migrate --config /etc/sito/config.toml` against the same data volume,
-then remove the variable and recreate the container. Do not combine
-`SITO_NO_MIGRATE=1` with `SITO_DB_AUTO_MIGRATE=1`: the entrypoint rejects the
-conflicting policy and exits before serving.
+then remove the variable and recreate the container. The config still migrates
+under `SITO_NO_MIGRATE`; to fail closed on a v1 config instead, also set
+`SITO_NO_CONFIG_MIGRATE: "1"`. Do not combine `SITO_NO_MIGRATE=1` with
+`SITO_DB_AUTO_MIGRATE=1`: the entrypoint rejects the conflicting policy and
+exits before serving.
 
 `/etc/sito` defaults to the named `sito-config` volume, which the image
 initialises with uid/gid `65532` ownership. To keep configuration on the host,

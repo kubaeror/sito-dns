@@ -155,12 +155,17 @@ sudo systemctl start sito
    parser before it touches the file.
 
 The original document is written atomically to `<config>.v1.bak` (mode
-`0600`) when `--backup` is passed. The migrated document is written the same
-way: a private sibling, fsync, atomic rename and mode `0600`. The
-parent-directory fsync is best-effort, matching the other atomic writers.
+`0600`, original owner) when `--backup` is passed. If that file already exists,
+a unique `.v1.bak.1`, `.v1.bak.2`, … suffix is used so an earlier rollback copy
+is never overwritten. The migrated document is written the same way: a private
+sibling, fsync, atomic rename, with the original owner, mode and extended
+attributes restored before the rename. The parent-directory fsync is
+best-effort, matching the other atomic writers. A non-root writer that cannot
+preserve a different owner fails closed instead of transferring the file to
+itself.
 
-Rollback: restore the `.v1.bak` file **and** the previous binary; downgrade is
-not supported in place.
+Rollback: restore the actual (possibly suffixed) newest `.v1.bak*` file **and**
+the previous binary; downgrade is not supported in place.
 
 `--json` prints the machine-readable report:
 
@@ -181,12 +186,15 @@ not supported in place.
 }
 ```
 
-Automated migration of `config.toml` by the installer/container entrypoint
-(only when `config_version = 1`) remains unimplemented; it is deferred work, not
-part of the delivered 2.0 tree. The installer's `--no-migrate` and the
-container's `SITO_NO_MIGRATE=1` apply only to the statistics database. The CLI
-above is the supported manual config path. The full narrative migration guide is
-[`docs/2.0-migration.md`](2.0-migration.md).
+The installer and the container entrypoint automate this migration for an
+existing v1/unversioned `config.toml` before the database migration and server
+start. They call the same migration path, write the 0600 `<config>.v1.bak`
+(unique suffix if one already exists), validate the result with `check-config`,
+and restore the original document on failure. The opt-outs are independent: the
+installer's `--no-config-migrate` / container `SITO_NO_CONFIG_MIGRATE=1` fail
+closed on v1, while `--no-migrate` / `SITO_NO_MIGRATE=1` control only the
+statistics database. The CLI above remains the manual recovery path. The full
+narrative migration guide is [`docs/2.0-migration.md`](2.0-migration.md).
 
 ## 6. Deprecated aliases (2.0 line)
 
@@ -301,10 +309,16 @@ schema also fails the fixture test.
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including
   `/api/v2/config/restart-required`.
-- Installer/Docker `config.toml` auto-migration remains unimplemented and
-  deferred. The installer's `--no-migrate` and the container's
-  `SITO_NO_MIGRATE=1` apply only to the statistics database. The full narrative
-  migration guide is [`docs/2.0-migration.md`](2.0-migration.md).
+- Installer/Docker `config.toml` auto-migration is delivered: both paths run
+  the shared migration before the database migration/start (upgrades,
+  reinstalls and preserved fresh installs), with a unique 0600 `.v1.bak` that
+  keeps the original owner, a `check-config`-validated replacement that
+  preserves owner/mode/xattrs, and full rollback. `--no-config-migrate` /
+  `SITO_NO_CONFIG_MIGRATE=1` fails closed on v1 and is separate from the
+  database `--no-migrate` / `SITO_NO_MIGRATE=1`. The tagged release-profile
+  image remains H10; a distroless `cc-debian13` runtime E2E with the locally
+  built candidate binary passed. The full narrative migration guide is
+  [`docs/2.0-migration.md`](2.0-migration.md).
 - The SQLite schema/PII migration is delivered: `sito db migrate` with a 0600
   backup and shared lock, fail-closed startup unless `SITO_DB_AUTO_MIGRATE=1`,
   and installer/container entrypoint migration before the new server starts

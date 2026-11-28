@@ -3,6 +3,7 @@
 //! Fast, memory-efficient, filtering DNS resolver server and CLI.
 
 pub mod cli;
+pub mod config_auto_migrate;
 pub mod container_entrypoint;
 mod db_anonymize;
 mod db_maintenance;
