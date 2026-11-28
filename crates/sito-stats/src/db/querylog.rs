@@ -3,6 +3,8 @@
 #[allow(clippy::wildcard_imports, unused_imports)]
 use super::*;
 
+use std::collections::BTreeSet;
+
 /// Builds one newest-first query-log page statement.
 ///
 /// The cursor predicate is the row-value form `(ts, id) < (?, ?)` so SQLite can
@@ -35,10 +37,50 @@ fn query_log_page_builder(
 
 impl StatsDb {
     /// Inserts a batch of query log entries within a single transaction.
+    ///
+    /// Entries whose hour is already closed are also marked in
+    /// `stats_dirty_hours` in the same transaction, so retention re-aggregates
+    /// the reopened hour instead of assuming its rollup is final. The marker is
+    /// conservative: an extra marker only disables a skip, never skips an
+    /// unaggregated hour.
+    ///
+    /// # Marker growth
+    ///
+    /// There is at most one row per closed hour (`hour_ts` primary key), not one
+    /// per query. A marker is removed when its hour is re-aggregated, and the
+    /// explicit bounded no-row cleanup runs at startup and after every
+    /// retention/clear sweep, so a full query-log clear can leave a marker only
+    /// until the next startup or sweep. Markers are operational state in
+    /// `stats.db`; they contain no client or query data.
     pub async fn insert_batch(&self, entries: &[QueryLogEntry]) -> Result<(), StatsError> {
+        self.insert_batch_at(entries, chrono::Utc::now().timestamp_millis())
+            .await
+    }
+
+    /// [`Self::insert_batch`] with an explicit observation time.
+    ///
+    /// `now_ms` decides which entry hours are closed. It is a parameter so the
+    /// marker tests can drive `first_seen`/`last_seen` deterministically
+    /// instead of racing the wall clock.
+    pub(super) async fn insert_batch_at(
+        &self,
+        entries: &[QueryLogEntry],
+        now_ms: i64,
+    ) -> Result<(), StatsError> {
         if entries.is_empty() {
             return Ok(());
         }
+
+        // One marker per distinct closed hour in the batch. `hour_bounds`
+        // clamps at the integer extremes, so malformed timestamps stay
+        // conservative (only an hour that is provably closed is marked).
+        let closed_hours: BTreeSet<i64> = entries
+            .iter()
+            .filter_map(|entry| {
+                let (start, end) = hour_bounds(entry.ts);
+                (now_ms >= end).then_some(start)
+            })
+            .collect();
 
         let mut tx = self.pool.begin().await?;
 
@@ -65,6 +107,28 @@ impl StatsDb {
             .bind(entry.elapsed_us)
             .bind(&entry.dnssec)
             .bind(&entry.proto)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Idempotent per hour: `first_seen` keeps the first observation and
+        // `last_seen` only moves forward (never backwards on clock skew).
+        for hour_ts in closed_hours {
+            sqlx::query(
+                r"
+                INSERT INTO stats_dirty_hours (hour_ts, first_seen, last_seen, reason)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(hour_ts) DO UPDATE SET
+                    last_seen = MAX(
+                        COALESCE(stats_dirty_hours.last_seen, excluded.last_seen),
+                        excluded.last_seen
+                    )
+                ",
+            )
+            .bind(hour_ts)
+            .bind(now_ms)
+            .bind(now_ms)
+            .bind(DIRTY_HOUR_REASON_CLOSED_HOUR_INSERT)
             .execute(&mut *tx)
             .await?;
         }
@@ -225,6 +289,16 @@ impl StatsDb {
         };
 
         self.invalidate_stats_cache();
+
+        // A full clear leaves only no-row dirty markers; remove them with the
+        // same explicit bounded cleanup used after a sweep. Best-effort: the
+        // clear already committed, and a surviving marker only disables a skip.
+        if let Err(e) = self.cleanup_stale_dirty_markers().await {
+            tracing::warn!(
+                error = %e,
+                "stats dirty-hour marker cleanup after clear failed; the next sweep retries"
+            );
+        }
 
         // The threshold is per run. A keep-aggregates clear that was interrupted
         // and resumed in several sub-threshold runs would otherwise never
@@ -873,6 +947,24 @@ mod tests {
         QueryLogEntry::new(ts, "192.0.2.10", None, qname, 1, Some(0), verdict, "udp")
     }
 
+    /// Reads every dirty marker as `(hour_ts, first_seen, last_seen, reason)`.
+    async fn dirty_rows(db: &StatsDb) -> Vec<(i64, i64, i64, String)> {
+        sqlx::query_as(
+            "SELECT hour_ts, first_seen, last_seen, reason \
+             FROM stats_dirty_hours ORDER BY hour_ts",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn detailed_count(db: &StatsDb) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM query_log")
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    }
+
     /// Walks every page and returns `(ts, id)` for each row in order. Panics if
     /// the cursor ever repeats or the walk does not terminate quickly.
     async fn walk(db: &StatsDb, filter: QueryLogFilter) -> Vec<(i64, i64)> {
@@ -1214,5 +1306,256 @@ mod tests {
                 "newest-first pages must walk the index backwards: {opcodes:?}"
             );
         }
+    }
+
+    /// T8a: a row for an already-closed hour creates a dirty marker; the
+    /// current hour does not. The marker carries only the hour and bounded
+    /// reason, never client or query data.
+    #[tokio::test]
+    async fn test_insert_batch_marks_closed_hours_but_not_current_hour() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = 1_700_000_000_000i64;
+        let (current_start, _) = hour_bounds(now);
+        let closed_ts = current_start - 1;
+        let closed_hour = current_start - HOUR_MS;
+
+        db.insert_batch_at(
+            &[
+                entry(closed_ts, "late.example", "allowed"),
+                entry(current_start + 1, "current.example", "allowed"),
+            ],
+            now,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            dirty_rows(&db).await,
+            vec![(closed_hour, now, now, "closed_hour_insert".to_string())],
+            "only the closed hour must be marked"
+        );
+
+        let payload: String = sqlx::query_scalar(
+            "SELECT hour_ts || '|' || first_seen || '|' || last_seen || '|' || reason \
+             FROM stats_dirty_hours LIMIT 1",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            !payload.contains("late.example") && !payload.contains("192.0.2.10"),
+            "a dirty marker must not contain query or client data: {payload}"
+        );
+    }
+
+    /// T8a: a batch spanning several closed hours produces exactly one marker
+    /// per distinct hour, even with multiple rows in the same hour.
+    #[tokio::test]
+    async fn test_insert_batch_marks_one_row_per_closed_hour() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = 1_700_000_000_000i64;
+        let (current_start, _) = hour_bounds(now);
+        let mut entries = Vec::new();
+        for hour_offset in 1..=3 {
+            let hour = current_start - hour_offset * HOUR_MS;
+            entries.push(entry(hour + 1, "a.example", "allowed"));
+            entries.push(entry(hour + 2, "b.example", "blocked"));
+        }
+        // Same hour as an already-covered one, but inserted in the same batch.
+        entries.push(entry(current_start - HOUR_MS + 3, "c.example", "allowed"));
+
+        db.insert_batch_at(&entries, now).await.unwrap();
+
+        let rows = dirty_rows(&db).await;
+        assert_eq!(rows.len(), 3, "one marker per distinct closed hour");
+        for (i, (hour_ts, first_seen, last_seen, reason)) in rows.iter().enumerate() {
+            let expected =
+                current_start - i64::try_from(3 - i).expect("three hour offsets") * HOUR_MS;
+            assert_eq!(*hour_ts, expected);
+            assert_eq!((*first_seen, *last_seen), (now, now));
+            assert_eq!(reason, "closed_hour_insert");
+        }
+    }
+
+    /// T8a: repeated late inserts are idempotent. `first_seen` stays at the
+    /// first observation, `last_seen` moves forward, and a backwards clock
+    /// never moves it back.
+    #[tokio::test]
+    async fn test_dirty_marker_is_idempotent_with_stable_first_seen() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let first_now = 1_700_000_000_000i64;
+        let (current_start, _) = hour_bounds(first_now);
+        let closed_ts = current_start - HOUR_MS + 10;
+        let closed_hour = current_start - HOUR_MS;
+
+        db.insert_batch_at(&[entry(closed_ts, "one.example", "allowed")], first_now)
+            .await
+            .unwrap();
+        let later_now = first_now + 5_000;
+        db.insert_batch_at(&[entry(closed_ts, "two.example", "allowed")], later_now)
+            .await
+            .unwrap();
+        // Clock skew: an observation "before" first_seen must not regress it.
+        db.insert_batch_at(
+            &[entry(closed_ts, "three.example", "allowed")],
+            first_now - 1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            dirty_rows(&db).await,
+            vec![(
+                closed_hour,
+                first_now,
+                later_now,
+                "closed_hour_insert".to_string()
+            )],
+            "repeated inserts must update one row, keeping first_seen and \
+             moving last_seen forward only"
+        );
+    }
+
+    /// T8a/T8b: the dirty marker shares the detailed insert transaction. A
+    /// partial batch (an earlier row succeeds, a later row fails) must roll the
+    /// whole transaction back, including the marker for the earlier row's
+    /// closed hour.
+    #[tokio::test]
+    async fn test_failed_detailed_insert_leaves_no_dirty_marker() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = 1_700_000_000_000i64;
+        let (current_start, _) = hour_bounds(now);
+
+        // The first row is in a closed hour and would create a marker. The
+        // second is also closed but a trigger rejects it after the first insert
+        // has already executed inside the same transaction.
+        sqlx::query(
+            r"
+            CREATE TRIGGER fail_second_late_row
+            BEFORE INSERT ON query_log
+            WHEN NEW.qname = 'boom.example'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected detailed insert failure');
+            END
+            ",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let err = db
+            .insert_batch_at(
+                &[
+                    entry(current_start - HOUR_MS + 10, "first.example", "allowed"),
+                    entry(current_start - HOUR_MS + 20, "boom.example", "allowed"),
+                ],
+                now,
+            )
+            .await;
+        assert!(err.is_err(), "the second detailed insert must fail");
+        assert_eq!(
+            detailed_count(&db).await,
+            0,
+            "the successful first row must roll back with the failed batch"
+        );
+        assert!(
+            dirty_rows(&db).await.is_empty(),
+            "a failed detailed insert must not commit a dirty marker"
+        );
+
+        // After the failure is removed, the same batch commits both rows and
+        // exactly one marker for the shared closed hour.
+        sqlx::query("DROP TRIGGER fail_second_late_row")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.insert_batch_at(
+            &[
+                entry(current_start - HOUR_MS + 10, "first.example", "allowed"),
+                entry(current_start - HOUR_MS + 20, "second.example", "allowed"),
+            ],
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detailed_count(&db).await, 2);
+        assert_eq!(
+            dirty_rows(&db).await,
+            vec![(
+                current_start - HOUR_MS,
+                now,
+                now,
+                "closed_hour_insert".to_string()
+            )]
+        );
+    }
+
+    /// T8a: the reverse ordering is also atomic. If the marker write fails,
+    /// the detailed rows from the same transaction must roll back, and a
+    /// retry after the schema is repaired commits both exactly once.
+    #[tokio::test]
+    async fn test_failed_dirty_marker_rolls_back_detailed_insert_and_retry_succeeds() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = 1_700_000_000_000i64;
+        let (current_start, _) = hour_bounds(now);
+        let entries = [entry(current_start - 1, "late.example", "allowed")];
+
+        sqlx::query("DROP TABLE stats_dirty_hours")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let err = db.insert_batch_at(&entries, now).await;
+        assert!(err.is_err(), "the marker insert must fail");
+        let detailed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM query_log")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            detailed, 0,
+            "a failed marker write must roll back the detailed insert"
+        );
+
+        // Reopening a current v2 database recreates the additive table; the
+        // retry then commits the detailed row and its marker once.
+        db.run_migrations_with_mode(MigrationMode::Auto)
+            .await
+            .unwrap();
+        db.insert_batch_at(&entries, now).await.unwrap();
+        let detailed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM query_log")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(detailed, 1);
+        assert_eq!(
+            dirty_rows(&db).await,
+            vec![(
+                current_start - HOUR_MS,
+                now,
+                now,
+                "closed_hour_insert".to_string()
+            )]
+        );
+    }
+
+    /// T8a: the public `insert_batch` path uses the wall clock, so a backdated
+    /// row marks its closed hour and a current-hour row does not.
+    #[tokio::test]
+    async fn test_public_insert_batch_marks_backdated_hour() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let (current_start, _) = hour_bounds(now);
+        let backdated = current_start - 2 * HOUR_MS + 1;
+
+        db.insert_batch(&[
+            entry(backdated, "backdated.example", "allowed"),
+            entry(now, "live.example", "allowed"),
+        ])
+        .await
+        .unwrap();
+
+        let rows = dirty_rows(&db).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, current_start - 2 * HOUR_MS);
+        assert_eq!(rows[0].3, "closed_hour_insert");
     }
 }

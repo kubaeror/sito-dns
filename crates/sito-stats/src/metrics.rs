@@ -35,6 +35,8 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::RetentionReport;
+
 /// Standard latency buckets for DNS query duration and upstream RTT (in seconds).
 const LATENCY_BUCKETS: &[f64] = &[
     0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
@@ -414,6 +416,14 @@ pub struct MetricsRegistry {
     stats_retention_deleted_rows_total: Arc<AtomicU64>,
     stats_retention_rollup_deleted_rows_total: Arc<AtomicU64>,
     stats_retention_failures_total: Arc<AtomicU64>,
+    stats_retention_skipped_hours_total: Arc<AtomicU64>,
+    stats_retention_reopened_hours_total: Arc<AtomicU64>,
+    stats_retention_markers_cleaned_total: Arc<AtomicU64>,
+    stats_retention_dirty_hours: Arc<AtomicI64>,
+    stats_retention_watermark_lag_seconds: Arc<AtomicI64>,
+    /// Skip-guard failures keyed by bounded reason. See
+    /// [`Self::record_retention_guard`].
+    stats_retention_skip_errors: Arc<Mutex<BTreeMap<String, u64>>>,
     stats_rollup_retention_days: Arc<AtomicU64>,
     filter_rules: Arc<AtomicU64>,
     filter_state: Arc<AtomicU64>,
@@ -509,6 +519,12 @@ impl MetricsRegistry {
             stats_retention_deleted_rows_total: Arc::new(AtomicU64::new(0)),
             stats_retention_rollup_deleted_rows_total: Arc::new(AtomicU64::new(0)),
             stats_retention_failures_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_skipped_hours_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_reopened_hours_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_markers_cleaned_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_dirty_hours: Arc::new(AtomicI64::new(0)),
+            stats_retention_watermark_lag_seconds: Arc::new(AtomicI64::new(0)),
+            stats_retention_skip_errors: Arc::new(Mutex::new(BTreeMap::new())),
             stats_rollup_retention_days: Arc::new(AtomicU64::new(0)),
             filter_rules: Arc::new(AtomicU64::new(0)),
             filter_state: Arc::new(AtomicU64::new(0)),
@@ -923,6 +939,34 @@ impl MetricsRegistry {
             .store(duration_millis, Ordering::Relaxed);
         self.stats_retention_failures_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publishes the conservative dirty/no-rows guard outcome of a sweep.
+    ///
+    /// The counters are cumulative; the dirty-hour, watermark-lag and
+    /// skip-error values describe the latest sweep. Label values are the four
+    /// bounded skip-error reasons from ADR-0013, so cardinality stays fixed.
+    pub fn record_retention_guard(&self, report: &RetentionReport) {
+        self.stats_retention_skipped_hours_total.fetch_add(
+            u64::try_from(report.skipped_hours).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.stats_retention_reopened_hours_total.fetch_add(
+            u64::try_from(report.reopened_hours).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.stats_retention_markers_cleaned_total
+            .fetch_add(report.markers_cleaned, Ordering::Relaxed);
+        self.stats_retention_dirty_hours
+            .store(report.dirty_hours, Ordering::Relaxed);
+        if let Some(lag) = report.watermark_lag_seconds {
+            self.stats_retention_watermark_lag_seconds
+                .store(lag, Ordering::Relaxed);
+        }
+        if let Some(reason) = report.skip_error.as_deref() {
+            let mut errors = sito_core::sync::lock_or_recover(&self.stats_retention_skip_errors);
+            *errors.entry(reason.to_string()).or_insert(0) += 1;
+        }
     }
 
     /// Publishes the number of active compiled filter rules.
@@ -1836,6 +1880,59 @@ impl MetricsRegistry {
             "sito_stats_retention_failures_total {}",
             self.stats_retention_failures_total.load(Ordering::Relaxed)
         );
+        out.push_str("# HELP sito_stats_retention_skipped_hours_total Closed row-free hours skipped by the conservative guard (not a performance signal)\n");
+        out.push_str("# TYPE sito_stats_retention_skipped_hours_total counter\n");
+        let _ = writeln!(
+            out,
+            "sito_stats_retention_skipped_hours_total{{reason=\"row_free\"}} {}",
+            self.stats_retention_skipped_hours_total
+                .load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP sito_stats_retention_reopened_hours_total Hours processed while a late-row dirty marker was present\n");
+        out.push_str("# TYPE sito_stats_retention_reopened_hours_total counter\n");
+        let _ = writeln!(
+            out,
+            "sito_stats_retention_reopened_hours_total {}",
+            self.stats_retention_reopened_hours_total
+                .load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP sito_stats_retention_markers_cleaned_total Stale no-row dirty markers removed by the explicit bounded cleanup\n");
+        out.push_str("# TYPE sito_stats_retention_markers_cleaned_total counter\n");
+        let _ = writeln!(
+            out,
+            "sito_stats_retention_markers_cleaned_total {}",
+            self.stats_retention_markers_cleaned_total
+                .load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP sito_stats_retention_dirty_hours Remaining stats_dirty_hours markers after the latest sweep\n");
+        out.push_str("# TYPE sito_stats_retention_dirty_hours gauge\n");
+        let _ = writeln!(
+            out,
+            "sito_stats_retention_dirty_hours {}",
+            self.stats_retention_dirty_hours.load(Ordering::Relaxed)
+        );
+        out.push_str("# HELP sito_stats_retention_watermark_lag_seconds now minus stats_watermark.last_ts (diagnostic only)\n");
+        out.push_str("# TYPE sito_stats_retention_watermark_lag_seconds gauge\n");
+        let _ = writeln!(
+            out,
+            "sito_stats_retention_watermark_lag_seconds {}",
+            self.stats_retention_watermark_lag_seconds
+                .load(Ordering::Relaxed)
+        );
+        {
+            let errors = sito_core::sync::lock_or_recover(&self.stats_retention_skip_errors);
+            if !errors.is_empty() {
+                out.push_str("# HELP sito_stats_retention_skip_errors_total Sweeps where the dirty-hour guard was disabled, by bounded reason\n");
+                out.push_str("# TYPE sito_stats_retention_skip_errors_total counter\n");
+                for (reason, count) in errors.iter() {
+                    let _ = writeln!(
+                        out,
+                        "sito_stats_retention_skip_errors_total{{reason=\"{}\"}} {count}",
+                        escape_label_value(reason)
+                    );
+                }
+            }
+        }
         out.push_str(
             "# HELP sito_stats_rollup_retention_days Configured hourly rollup retention in days\n",
         );
@@ -2592,6 +2689,21 @@ sito_stats_retention_rollup_deleted_rows_total 0
 # HELP sito_stats_retention_failures_total Failed stats retention sweeps
 # TYPE sito_stats_retention_failures_total counter
 sito_stats_retention_failures_total 0
+# HELP sito_stats_retention_skipped_hours_total Closed row-free hours skipped by the conservative guard (not a performance signal)
+# TYPE sito_stats_retention_skipped_hours_total counter
+sito_stats_retention_skipped_hours_total{reason="row_free"} 0
+# HELP sito_stats_retention_reopened_hours_total Hours processed while a late-row dirty marker was present
+# TYPE sito_stats_retention_reopened_hours_total counter
+sito_stats_retention_reopened_hours_total 0
+# HELP sito_stats_retention_markers_cleaned_total Stale no-row dirty markers removed by the explicit bounded cleanup
+# TYPE sito_stats_retention_markers_cleaned_total counter
+sito_stats_retention_markers_cleaned_total 0
+# HELP sito_stats_retention_dirty_hours Remaining stats_dirty_hours markers after the latest sweep
+# TYPE sito_stats_retention_dirty_hours gauge
+sito_stats_retention_dirty_hours 0
+# HELP sito_stats_retention_watermark_lag_seconds now minus stats_watermark.last_ts (diagnostic only)
+# TYPE sito_stats_retention_watermark_lag_seconds gauge
+sito_stats_retention_watermark_lag_seconds 0
 # HELP sito_stats_rollup_retention_days Configured hourly rollup retention in days
 # TYPE sito_stats_rollup_retention_days gauge
 sito_stats_rollup_retention_days 0
@@ -3052,6 +3164,43 @@ mod allocation_tests {
         assert_eq!(
             after, before,
             "metrics hot path must not allocate after warm-up"
+        );
+    }
+
+    #[test]
+    fn test_retention_guard_metrics_are_cumulative_and_bounded() {
+        let reg = MetricsRegistry::new("1.0.0", "test");
+        let report = crate::RetentionReport {
+            skipped_hours: 2,
+            reopened_hours: 1,
+            markers_cleaned: 3,
+            dirty_hours: 4,
+            watermark_lag_seconds: Some(90),
+            skip_error: Some("table_missing".to_string()),
+            ..crate::RetentionReport::default()
+        };
+        reg.record_retention_guard(&report);
+
+        let rendered = reg.render_prometheus();
+        assert!(
+            rendered.contains("sito_stats_retention_skipped_hours_total{reason=\"row_free\"} 2")
+        );
+        assert!(rendered.contains("sito_stats_retention_reopened_hours_total 1"));
+        assert!(rendered.contains("sito_stats_retention_markers_cleaned_total 3"));
+        assert!(rendered.contains("sito_stats_retention_dirty_hours 4"));
+        assert!(rendered.contains("sito_stats_retention_watermark_lag_seconds 90"));
+        assert!(
+            rendered.contains("sito_stats_retention_skip_errors_total{reason=\"table_missing\"} 1"),
+            "a bounded reason label must be rendered: {rendered}"
+        );
+
+        reg.record_retention_guard(&report);
+        let rendered = reg.render_prometheus();
+        assert!(
+            rendered.contains("sito_stats_retention_skipped_hours_total{reason=\"row_free\"} 4")
+        );
+        assert!(
+            rendered.contains("sito_stats_retention_skip_errors_total{reason=\"table_missing\"} 2")
         );
     }
 

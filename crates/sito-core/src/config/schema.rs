@@ -247,8 +247,12 @@ pub struct StatsConfig {
     /// long-lived aggregates do not retain identifiable device labels.
     #[serde(default)]
     pub rollup_client_names: bool,
-    /// Reserved for watermark-based rollup skipping (2.0 feature; no behavior
-    /// yet). Loaded, validated and serialized in 2.0 but not read at runtime.
+    /// Conservative dirty/no-rows retention guard (ADR-0013). When `true`,
+    /// retention may skip a closed hour only when it is not marked in
+    /// `stats_dirty_hours` and has no detailed rows. Discovery and
+    /// `keep_aggregates` are unchanged, and no speedup is claimed; the default
+    /// is `false`. A missing/unexpected marker table disables the guard for that
+    /// sweep.
     #[serde(default)]
     pub watermark_skip: bool,
 }

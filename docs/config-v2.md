@@ -284,16 +284,16 @@ schema also fails the fixture test.
 - The 2.0 reserved fields are optional and inert until their feature lands:
   `web.idempotency_enabled` (default `true`), `web.idempotency_ttl_hours`
   (default `24`, range `1`–`168`), `web.idempotency_max_entries` (default
-  `10000`, range `100`–`100000`), `stats.watermark_skip` (default `false`) and
-  `ha.promotion.state_distribution` (default `"manual"`; allowed
-  `"manual"`/`"public_artifacts"`/`"encrypted_key"`). They load, validate and
-  serialize, but no runtime path reads them in 2.0.
-- `clients.entries[].upstream_weights` became live: it weights a client's
-  scoped `upstreams` list (target → `1`–`100`, default `1`). A target must be
-  present in that entry's `upstreams`; an explicit value wins, a matching
-  global `upstream.servers` name inherits its global weight, and everything
-  else defaults to `1`. The map is preserved by typed client/API writers and
-  the HA bundle; the web UI remains config-file/API-only for this field.
+  `10000`, range `100`–`100000`), `ha.promotion.state_distribution` (default
+  `"manual"`; allowed `"manual"`/`"public_artifacts"`/`"encrypted_key"`) and
+  `clients.entries[].upstream_weights` (target → `1`–`100`, default `1`,
+  explicit > matching global server name > default; live in config/REST).
+  `stats.watermark_skip` (default `false`) is **not** inert: when enabled it
+  gates the conservative dirty/no-rows retention guard (ADR-0013). Discovery
+  stays `MIN(ts)`, empty/rollup-only hours are not enumerated, and no speedup is
+  claimed; leave it `false`. The `stats_dirty_hours` markers are written and
+  cleaned regardless of the flag. The web UI has no per-client weight editor.
+  See [`docs/configuration-reference.md` §12](configuration-reference.md#12-stats--metrics-and-query-logging).
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including
   `/api/v2/config/restart-required`.
