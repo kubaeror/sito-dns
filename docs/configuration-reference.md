@@ -644,6 +644,8 @@ The admin scheme is never derived from the DNS DoT/DoH certificate config.
 retention_days = 90
 rollup_retention_days = 365
 rollup_client_names = false
+# Conservative dirty/no-rows guard only; not a performance feature. Keep false.
+watermark_skip = false
 
 [privacy]
 anonymize_querylog = false
@@ -654,16 +656,22 @@ anonymize_querylog = false
 | `stats.retention_days` | integer | `90` | Days to keep detailed per-query records before automated pruning and hourly aggregation (must be ≥ 1; alias: `query_log_retention_days`). |
 | `stats.rollup_retention_days` | integer | `365` | Days to keep hourly rollups (aggregate totals, top domains and keyed-hash client identifiers) before deleting them (must be ≥ 1). |
 | `stats.rollup_client_names` | boolean | `false` | Include client display names in hourly rollups. Off by default; raw client IPs are never stored in rollups (keyed BLAKE3 hashes are used). |
-| `stats.watermark_skip` | boolean | `false` | Reserved for watermark-based rollup skipping; no 2.0 behavior yet. The field loads, validates and serializes, but the production retention path still reads and aggregates every row. |
+| `stats.watermark_skip` | boolean | `false` | When `true`, retention may skip a closed hour only when it has no `stats_dirty_hours` marker and no detailed rows. Discovery is still the existing `MIN(ts)` loop; empty and rollup-only hours are not enumerated, and the watermark is not read. This is a conservative correctness/cleanup guard, **not a performance feature**; keep `false`. A missing or unexpected marker table disables the guard for that sweep and runs the full path. |
 | `privacy.anonymize_querylog` | boolean | `false` | Mask client IPs (/24 for IPv4, /56 for IPv6) before persisting to database and before live-tail broadcast. IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`) IPv6 spellings use the embedded IPv4 `/24`; the `::` and `::1` special addresses keep the IPv6 `/56` mask. |
 
-The `stats_dirty_hours` SQLite table is additive infrastructure for a future
-watermark skip. Every database open creates it with `CREATE TABLE IF NOT
-EXISTS` (no schema version bump, so 1.9.x and existing 2.0 databases open in
-place), and the query-log writer records a bounded `late_insert` marker for any
-inserted row whose hour has already closed. Retention does not read the table
-yet and `stats.watermark_skip` remains `false`; a marker only disables a future
-skip for a reopened hour.
+The `stats_dirty_hours` SQLite table is durable reopen state for late/backdated
+rows, not a performance feature. Every database open creates it with
+`CREATE TABLE IF NOT EXISTS` and no schema version bump, so 1.9.x and existing
+2.0 databases open in place; an older 2.0.0-rc table with nullable
+`first_seen`/`last_seen` is rebuilt in the same additive transaction (markers
+preserved, no PII involved) to the ADR-0013 shape. The query-log writer records
+one bounded `closed_hour_insert` marker per closed hour in the same transaction
+as the detailed insert. Markers are removed when the hour is re-aggregated and
+by an explicit bounded no-row cleanup that runs at startup and after every
+retention/clear sweep, independently of the flag. Retention consults the table
+only when `stats.watermark_skip = true`; a marker forces the hour to be
+processed. The default is `false`, a marker only disables a skip, and enabling
+the flag is not a speedup: the existing loop already avoids empty hours.
 
 `[stats]` and `[privacy]` are typed sections parsed with `deny_unknown_fields`;
 `retention_days` and `rollup_retention_days` must be at least 1, so a zero

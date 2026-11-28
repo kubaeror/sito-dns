@@ -39,10 +39,19 @@ impl StatsDb {
     /// Inserts a batch of query log entries within a single transaction.
     ///
     /// Entries whose hour is already closed are also marked in
-    /// `stats_dirty_hours` in the same transaction, so a future retention skip
-    /// re-aggregates the reopened hour instead of assuming its rollup is
-    /// final. The marker is conservative: an extra marker only disables a
-    /// skip, never skips an unaggregated hour.
+    /// `stats_dirty_hours` in the same transaction, so retention re-aggregates
+    /// the reopened hour instead of assuming its rollup is final. The marker is
+    /// conservative: an extra marker only disables a skip, never skips an
+    /// unaggregated hour.
+    ///
+    /// # Marker growth
+    ///
+    /// There is at most one row per closed hour (`hour_ts` primary key), not one
+    /// per query. A marker is removed when its hour is re-aggregated, and the
+    /// explicit bounded no-row cleanup runs at startup and after every
+    /// retention/clear sweep, so a full query-log clear can leave a marker only
+    /// until the next startup or sweep. Markers are operational state in
+    /// `stats.db`; they contain no client or query data.
     pub async fn insert_batch(&self, entries: &[QueryLogEntry]) -> Result<(), StatsError> {
         self.insert_batch_at(entries, chrono::Utc::now().timestamp_millis())
             .await
@@ -53,7 +62,7 @@ impl StatsDb {
     /// `now_ms` decides which entry hours are closed. It is a parameter so the
     /// marker tests can drive `first_seen`/`last_seen` deterministically
     /// instead of racing the wall clock.
-    async fn insert_batch_at(
+    pub(super) async fn insert_batch_at(
         &self,
         entries: &[QueryLogEntry],
         now_ms: i64,
@@ -119,7 +128,7 @@ impl StatsDb {
             .bind(hour_ts)
             .bind(now_ms)
             .bind(now_ms)
-            .bind(DIRTY_HOUR_REASON_LATE_INSERT)
+            .bind(DIRTY_HOUR_REASON_CLOSED_HOUR_INSERT)
             .execute(&mut *tx)
             .await?;
         }
@@ -939,6 +948,13 @@ mod tests {
         .unwrap()
     }
 
+    async fn detailed_count(db: &StatsDb) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM query_log")
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    }
+
     /// Walks every page and returns `(ts, id)` for each row in order. Panics if
     /// the cursor ever repeats or the walk does not terminate quickly.
     async fn walk(db: &StatsDb, filter: QueryLogFilter) -> Vec<(i64, i64)> {
@@ -1305,7 +1321,7 @@ mod tests {
 
         assert_eq!(
             dirty_rows(&db).await,
-            vec![(closed_hour, now, now, "late_insert".to_string())],
+            vec![(closed_hour, now, now, "closed_hour_insert".to_string())],
             "only the closed hour must be marked"
         );
 
@@ -1347,7 +1363,7 @@ mod tests {
                 current_start - i64::try_from(3 - i).expect("three hour offsets") * HOUR_MS;
             assert_eq!(*hour_ts, expected);
             assert_eq!((*first_seen, *last_seen), (now, now));
-            assert_eq!(reason, "late_insert");
+            assert_eq!(reason, "closed_hour_insert");
         }
     }
 
@@ -1379,31 +1395,88 @@ mod tests {
 
         assert_eq!(
             dirty_rows(&db).await,
-            vec![(closed_hour, first_now, later_now, "late_insert".to_string())],
+            vec![(
+                closed_hour,
+                first_now,
+                later_now,
+                "closed_hour_insert".to_string()
+            )],
             "repeated inserts must update one row, keeping first_seen and \
              moving last_seen forward only"
         );
     }
 
-    /// T8a: the dirty marker shares the detailed insert transaction. A failed
-    /// detailed insert leaves no marker behind.
+    /// T8a/T8b: the dirty marker shares the detailed insert transaction. A
+    /// partial batch (an earlier row succeeds, a later row fails) must roll the
+    /// whole transaction back, including the marker for the earlier row's
+    /// closed hour.
     #[tokio::test]
     async fn test_failed_detailed_insert_leaves_no_dirty_marker() {
         let db = StatsDb::in_memory().await.unwrap();
         let now = 1_700_000_000_000i64;
         let (current_start, _) = hour_bounds(now);
 
-        sqlx::query("DROP TABLE query_log")
-            .execute(db.pool())
-            .await
-            .unwrap();
+        // The first row is in a closed hour and would create a marker. The
+        // second is also closed but a trigger rejects it after the first insert
+        // has already executed inside the same transaction.
+        sqlx::query(
+            r"
+            CREATE TRIGGER fail_second_late_row
+            BEFORE INSERT ON query_log
+            WHEN NEW.qname = 'boom.example'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected detailed insert failure');
+            END
+            ",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
         let err = db
-            .insert_batch_at(&[entry(current_start - 1, "late.example", "allowed")], now)
+            .insert_batch_at(
+                &[
+                    entry(current_start - HOUR_MS + 10, "first.example", "allowed"),
+                    entry(current_start - HOUR_MS + 20, "boom.example", "allowed"),
+                ],
+                now,
+            )
             .await;
-        assert!(err.is_err(), "the detailed insert must fail");
+        assert!(err.is_err(), "the second detailed insert must fail");
+        assert_eq!(
+            detailed_count(&db).await,
+            0,
+            "the successful first row must roll back with the failed batch"
+        );
         assert!(
             dirty_rows(&db).await.is_empty(),
             "a failed detailed insert must not commit a dirty marker"
+        );
+
+        // After the failure is removed, the same batch commits both rows and
+        // exactly one marker for the shared closed hour.
+        sqlx::query("DROP TRIGGER fail_second_late_row")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.insert_batch_at(
+            &[
+                entry(current_start - HOUR_MS + 10, "first.example", "allowed"),
+                entry(current_start - HOUR_MS + 20, "second.example", "allowed"),
+            ],
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detailed_count(&db).await, 2);
+        assert_eq!(
+            dirty_rows(&db).await,
+            vec![(
+                current_start - HOUR_MS,
+                now,
+                now,
+                "closed_hour_insert".to_string()
+            )]
         );
     }
 
@@ -1445,7 +1518,12 @@ mod tests {
         assert_eq!(detailed, 1);
         assert_eq!(
             dirty_rows(&db).await,
-            vec![(current_start - HOUR_MS, now, now, "late_insert".to_string())]
+            vec![(
+                current_start - HOUR_MS,
+                now,
+                now,
+                "closed_hour_insert".to_string()
+            )]
         );
     }
 
@@ -1468,6 +1546,6 @@ mod tests {
         let rows = dirty_rows(&db).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, current_start - 2 * HOUR_MS);
-        assert_eq!(rows[0].3, "late_insert");
+        assert_eq!(rows[0].3, "closed_hour_insert");
     }
 }

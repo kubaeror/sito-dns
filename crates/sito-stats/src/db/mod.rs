@@ -78,7 +78,7 @@ const HOUR_MS: i64 = 3_600_000;
 /// Reason recorded in `stats_dirty_hours` for a detailed row inserted after
 /// its hour closed. A fixed, bounded string: no client or query data is stored
 /// in the marker table.
-const DIRTY_HOUR_REASON_LATE_INSERT: &str = "late_insert";
+const DIRTY_HOUR_REASON_CLOSED_HOUR_INSERT: &str = "closed_hour_insert";
 
 /// Per-install salt file name under the stats data directory.
 const SALT_FILE_NAME: &str = "stats-salt";
@@ -189,16 +189,47 @@ fn hour_bounds(ts: i64) -> (i64, i64) {
 /// `(top_domains, top_clients, top_upstreams)`.
 type StoredTops = (Option<String>, Option<String>, Option<String>);
 
+/// Complete stored value of one `stats_hourly` row for retention: counters plus
+/// top lists.
+type StoredHourRollup = ((i64, i64, i64), StoredTops);
+
+/// Raw `sqlx` row shape for [`load_existing_hour_rollup`].
+type StoredHourRow = (
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// Where a rollup/delete chunk takes its baseline top lists from.
 enum ChunkRollupBase<'a> {
-    /// Normal retention: merge the chunk's cumulative temp counts into this
-    /// pre-sweep snapshot. Each chunk replaces the previous chunk's top lists,
-    /// so writing every chunk is crash-safe without double counting.
-    Snapshot(&'a StoredTops),
+    /// Normal retention: write the **complete** hour value from the pre-sweep
+    /// rollup plus the chunks processed so far. Counters and top lists are
+    /// replacement values, not blind increments, so a reopened hour is
+    /// recomputed exactly if a chunk is retried.
+    Retention(&'a mut RetentionRollupState),
     /// Bounded keep-aggregates clear: merge the run's cumulative temp counts
     /// into the pre-clear snapshot, plus any external updates observed since
     /// the previous chunk. `state` carries those per-hour values across chunks.
     CurrentRow(&'a mut ClearRollupState),
+}
+
+/// Per-hour merge state for the normal retention sweep.
+///
+/// `existing` is the durable rollup when the sweep reaches the hour (possibly
+/// zero if the hour was never aggregated or its rollup was deleted). Each
+/// committed chunk writes `existing + cumulative`, a replacement value, so a
+/// late/backdated row reopens the hour without double counting on a retry or a
+/// repeated sweep.
+struct RetentionRollupState {
+    /// Top lists stored for the hour before this sweep.
+    existing: StoredTops,
+    /// `(queries, blocked, cached)` stored for the hour before this sweep.
+    existing_counts: (i64, i64, i64),
+    /// Counters aggregated by the chunks this sweep has committed so far.
+    cumulative: (i64, i64, i64),
 }
 
 /// Per-hour merge state for the bounded keep-aggregates clear.
@@ -411,6 +442,30 @@ pub struct RetentionReport {
     /// Number of short retention transactions/batches committed.
     #[serde(default)]
     pub chunks: usize,
+    /// Closed, row-free hours the conservative skip guard skipped. Near zero in
+    /// normal operation: discovery starts from rows, so only a candidate whose
+    /// rows disappeared after discovery can be skipped. This is **not** a
+    /// performance signal.
+    #[serde(default)]
+    pub skipped_hours: usize,
+    /// Hours processed while a `stats_dirty_hours` marker was present (a late
+    /// row reopened them). Zero when `stats.watermark_skip` is disabled.
+    #[serde(default)]
+    pub reopened_hours: usize,
+    /// Stale no-row dirty markers removed by the explicit bounded cleanup.
+    #[serde(default)]
+    pub markers_cleaned: u64,
+    /// Remaining dirty markers after the sweep (a gauge input).
+    #[serde(default)]
+    pub dirty_hours: i64,
+    /// `now - stats_watermark.last_ts` in seconds, when a watermark exists.
+    /// Diagnostic only; never a skip input.
+    #[serde(default)]
+    pub watermark_lag_seconds: Option<i64>,
+    /// Why the skip guard was disabled for this sweep, if it was. The sweep
+    /// then ran the normal full path.
+    #[serde(default)]
+    pub skip_error: Option<String>,
 }
 
 /// Cached dashboard aggregates. Each entry is keyed by the requested window
@@ -543,6 +598,29 @@ async fn load_existing_rollups(
     }
 
     Ok(existing)
+}
+
+/// Loads the complete stored value of one hourly rollup: `(queries, blocked,
+/// cached)` plus its top lists. Used by the retention sweep, which replaces the
+/// hour's value with `stored + chunks processed so far`.
+async fn load_existing_hour_rollup(
+    conn: &mut SqliteConnection,
+    hour: i64,
+) -> Result<Option<StoredHourRollup>, StatsError> {
+    let row: Option<StoredHourRow> = sqlx::query_as(
+        r"
+        SELECT queries, blocked, cached, top_domains, top_clients, top_upstreams
+        FROM stats_hourly WHERE hour = ?
+        ",
+    )
+    .bind(hour)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(
+        row.map(|(queries, blocked, cached, domains, clients, upstreams)| {
+            ((queries, blocked, cached), (domains, clients, upstreams))
+        }),
+    )
 }
 
 fn random_salt() -> [u8; 32] {

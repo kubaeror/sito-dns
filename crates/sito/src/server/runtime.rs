@@ -42,10 +42,11 @@ pub(super) async fn run_stats_retention_sweep(
     let stats = config.load().get_stats_config();
     let started = Instant::now();
     match db
-        .cleanup_retention_with_policy(
+        .cleanup_retention_with_policy_and_skip(
             stats.retention_days,
             stats.rollup_retention_days,
             stats.rollup_client_names,
+            stats.watermark_skip,
         )
         .await
     {
@@ -57,10 +58,15 @@ pub(super) async fn run_stats_retention_sweep(
                 report.rollup_deleted_records,
                 stats.rollup_retention_days,
             );
+            metrics.record_retention_guard(&report);
             info!(
                 deleted = report.deleted_records,
                 rollup_deleted = report.rollup_deleted_records,
                 chunks = report.chunks,
+                skipped_hours = report.skipped_hours,
+                reopened_hours = report.reopened_hours,
+                markers_cleaned = report.markers_cleaned,
+                skip_error = report.skip_error.as_deref().unwrap_or("none"),
                 elapsed_ms,
                 "stats retention sweep completed"
             );

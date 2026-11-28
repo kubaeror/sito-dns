@@ -864,6 +864,87 @@ async fn test_1m_rows_90_day_retention_full_backlog() {
     print_memory("after full-backlog retention");
 }
 
+/// Gated dense 1M/90-day no-regression run with `stats.watermark_skip = true`.
+///
+/// The dense fixture has detailed rows in every hour, so the conservative skip
+/// predicate cannot fire: `skipped_hours` must be zero. This is a correctness
+/// and no-regression test, **not** a speedup claim. The normal full-backlog
+/// test covers the flag-off path; this one proves enabling the flag does not
+/// change totals, discovery or chunking.
+#[tokio::test]
+#[ignore = "1M-row flag-on no-regression evidence; run explicitly with --ignored --nocapture"]
+async fn test_1m_rows_90_day_retention_flag_on_is_no_regression() {
+    let dir = TempDbDir::new("1m-90d-flag-on");
+    let db = StatsDb::open(dir.db_path()).await.unwrap();
+    let base_hour_ms = fixture_base_hour_ms();
+
+    let seed_started = Instant::now();
+    let fixture = seed_fixture(&db, FIXTURE_ROWS, base_hour_ms).await;
+    let seed_elapsed = seed_started.elapsed();
+    assert!(
+        seed_elapsed < SEED_BOUND,
+        "1M seed took {seed_elapsed:?}, above the {SEED_BOUND:?} crash guard"
+    );
+    let expected = expected_chunks(&db).await;
+    db.vacuum().await.unwrap();
+    println!(
+        "T8b flag-on no-regression fixture: {FIXTURE_ROWS} rows, {} hours, seed {:?}",
+        fixture.distinct_hours, seed_elapsed
+    );
+    assert_eq!(fixture.distinct_hours, FIXTURE_HOURS);
+
+    let (report, elapsed, _progress) = run_with_progress(
+        &db,
+        "retention(full backlog, flag on)",
+        db.cleanup_retention_with_policy_and_skip(1, 365, false, true),
+    )
+    .await;
+    let report = report.expect("flag-on full-backlog retention sweep");
+    println!(
+        "T8b retention(1d deadline, 90-day backlog, flag on): {:?}, deleted={}, \
+         aggregated_hours={}, skipped_hours={}, reopened_hours={}, chunks={}, skip_error={:?}",
+        elapsed,
+        report.deleted_records,
+        report.aggregated_hours,
+        report.skipped_hours,
+        report.reopened_hours,
+        report.chunks,
+        report.skip_error
+    );
+    assert!(
+        elapsed < RETENTION_BOUND,
+        "flag-on retention took {elapsed:?}, above the {RETENTION_BOUND:?} crash guard"
+    );
+    assert_eq!(
+        report.deleted_records,
+        u64::try_from(FIXTURE_ROWS).unwrap(),
+        "the flag must not change which rows are aggregated and deleted"
+    );
+    assert_eq!(
+        report.aggregated_hours,
+        usize::try_from(FIXTURE_HOURS).unwrap()
+    );
+    assert_eq!(
+        report.skipped_hours, 0,
+        "the dense fixture has a row in every hour, so the skip must never fire"
+    );
+    assert_eq!(report.reopened_hours, 0);
+    assert_eq!(report.skip_error, None);
+    assert_eq!(
+        i64::try_from(report.chunks).unwrap(),
+        expected,
+        "the flag must not change the row-bounded chunk count"
+    );
+    assert_eq!(detailed_rows(&db).await, 0);
+    assert_eq!(
+        rollup_totals(&db).await,
+        (FIXTURE_ROWS, fixture.total_blocked, fixture.total_cached),
+        "flag-on retention must account for every row exactly once"
+    );
+    assert_bounded_memory("after flag-on full-backlog retention");
+    print_memory("after flag-on full-backlog retention");
+}
+
 /// Gated 100k-row retroactive anonymization evidence (B4 path).
 #[tokio::test]
 #[ignore = "100k-row anonymize capacity evidence; run explicitly with --ignored --nocapture"]

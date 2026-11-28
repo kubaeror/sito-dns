@@ -138,8 +138,10 @@ async fn run_anonymize_apply(
         db_path,
         StatsOpenOptions {
             // Never migrate implicitly here: the operator runs `db migrate`
-            // explicitly. This also keeps `db anonymize` from writing before
-            // the first chunk is committed.
+            // explicitly. Opening a current database still ensures the empty
+            // additive `stats_dirty_hours` table (and its startup marker
+            // cleanup) may touch metadata, but no `query_log` row is rewritten
+            // before the first anonymization chunk is committed.
             migration_mode: MigrationMode::RequireCurrent,
             rollup_client_names,
         },

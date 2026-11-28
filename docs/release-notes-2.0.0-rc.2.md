@@ -145,14 +145,17 @@ See [`docs/release-verification.md`](release-verification.md) and the
   deferred for rc.2 and shipped in the final 2.0 line. Per-client upstream
   metric pruning also landed with the upstream metrics work.
 - **Query-log anonymization** is forward-only; historical rows are not rewritten.
-- **`stats_watermark` is diagnostic (B7, accepted residual).** Retention writes
-  it for progress diagnostics and v1.9 schema compatibility but never reads it
-  to skip rows; aggregate and delete share one transaction per chunk, and
-  backdated rows re-aggregate. The `--keep-aggregates` clear has one documented
-  deleted-rollup exception: if an hour's rollup exists when the clear reaches
-  that hour but rollup retention deletes it mid-run, the clear still clears the
-  detailed rows without resurrecting that rollup (a row already absent when the
-  clear reaches its hour is recreated normally). See
+- **Dirty/reopen guard is delivered but off by default; `stats_watermark` is
+  diagnostic (B7).** Retention writes the watermark for progress diagnostics and
+  v1.9 schema compatibility but never reads it to skip rows. Late/backdated rows
+  leave one `closed_hour_insert` marker per hour in the additive
+  `stats_dirty_hours` table; the next sweep re-aggregates and **replaces** the
+  hour rollup exactly once. `stats.watermark_skip = false` is the supported
+  default: the optional guard may skip only a closed, not-dirty, row-free
+  candidate, keeps `MIN(ts)` discovery, does not enumerate empty hours and
+  claims **no speedup**. A missing/unexpected marker table falls back to the
+  full sweep. The `--keep-aggregates` clear is unchanged and does not use the
+  skip; its documented deleted-rollup exception still applies. See
   [migration §10.1](2.0-migration.md#101-backendstats-residual-b7).
 - **A TTL-only live cache apply is cold by design (B8, accepted residual).** The
   runtime apply advances the cache-policy epoch instead of re-clamping warm
