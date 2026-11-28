@@ -21,8 +21,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use utoipa::Modify;
@@ -35,11 +33,16 @@ pub const REPLAYED_HEADER: &str = "Idempotency-Replayed";
 /// Maximum request body buffered for a keyed allowlisted request.
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum response body captured for replay. The allowlist only contains
-/// small JSON responses; an over-cap response is stored as unknown rather than
-/// truncated.
+/// small JSON responses; a response above the storage cap is kept with a
+/// `response_too_large` marker so a replay fails closed instead of returning a
+/// truncated body.
 const MAX_RESPONSE_CAPTURE: usize = 8 * 1024 * 1024;
 /// A pending row older than this is treated as an abandoned/unknown result.
 const PENDING_UNKNOWN_SECS: i64 = 60;
+/// Maximum rows a single cleanup sweep may promote, delete or evict.
+pub const CLEANUP_BATCH_LIMIT: usize = 1000;
+/// Periodic cleanup cadence for the node-local store.
+pub const CLEANUP_INTERVAL: Duration = Duration::from_mins(10);
 
 const STATE_PENDING: &str = "pending";
 const STATE_COMPLETED: &str = "completed";
@@ -257,7 +260,9 @@ enum BeginOutcome {
     Replay(StoredResponse),
     InProgress,
     Reused,
-    Unknown,
+    /// The original outcome cannot be proven. Carries the handler status when
+    /// it is known (completion failure or a handler 5xx/429).
+    Unknown(Option<u16>),
     StoreFull,
 }
 
@@ -289,8 +294,6 @@ struct StoreInner {
     /// In-process serialization of check/insert/complete/cleanup. Cross-process
     /// safety still relies on the SQLite primary key and busy timeout.
     lock: Mutex<()>,
-    #[cfg(test)]
-    fail_complete: AtomicBool,
 }
 
 impl IdempotencyStore {
@@ -324,8 +327,6 @@ impl IdempotencyStore {
                 pool,
                 path,
                 lock: Mutex::new(()),
-                #[cfg(test)]
-                fail_complete: AtomicBool::new(false),
             })),
         })
     }
@@ -342,13 +343,14 @@ impl IdempotencyStore {
         self.inner.as_ref().ok_or(StoreError::Unavailable)
     }
 
-    /// Deletes expired rows and evicts the oldest completed rows over the cap.
+    /// Runs one bounded cleanup sweep: delete at most [`CLEANUP_BATCH_LIMIT`]
+    /// expired rows, promote at most that many stale-pending rows to `unknown`,
+    /// then evict at most that many oldest completed rows over the cap.
     pub async fn cleanup(&self, max_entries: usize) -> Result<(), StoreError> {
         let inner = self.inner()?;
         let _guard = inner.lock.lock().await;
         let mut tx = inner.pool.begin().await?;
-        delete_expired(&mut tx, now_unix()).await?;
-        evict_completed_over_cap(&mut tx, max_entries).await?;
+        sweep(&mut tx, now_unix(), max_entries).await?;
         tx.commit().await?;
         repair_permissions(&inner.path)?;
         Ok(())
@@ -369,9 +371,6 @@ impl IdempotencyStore {
         let expires = now.saturating_add(ttl_secs);
         let mut tx = inner.pool.begin().await?;
 
-        // Expiry is enforced on read as well as by the bounded sweep.
-        delete_expired(&mut tx, now).await?;
-
         if let Some(row) = fetch_record(&mut tx, scope).await? {
             let existing: String = row.get("fingerprint");
             let state: String = row.get("state");
@@ -389,17 +388,20 @@ impl IdempotencyStore {
                         return Ok(BeginOutcome::Replay(response));
                     }
                     STATE_UNKNOWN => {
+                        let status = row
+                            .get::<Option<i64>, _>("status")
+                            .and_then(|value| u16::try_from(value).ok());
                         tx.commit().await?;
-                        return Ok(BeginOutcome::Unknown);
+                        return Ok(BeginOutcome::Unknown(status));
                     }
                     STATE_PENDING => {
                         let created: i64 = row.get("created_unix");
                         if now.saturating_sub(created) >= PENDING_UNKNOWN_SECS {
                             // The handler outcome is unknown. Keep a durable
                             // marker so a retry cannot re-run the mutation.
-                            set_unknown(&mut tx, scope).await?;
+                            set_unknown(&mut tx, scope, None).await?;
                             tx.commit().await?;
-                            return Ok(BeginOutcome::Unknown);
+                            return Ok(BeginOutcome::Unknown(None));
                         }
                         tx.commit().await?;
                         return Ok(BeginOutcome::InProgress);
@@ -407,15 +409,18 @@ impl IdempotencyStore {
                     _ => {
                         // An unrecognized state is treated as unknown rather
                         // than silently re-running the handler.
-                        set_unknown(&mut tx, scope).await?;
+                        set_unknown(&mut tx, scope, None).await?;
                         tx.commit().await?;
-                        return Ok(BeginOutcome::Unknown);
+                        return Ok(BeginOutcome::Unknown(None));
                     }
                 }
             }
         }
 
-        evict_completed_over_cap(&mut tx, max_entries).await?;
+        // No record (or it just expired). Run one bounded sweep so expired
+        // rows and the completed-row cap are enforced without an unbounded
+        // delete on the request path.
+        sweep(&mut tx, now, max_entries).await?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_keys")
             .fetch_one(&mut *tx)
             .await?;
@@ -452,10 +457,6 @@ impl IdempotencyStore {
     ) -> Result<(), StoreError> {
         let inner = self.inner()?;
         let _guard = inner.lock.lock().await;
-        #[cfg(test)]
-        if inner.fail_complete.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::Injected);
-        }
         let headers_json = serde_json::to_string(headers).map_err(|_| StoreError::Unavailable)?;
         let body = if headers.response_too_large {
             None
@@ -486,28 +487,30 @@ impl IdempotencyStore {
         Ok(())
     }
 
-    /// Durably records that a mutation ran but its response could not be
-    /// stored. Retries return `409 idempotency_unknown` instead of re-running.
+    /// Durably records that a mutation ran but its outcome cannot be proven.
+    /// Retries return `409 idempotency_unknown` instead of re-running. The
+    /// creation TTL is never extended: the existing `expires_unix` is kept.
     async fn mark_unknown(
         &self,
         scope: &Scope,
         fingerprint: &str,
         ttl_secs: i64,
+        status: Option<u16>,
     ) -> Result<(), StoreError> {
         let inner = self.inner()?;
         let _guard = inner.lock.lock().await;
         let now = now_unix();
         sqlx::query(
             "INSERT INTO idempotency_keys
-             (principal, method, path, idem_key, fingerprint, state, created_unix, expires_unix)
-             VALUES (?, ?, ?, ?, ?, 'unknown', ?, ?)
+             (principal, method, path, idem_key, fingerprint, state, status,
+              created_unix, expires_unix)
+             VALUES (?, ?, ?, ?, ?, 'unknown', ?, ?, ?)
              ON CONFLICT(principal, method, path, idem_key) DO UPDATE SET
                  state = 'unknown',
-                 status = NULL,
+                 status = excluded.status,
                  headers_json = NULL,
                  body = NULL,
-                 completed_unix = NULL,
-                 expires_unix = MAX(idempotency_keys.expires_unix, excluded.expires_unix)
+                 completed_unix = NULL
              WHERE idempotency_keys.state <> 'completed'",
         )
         .bind(&scope.principal)
@@ -515,38 +518,13 @@ impl IdempotencyStore {
         .bind(&scope.path)
         .bind(&scope.key)
         .bind(fingerprint)
+        .bind(status.map(i64::from))
         .bind(now)
         .bind(now.saturating_add(ttl_secs.max(1)))
         .execute(&inner.pool)
         .await?;
         repair_permissions(&inner.path).ok();
         Ok(())
-    }
-
-    /// Removes the pending marker after a handler failure that must remain
-    /// retryable (`5xx`/`429`).
-    async fn abandon(&self, scope: &Scope) -> Result<(), StoreError> {
-        let inner = self.inner()?;
-        let _guard = inner.lock.lock().await;
-        sqlx::query(
-            "DELETE FROM idempotency_keys
-             WHERE principal = ? AND method = ? AND path = ? AND idem_key = ?
-               AND state = 'pending'",
-        )
-        .bind(&scope.principal)
-        .bind(&scope.method)
-        .bind(&scope.path)
-        .bind(&scope.key)
-        .execute(&inner.pool)
-        .await?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn fail_next_complete(&self) {
-        if let Some(inner) = &self.inner {
-            inner.fail_complete.store(true, Ordering::SeqCst);
-        }
     }
 
     #[cfg(test)]
@@ -596,13 +574,15 @@ async fn delete_record(
 async fn set_unknown(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     scope: &Scope,
+    status: Option<u16>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE idempotency_keys
-         SET state = 'unknown', status = NULL, headers_json = NULL, body = NULL,
+         SET state = 'unknown', status = ?, headers_json = NULL, body = NULL,
              completed_unix = NULL
          WHERE principal = ? AND method = ? AND path = ? AND idem_key = ?",
     )
+    .bind(status.map(i64::from))
     .bind(&scope.principal)
     .bind(&scope.method)
     .bind(&scope.path)
@@ -612,45 +592,80 @@ async fn set_unknown(
     Ok(())
 }
 
-async fn delete_expired(
+/// One bounded maintenance pass. A single sweep promotes, deletes or evicts at
+/// most [`CLEANUP_BATCH_LIMIT`] rows in total so it cannot hold the SQLite write
+/// lock for an unbounded time.
+async fn sweep(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     now: i64,
-) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM idempotency_keys WHERE expires_unix <= ?")
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-    Ok(result.rows_affected())
+    max_entries: usize,
+) -> Result<(), sqlx::Error> {
+    let mut budget = CLEANUP_BATCH_LIMIT;
+    let deleted = delete_expired_bounded(tx, now, budget).await?;
+    budget = budget.saturating_sub(deleted);
+    if budget == 0 {
+        return Ok(());
+    }
+    let promoted =
+        promote_stale_pending_bounded(tx, now.saturating_sub(PENDING_UNKNOWN_SECS), now, budget)
+            .await?;
+    budget = budget.saturating_sub(promoted);
+    if budget == 0 {
+        return Ok(());
+    }
+    evict_completed_over_cap_bounded(tx, max_entries, budget).await?;
+    Ok(())
 }
 
-/// Evicts oldest completed rows (never `pending` or `unknown`) to make room at
-/// the cap.
-async fn evict_completed_over_cap(
+async fn delete_expired_bounded(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    max_entries: usize,
-) -> Result<u64, sqlx::Error> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_keys")
-        .fetch_one(&mut **tx)
-        .await?;
-    let max = i64::try_from(max_entries).unwrap_or(i64::MAX);
-    if count < max {
-        return Ok(0);
-    }
-    let excess = count.saturating_sub(max).saturating_add(1);
+    now: i64,
+    limit: usize,
+) -> Result<usize, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT principal, method, path, idem_key FROM idempotency_keys
-         WHERE state = 'completed'
-         ORDER BY created_unix ASC
+         WHERE expires_unix <= ?
+         ORDER BY expires_unix ASC
          LIMIT ?",
     )
-    .bind(excess)
+    .bind(now)
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(&mut **tx)
     .await?;
     let mut removed = 0;
     for row in rows {
+        removed += delete_key_row(tx, &row).await?;
+    }
+    Ok(removed)
+}
+
+/// Promotes stale `pending` rows to `unknown` without deleting them and
+/// without touching their creation TTL.
+async fn promote_stale_pending_bounded(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    cutoff: i64,
+    now: i64,
+    limit: usize,
+) -> Result<usize, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT principal, method, path, idem_key FROM idempotency_keys
+         WHERE state = 'pending' AND created_unix <= ? AND expires_unix > ?
+         ORDER BY created_unix ASC
+         LIMIT ?",
+    )
+    .bind(cutoff)
+    .bind(now)
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut promoted = 0;
+    for row in rows {
         let result = sqlx::query(
-            "DELETE FROM idempotency_keys
-             WHERE principal = ? AND method = ? AND path = ? AND idem_key = ?",
+            "UPDATE idempotency_keys
+             SET state = 'unknown', status = NULL, headers_json = NULL, body = NULL,
+                 completed_unix = NULL
+             WHERE principal = ? AND method = ? AND path = ? AND idem_key = ?
+               AND state = 'pending'",
         )
         .bind(row.get::<String, _>("principal"))
         .bind(row.get::<String, _>("method"))
@@ -658,9 +673,62 @@ async fn evict_completed_over_cap(
         .bind(row.get::<String, _>("idem_key"))
         .execute(&mut **tx)
         .await?;
-        removed += result.rows_affected();
+        promoted += usize::try_from(result.rows_affected()).unwrap_or(0);
+    }
+    Ok(promoted)
+}
+
+/// Evicts oldest completed rows (never `pending` or `unknown`) to make room at
+/// the cap. Bounded by `limit` rows per sweep.
+async fn evict_completed_over_cap_bounded(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    max_entries: usize,
+    limit: usize,
+) -> Result<usize, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_keys")
+        .fetch_one(&mut **tx)
+        .await?;
+    let max = i64::try_from(max_entries).unwrap_or(i64::MAX);
+    if count < max {
+        return Ok(0);
+    }
+    let excess = usize::try_from(count.saturating_sub(max).saturating_add(1))
+        .unwrap_or(usize::MAX)
+        .min(limit);
+    if excess == 0 {
+        return Ok(0);
+    }
+    let rows = sqlx::query(
+        "SELECT principal, method, path, idem_key FROM idempotency_keys
+         WHERE state = 'completed'
+         ORDER BY created_unix ASC
+         LIMIT ?",
+    )
+    .bind(i64::try_from(excess).unwrap_or(i64::MAX))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut removed = 0;
+    for row in rows {
+        removed += delete_key_row(tx, &row).await?;
     }
     Ok(removed)
+}
+
+async fn delete_key_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<usize, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM idempotency_keys
+         WHERE principal = ? AND method = ? AND path = ? AND idem_key = ?",
+    )
+    .bind(row.get::<String, _>("principal"))
+    .bind(row.get::<String, _>("method"))
+    .bind(row.get::<String, _>("path"))
+    .bind(row.get::<String, _>("idem_key"))
+    .execute(&mut **tx)
+    .await?;
+    Ok(usize::try_from(result.rows_affected()).unwrap_or(0))
 }
 
 fn decode_response(row: &sqlx::sqlite::SqliteRow) -> StoredResponse {
@@ -721,6 +789,19 @@ fn error_response(problem: ProblemDetails) -> Response {
     problem.into_response()
 }
 
+/// `Router::nest` rewrites the inner `Uri` to the suffix (`/rewrites`);
+/// `OriginalUri` keeps the client-visible `/api/v2/...` path used for the
+/// allowlist and the store scope. The fallback keeps a directly-mounted
+/// middleware (and unit tests) working; if the path is not the client-visible
+/// one, the allowlist lookup simply does not match and the header stays inert.
+fn canonical_request_path(request: &Request) -> String {
+    request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| request.uri().path(), |uri| uri.0.path())
+        .to_string()
+}
+
 /// Axum middleware implementing the keyed request lifecycle.
 ///
 /// Ordering: the global CSRF and HA read-only layers run first, then this
@@ -741,14 +822,7 @@ pub async fn idempotency_middleware(
     }
 
     let method = request.method().clone();
-    // `Router::nest` rewrites the inner `Uri` to the suffix (`/rewrites`);
-    // `OriginalUri` keeps the client-visible `/api/v2/...` path used for the
-    // allowlist and the store scope.
-    let path = request
-        .extensions()
-        .get::<OriginalUri>()
-        .map_or_else(|| request.uri().path(), |uri| uri.0.path())
-        .to_string();
+    let path = canonical_request_path(&request);
     let Some(entry) = allowlist_entry(&method, &path) else {
         return next.run(request).await;
     };
@@ -824,11 +898,9 @@ pub async fn idempotency_middleware(
             "idempotency_key_reused",
             "This Idempotency-Key was already used with a different request body. Use a new key for a different operation.",
         )),
-        Ok(BeginOutcome::Unknown) => error_response(idempotency_problem(
-            StatusCode::CONFLICT,
-            "idempotency_unknown",
-            "The outcome of the original request is unknown because its response could not be stored. The request is not re-executed; re-read the resource before retrying with a new key.",
-        )),
+        Ok(BeginOutcome::Unknown(original_status)) => {
+            error_response(unknown_problem(original_status))
+        }
         Ok(BeginOutcome::StoreFull) => {
             let mut problem = idempotency_problem(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -861,26 +933,29 @@ async fn finish_new(
     let (parts, body) = response.into_parts();
     let status = parts.status;
     let captured = to_bytes(body, MAX_RESPONSE_CAPTURE).await;
-    let (bytes, capture_failed) = match captured {
+    let (bytes, capture_failed, too_large) = match captured {
         Ok(bytes) => {
             let too_large = bytes.len() > MAX_BODY_BYTES;
-            (bytes, too_large)
+            (bytes, false, too_large)
         }
-        Err(_) => (axum::body::Bytes::new(), true),
+        // The response exceeded even the hard capture ceiling, so its body is
+        // no longer available; record the outcome as unknown rather than
+        // pretending it was stored.
+        Err(_) => (axum::body::Bytes::new(), true, true),
     };
 
-    // Transport-level failures stay retryable and are not replay results.
+    // Everything returned by `next.run` is a handler result. A 5xx or 429 may
+    // have applied part of the mutation, so it must never be treated as a
+    // retryable transport failure: record `unknown` and refuse a rerun.
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-        if let Err(error) = ctx.idempotency.abandon(scope).await {
-            tracing::warn!(error = %error, "Idempotency abandon failed");
-        }
-        return Response::from_parts(parts, Body::from(bytes));
+        tracing::warn!(
+            status = status.as_u16(),
+            "Idempotent handler returned an error; recording an unknown outcome"
+        );
+        return record_unknown(ctx, scope, fingerprint, ttl_secs, Some(status.as_u16())).await;
     }
 
-    let headers = safe_response_headers(
-        &parts.headers,
-        capture_failed || bytes.len() > MAX_BODY_BYTES,
-    );
+    let headers = safe_response_headers(&parts.headers, too_large);
     let stored = if capture_failed {
         Err(StoreError::Injected)
     } else {
@@ -889,25 +964,46 @@ async fn finish_new(
             .await
     };
     if let Err(error) = stored {
-        // The handler already ran. Persist a durable unknown marker so a retry
-        // cannot re-execute the mutation; if even that fails, the pending row
-        // is never reclaimed automatically (only transitioned to unknown).
-        if let Err(marker_error) = ctx
-            .idempotency
-            .mark_unknown(scope, fingerprint, ttl_secs)
-            .await
-        {
-            tracing::warn!(error = %marker_error, "Idempotency unknown marker failed");
-        }
         tracing::warn!(error = %error, "Idempotency completion failed");
-        return error_response(idempotency_problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "idempotency_store_unavailable",
-            "The request was executed but its idempotent response could not be stored. Re-read the resource before retrying.",
-        ));
+        return record_unknown(ctx, scope, fingerprint, ttl_secs, Some(status.as_u16())).await;
     }
 
     Response::from_parts(parts, Body::from(bytes))
+}
+
+fn unknown_problem(original_status: Option<u16>) -> ProblemDetails {
+    let detail = match original_status {
+        Some(status) => format!(
+            "The original request returned HTTP {status}, so its outcome cannot be proven. It was not re-executed under this Idempotency-Key and will not be; re-read the resource before retrying with a new key."
+        ),
+        None => "The outcome of the original request is unknown and cannot be proven. It was not re-executed under this Idempotency-Key and will not be; re-read the resource before retrying with a new key.".to_string(),
+    };
+    idempotency_problem(StatusCode::CONFLICT, "idempotency_unknown", detail)
+}
+
+/// Writes the durable `unknown` marker and returns the client-facing response.
+/// The handler already ran, so a marker write failure is the only case that
+/// escalates to `503`; a successful marker always returns `409 unknown`.
+async fn record_unknown(
+    ctx: &ServerContext,
+    scope: &Scope,
+    fingerprint: &str,
+    ttl_secs: i64,
+    original_status: Option<u16>,
+) -> Response {
+    if let Err(marker_error) = ctx
+        .idempotency
+        .mark_unknown(scope, fingerprint, ttl_secs, original_status)
+        .await
+    {
+        tracing::warn!(error = %marker_error, "Idempotency unknown marker failed");
+        return error_response(idempotency_problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "idempotency_store_unavailable",
+            "The request was executed but neither its idempotent response nor an unknown marker could be stored. Re-read the resource before retrying.",
+        ));
+    }
+    error_response(unknown_problem(original_status))
 }
 
 fn replay_response(stored: StoredResponse) -> Response {
@@ -1014,40 +1110,45 @@ fn add_error_responses(operation: &mut Value) {
     };
     responses.entry("400").or_insert_with(|| {
         problem_json(
-            "Invalid Idempotency-Key (empty, malformed, repeated or over-long).",
+            "Invalid Idempotency-Key (empty, malformed, repeated or over-long): urn:sito:api:invalid_idempotency_key.",
             None,
         )
     });
     responses.entry("413").or_insert_with(|| {
         problem_json(
-            "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created.",
+            "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
             None,
         )
     });
-    if let Some(existing) = responses.get_mut("409") {
-        let description = existing
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if let Some(description) = description
-            && !description.contains("Idempotency-Key")
-        {
-            existing["description"] = Value::String(format!(
-                "{description} With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable)."
-            ));
-        }
-    } else {
-        responses.insert(
-            "409".to_string(),
-            problem_json(
-                "Idempotency-Key conflict: reused with a different body, request still in progress, unknown original outcome, or replay body unavailable.",
-                Some(("Retry-After", "1 second for idempotency_in_progress")),
-            ),
-        );
+    let conflict = responses
+        .entry("409".to_string())
+        .or_insert_with(|| problem_json("Idempotency-Key conflict.", None));
+    let description = conflict
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !description.contains("urn:sito:api:idempotency_") {
+        conflict["description"] = Value::String(format!(
+            "{description} With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable)."
+        ));
+    }
+    let headers = conflict
+        .as_object_mut()
+        .expect("409 response")
+        .entry("headers")
+        .or_insert_with(|| json!({}));
+    if let Some(headers) = headers.as_object_mut() {
+        headers.entry("Retry-After").or_insert_with(|| {
+            json!({
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key.",
+                "schema": { "type": "integer" }
+            })
+        });
     }
     responses.entry("503").or_insert_with(|| {
         problem_json(
-            "The idempotency replay store is unavailable or full; the mutation was not re-executed.",
+            "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
             Some(("Retry-After", "5 seconds for idempotency_store_full")),
         )
     });
@@ -1104,7 +1205,7 @@ fn append_description(operation: &mut Value) {
     let Some(object) = operation.as_object_mut() else {
         return;
     };
-    let note = "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012).";
+    let note = "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.";
     match object
         .get("description")
         .and_then(Value::as_str)

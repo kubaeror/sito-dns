@@ -383,6 +383,37 @@ pub async fn run_server_with_lease(
         }
     };
 
+    // Periodic bounded idempotency cleanup (startup already ran one sweep):
+    // promote stale pending rows to unknown, delete expired rows and evict the
+    // oldest completed rows without ever evicting pending/unknown markers.
+    let idempotency_cleanup_store = idempotency.clone();
+    let idempotency_cleanup_config = config_arc.clone();
+    let mut idempotency_cleanup_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(sito_api::idempotency::CLEANUP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick; startup cleanup ran synchronously.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                res = idempotency_cleanup_shutdown.changed() => {
+                    if res.is_err() || *idempotency_cleanup_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let max_entries = idempotency_cleanup_config
+                        .load()
+                        .get_web_config()
+                        .idempotency_max_entries;
+                    if let Err(error) = idempotency_cleanup_store.cleanup(max_entries).await {
+                        tracing::warn!(error = %error, "Idempotency periodic cleanup failed");
+                    }
+                }
+            }
+        }
+    });
+
     let server_ctx = sito_api::ServerContext {
         config: config_arc.clone(),
         runtime: runtime.clone(),

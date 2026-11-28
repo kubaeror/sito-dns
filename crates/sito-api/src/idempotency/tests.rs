@@ -4,10 +4,16 @@ use crate::openapi::ApiDoc;
 use axum::Router;
 use axum::body::to_bytes;
 use axum::http::{HeaderMap, Request, header};
+use axum::routing::post;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 use utoipa::OpenApi;
 
 const REWRITE_BODY: &str = r#"{"domain":"printer.lan","record_type":"A","answer":"10.0.0.1"}"#;
+const CONFIG_V2_BASE: &str = "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\n";
+const CONFIG_V2_CHANGED: &str = "config_version = 2\n[upstream]\nservers = [\"9.9.9.9\"]\n";
 
 async fn token(ctx: &ServerContext, role: Role) -> String {
     ctx.auth_mgr
@@ -18,14 +24,13 @@ async fn token(ctx: &ServerContext, role: Role) -> String {
         .token
 }
 
-async fn send(
-    app: &Router,
+fn keyed_request(
     method: Method,
     path: &str,
     token: Option<&str>,
     key: Option<&str>,
     body: Option<&str>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
+) -> Request<Body> {
     let mut builder = Request::builder().method(method).uri(path);
     if let Some(token) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -36,9 +41,20 @@ async fn send(
     if body.is_some() {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }
-    let request = builder
+    builder
         .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
-        .expect("request");
+        .expect("request")
+}
+
+async fn send(
+    app: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    key: Option<&str>,
+    body: Option<&str>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let request = keyed_request(method, path, token, key, body);
     let response = app.clone().oneshot(request).await.expect("response");
     let status = response.status();
     let headers = response.headers().clone();
@@ -51,6 +67,80 @@ async fn send(
 
 fn json(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("JSON body")
+}
+
+fn replayed(headers: &HeaderMap) -> bool {
+    headers.get(REPLAYED_HEADER).and_then(|v| v.to_str().ok()) == Some("true")
+}
+
+/// Installs a real SQLite abort trigger. The next `complete`/`mark_unknown`
+/// state transition fails inside SQLite rather than through a test-only flag
+/// checked before the statement, matching a genuine store write failure.
+async fn fail_state_writes(store: &IdempotencyStore, state: &'static str) {
+    let sql = match state {
+        "completed" => {
+            "CREATE TRIGGER abort_completed_write
+             BEFORE UPDATE ON idempotency_keys
+             WHEN NEW.state = 'completed'
+             BEGIN SELECT RAISE(ABORT, 'injected completed failure'); END"
+        }
+        "unknown" => {
+            "CREATE TRIGGER abort_unknown_write
+             BEFORE UPDATE ON idempotency_keys
+             WHEN NEW.state = 'unknown'
+             BEGIN SELECT RAISE(ABORT, 'injected unknown failure'); END"
+        }
+        _ => panic!("unsupported state {state}"),
+    };
+    sqlx::query(sql)
+        .execute(&store.inner.as_ref().expect("store").pool)
+        .await
+        .expect("install abort trigger");
+}
+
+async fn handler_500(State(counter): State<Arc<AtomicUsize>>) -> Response {
+    counter.fetch_add(1, Ordering::SeqCst);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(json!({"message": "handler failed after a side effect"})),
+    )
+        .into_response()
+}
+
+#[derive(Clone)]
+struct SlowState {
+    count: Arc<AtomicUsize>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+async fn slow_handler(State(state): State<SlowState>) -> Response {
+    state.started.notify_one();
+    state.release.notified().await;
+    state.count.fetch_add(1, Ordering::SeqCst);
+    (StatusCode::CREATED, axum::Json(json!({"created": true}))).into_response()
+}
+
+fn idempotent_test_router(ctx: &ServerContext, inner: Router) -> Router {
+    Router::new().nest(
+        "/api/v2",
+        inner.layer(axum::middleware::from_fn_with_state(
+            ctx.clone(),
+            idempotency_middleware,
+        )),
+    )
+}
+
+async fn setup_admin() -> (std::path::PathBuf, ServerContext, String) {
+    let dir = crate::test_support::temp_dir("sito_idem_router");
+    let ctx = crate::test_support::mock_context(&dir).await;
+    ctx.auth_mgr
+        .update_user_password("admin", "not-the-default-password")
+        .await;
+    ctx.auth_mgr.mark_setup_complete();
+    ctx.auth_mgr.consume_setup_token();
+    let admin = token(&ctx, Role::Admin).await;
+    (dir, ctx, admin)
 }
 
 async fn rewrite_count(app: &Router, token: &str) -> usize {
@@ -78,6 +168,26 @@ fn store_scope(key: &str) -> Scope {
 
 fn temp_dir(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}_{}", rand::random::<u64>()))
+}
+
+#[test]
+fn test_canonical_request_path_prefers_original_uri() {
+    let mut nested = Request::builder()
+        .uri("/rewrites")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(canonical_request_path(&nested), "/rewrites");
+    nested
+        .extensions_mut()
+        .insert(OriginalUri(axum::http::Uri::from_static(
+            "/api/v2/rewrites",
+        )));
+    assert_eq!(canonical_request_path(&nested), "/api/v2/rewrites");
+    assert_eq!(
+        allowlist_entry(&Method::POST, &canonical_request_path(&nested))
+            .map(|entry| entry.template),
+        Some("/api/v2/rewrites")
+    );
 }
 
 #[test]
@@ -280,15 +390,163 @@ async fn test_store_pending_becomes_unknown_and_never_reclaims() {
     for _ in 0..2 {
         assert!(matches!(
             store.begin(&scope, "fp", 3600, 100).await.unwrap(),
-            BeginOutcome::Unknown
+            BeginOutcome::Unknown(None)
         ));
     }
     // The unknown marker survives cleanup while it is inside its TTL.
     store.cleanup(100).await.unwrap();
     assert!(matches!(
         store.begin(&scope, "fp", 3600, 100).await.unwrap(),
-        BeginOutcome::Unknown
+        BeginOutcome::Unknown(None)
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_cleanup_promotes_stale_pending_without_extending_ttl() {
+    let dir = temp_dir("sito_idem_promote_pending");
+    let store = IdempotencyStore::open(dir.join("idempotency.db"))
+        .await
+        .unwrap();
+    let scope = store_scope("key-stale-pending");
+    assert!(matches!(
+        store.begin(&scope, "fp", 3600, 100).await.unwrap(),
+        BeginOutcome::New
+    ));
+    sqlx::query("UPDATE idempotency_keys SET created_unix = created_unix - 120")
+        .execute(&store.inner.as_ref().unwrap().pool)
+        .await
+        .unwrap();
+    let expires_before: i64 =
+        sqlx::query_scalar("SELECT expires_unix FROM idempotency_keys WHERE idem_key = ?")
+            .bind(&scope.key)
+            .fetch_one(&store.inner.as_ref().unwrap().pool)
+            .await
+            .unwrap();
+
+    store.cleanup(100).await.unwrap();
+    let (state, status, expires_after): (String, Option<i64>, i64) = sqlx::query_as(
+        "SELECT state, status, expires_unix FROM idempotency_keys WHERE idem_key = ?",
+    )
+    .bind(&scope.key)
+    .fetch_one(&store.inner.as_ref().unwrap().pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "unknown");
+    assert_eq!(status, None);
+    assert_eq!(
+        expires_after, expires_before,
+        "promotion must not extend the creation TTL"
+    );
+    assert!(matches!(
+        store.begin(&scope, "fp", 3600, 100).await.unwrap(),
+        BeginOutcome::Unknown(None)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_cleanup_is_bounded_to_one_thousand_rows_per_sweep() {
+    let dir = temp_dir("sito_idem_bounded_sweep");
+    let store = IdempotencyStore::open(dir.join("idempotency.db"))
+        .await
+        .unwrap();
+    let pool = &store.inner.as_ref().unwrap().pool;
+    let mut tx = pool.begin().await.unwrap();
+    for index in 0..=CLEANUP_BATCH_LIMIT {
+        sqlx::query(
+            "INSERT INTO idempotency_keys
+             (principal, method, path, idem_key, fingerprint, state, created_unix, expires_unix)
+             VALUES ('user:test', 'POST', '/api/v2/rewrites', ?, 'fp', 'completed', 0, 0)",
+        )
+        .bind(format!("key-expired-{index}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        store.count().await,
+        i64::try_from(CLEANUP_BATCH_LIMIT).unwrap() + 1
+    );
+
+    store.cleanup(100_000).await.unwrap();
+    assert_eq!(
+        store.count().await,
+        1,
+        "one sweep must delete at most {CLEANUP_BATCH_LIMIT} rows"
+    );
+    store.cleanup(100_000).await.unwrap();
+    assert_eq!(store.count().await, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_store_full_never_evicts_unknown_markers() {
+    let dir = temp_dir("sito_idem_store_full_unknown");
+    let store = IdempotencyStore::open(dir.join("idempotency.db"))
+        .await
+        .unwrap();
+    for index in 0..2 {
+        let scope = store_scope(&format!("key-unknown-{index}"));
+        store
+            .mark_unknown(&scope, "fp", 3600, Some(500))
+            .await
+            .unwrap();
+    }
+    store.cleanup(2).await.unwrap();
+    assert_eq!(store.count().await, 2, "unknown rows are not evicted");
+    assert!(matches!(
+        store
+            .begin(&store_scope("key-new-at-cap"), "fp", 3600, 2)
+            .await
+            .unwrap(),
+        BeginOutcome::StoreFull
+    ));
+    let unknown: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_keys WHERE state = 'unknown'")
+            .fetch_one(&store.inner.as_ref().unwrap().pool)
+            .await
+            .unwrap();
+    assert_eq!(unknown, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_mark_unknown_does_not_extend_creation_ttl() {
+    let dir = temp_dir("sito_idem_unknown_ttl");
+    let store = IdempotencyStore::open(dir.join("idempotency.db"))
+        .await
+        .unwrap();
+    let scope = store_scope("key-unknown-ttl");
+    assert!(matches!(
+        store.begin(&scope, "fp", 3600, 100).await.unwrap(),
+        BeginOutcome::New
+    ));
+    sqlx::query(
+        "UPDATE idempotency_keys
+         SET created_unix = created_unix - 100, expires_unix = expires_unix - 100",
+    )
+    .execute(&store.inner.as_ref().unwrap().pool)
+    .await
+    .unwrap();
+    let expires_before: i64 =
+        sqlx::query_scalar("SELECT expires_unix FROM idempotency_keys WHERE idem_key = ?")
+            .bind(&scope.key)
+            .fetch_one(&store.inner.as_ref().unwrap().pool)
+            .await
+            .unwrap();
+    store
+        .mark_unknown(&scope, "fp", 3600, Some(500))
+        .await
+        .unwrap();
+    let expires_after: i64 =
+        sqlx::query_scalar("SELECT expires_unix FROM idempotency_keys WHERE idem_key = ?")
+            .bind(&scope.key)
+            .fetch_one(&store.inner.as_ref().unwrap().pool)
+            .await
+            .unwrap();
+    assert_eq!(expires_after, expires_before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -677,7 +935,7 @@ async fn test_auth_rbac_and_csrf_run_before_the_store() {
 }
 
 #[tokio::test]
-async fn test_completion_failure_leaves_unknown_and_never_reexecutes() {
+async fn test_completion_failure_returns_unknown_and_never_reexecutes() {
     let dir = crate::test_support::temp_dir("sito_idem_commit_fail");
     let ctx = crate::test_support::mock_context(&dir).await;
     ctx.auth_mgr
@@ -689,8 +947,9 @@ async fn test_completion_failure_leaves_unknown_and_never_reexecutes() {
     let app = crate::create_router(ctx.clone());
     let key = "key-commit-fail";
 
-    ctx.idempotency.fail_next_complete();
-    let (status, _, _) = send(
+    // Real SQLite write failure: the completed state transition aborts.
+    fail_state_writes(&ctx.idempotency, "completed").await;
+    let (status, _, body) = send(
         &app,
         Method::POST,
         "/api/v2/rewrites",
@@ -699,7 +958,14 @@ async fn test_completion_failure_leaves_unknown_and_never_reexecutes() {
         Some(REWRITE_BODY),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json(&body)["type"], "urn:sito:api:idempotency_unknown");
+    assert!(
+        json(&body)["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("201")),
+        "unknown conflict must carry the known original status: {body:?}"
+    );
     assert_eq!(
         rewrite_count(&app, &admin).await,
         1,
@@ -723,6 +989,210 @@ async fn test_completion_failure_leaves_unknown_and_never_reexecutes() {
         rewrite_count(&app, &admin).await,
         1,
         "an unknown marker must not let a retry re-run the mutation"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_completion_and_unknown_marker_failure_returns_503() {
+    let dir = crate::test_support::temp_dir("sito_idem_marker_fail");
+    let ctx = crate::test_support::mock_context(&dir).await;
+    ctx.auth_mgr
+        .update_user_password("admin", "not-the-default-password")
+        .await;
+    ctx.auth_mgr.mark_setup_complete();
+    ctx.auth_mgr.consume_setup_token();
+    let admin = token(&ctx, Role::Admin).await;
+    let app = crate::create_router(ctx.clone());
+    let key = "key-marker-fail";
+
+    fail_state_writes(&ctx.idempotency, "completed").await;
+    fail_state_writes(&ctx.idempotency, "unknown").await;
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json(&body)["type"],
+        "urn:sito:api:idempotency_store_unavailable"
+    );
+    assert_eq!(rewrite_count(&app, &admin).await, 1);
+
+    // The pending row is not deleted. Until it is promoted, a retry is refused
+    // as in-progress rather than executing the mutation again.
+    let (status, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rewrite_count(&app, &admin).await, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_handler_500_after_side_effect_is_unknown_and_never_reexecutes() {
+    let (dir, ctx, admin) = setup_admin().await;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let inner = Router::new()
+        .route("/rewrites", post(handler_500))
+        .with_state(counter.clone());
+    let app = idempotent_test_router(&ctx, inner);
+    let key = "key-handler-500";
+
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json(&body)["type"], "urn:sito:api:idempotency_unknown");
+    assert!(
+        json(&body)["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("500")),
+        "unknown conflict must carry the handler 5xx status: {body:?}"
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    let row: (String, Option<i64>) =
+        sqlx::query_as("SELECT state, status FROM idempotency_keys WHERE idem_key = ?")
+            .bind(key)
+            .fetch_one(&ctx.idempotency.inner.as_ref().unwrap().pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("unknown".to_string(), Some(500)));
+
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json(&body)["type"], "urn:sito:api:idempotency_unknown");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "a handler 5xx must never be retried with the same key"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_handler_500_with_unknown_write_failure_returns_503_and_keeps_pending() {
+    let (dir, ctx, admin) = setup_admin().await;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let inner = Router::new()
+        .route("/rewrites", post(handler_500))
+        .with_state(counter.clone());
+    let app = idempotent_test_router(&ctx, inner);
+    let key = "key-handler-500-marker-fail";
+
+    fail_state_writes(&ctx.idempotency, "unknown").await;
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json(&body)["type"],
+        "urn:sito:api:idempotency_store_unavailable"
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    let state: String = sqlx::query_scalar("SELECT state FROM idempotency_keys WHERE idem_key = ?")
+        .bind(key)
+        .fetch_one(&ctx.idempotency.inner.as_ref().unwrap().pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "pending", "the pending row must never be deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_http_parallel_duplicate_one_execution_and_one_in_progress() {
+    let (dir, ctx, admin) = setup_admin().await;
+    let state = SlowState {
+        count: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let inner = Router::new()
+        .route("/rewrites", post(slow_handler))
+        .with_state(state.clone());
+    let app = idempotent_test_router(&ctx, inner);
+    let key = "key-http-parallel";
+    let admin_for_first = admin.clone();
+
+    let first_app = app.clone();
+    let first = tokio::spawn(async move {
+        first_app
+            .oneshot(keyed_request(
+                Method::POST,
+                "/api/v2/rewrites",
+                Some(&admin_for_first),
+                Some(key),
+                Some(REWRITE_BODY),
+            ))
+            .await
+            .unwrap()
+    });
+    state.started.notified().await;
+
+    let (second_status, second_headers, second_body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(second_status, StatusCode::CONFLICT);
+    assert_eq!(
+        json(&second_body)["type"],
+        "urn:sito:api:idempotency_in_progress"
+    );
+    assert_eq!(
+        second_headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    state.release.notify_one();
+    let first_response = first.await.unwrap();
+    assert_eq!(first_response.status(), StatusCode::CREATED);
+    let first_body = to_bytes(first_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(json(&first_body)["created"], true);
+    assert_eq!(
+        state.count.load(Ordering::SeqCst),
+        1,
+        "only one HTTP request may execute the handler"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -804,6 +1274,245 @@ async fn test_credential_bearing_upstream_test_is_never_persisted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn test_put_config_replay_does_not_apply_again() {
+    let (dir, ctx, admin) = setup_admin().await;
+    tokio::fs::write(&ctx.config_path, CONFIG_V2_BASE)
+        .await
+        .unwrap();
+    ctx.set_config(sito_core::config::Config::from_toml_str(CONFIG_V2_BASE).unwrap());
+    let app = crate::create_router(ctx.clone());
+    let key = "key-config-replay";
+    let body = json!({"config_toml": CONFIG_V2_CHANGED}).to_string();
+
+    let (status, _, first_body) = send(
+        &app,
+        Method::PUT,
+        "/api/v2/config",
+        Some(&admin),
+        Some(key),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let persisted = tokio::fs::read_to_string(&ctx.config_path).await.unwrap();
+    assert!(
+        persisted.contains("servers = [\"9.9.9.9\"]"),
+        "the first request must persist the changed config: {persisted}"
+    );
+    assert_eq!(ctx.config.load().upstream.servers, vec!["9.9.9.9"]);
+
+    // Poison the on-disk file. A replayed request must not re-run the handler,
+    // which would rewrite the changed configuration over this sentinel.
+    tokio::fs::write(&ctx.config_path, CONFIG_V2_BASE)
+        .await
+        .unwrap();
+    let (status, headers, second_body) = send(
+        &app,
+        Method::PUT,
+        "/api/v2/config",
+        Some(&admin),
+        Some(key),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(replayed(&headers));
+    assert_eq!(second_body, first_body);
+    assert_eq!(
+        tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+        CONFIG_V2_BASE,
+        "a replay must not execute the config apply again"
+    );
+    assert_eq!(ctx.config.load().upstream.servers, vec!["9.9.9.9"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_client_group_create_and_update_replay_without_side_effects() {
+    let (dir, ctx, admin) = setup_admin().await;
+    let app = crate::create_router(ctx.clone());
+    let create_key = "key-group-create";
+    let create_body = json!({
+        "name": "idem-group",
+        "description": "first",
+        "filtering_enabled": true,
+        "parental_control": false,
+        "safe_search": false,
+        "blocked_services": [],
+        "parental_categories": []
+    })
+    .to_string();
+
+    let (status, _, first_body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/clients/groups",
+        Some(&admin),
+        Some(create_key),
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, headers, second_body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/clients/groups",
+        Some(&admin),
+        Some(create_key),
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(replayed(&headers));
+    assert_eq!(second_body, first_body);
+    // A real second create would now be a 409 "already exists".
+    let (status, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/v2/clients/groups",
+        Some(&admin),
+        Some("key-group-create-2"),
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let update_key = "key-group-update";
+    let update_body = json!({"description": "updated"}).to_string();
+    let (status, _, first_update) = send(
+        &app,
+        Method::PUT,
+        "/api/v2/clients/groups/idem-group",
+        Some(&admin),
+        Some(update_key),
+        Some(&update_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, second_update) = send(
+        &app,
+        Method::PUT,
+        "/api/v2/clients/groups/idem-group",
+        Some(&admin),
+        Some(update_key),
+        Some(&update_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(replayed(&headers));
+    assert_eq!(second_update, first_update);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_delete_rewrite_replay_does_not_return_not_found() {
+    let (dir, ctx, admin) = setup_admin().await;
+    let app = crate::create_router(ctx.clone());
+    let (status, _, created) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        None,
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = json(&created)["id"].as_str().expect("id").to_string();
+    let path = format!("/api/v2/rewrites/{id}");
+    let key = "key-delete-replay";
+
+    let (status, _, first_body) =
+        send(&app, Method::DELETE, &path, Some(&admin), Some(key), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rewrite_count(&app, &admin).await, 0);
+
+    let (status, headers, second_body) =
+        send(&app, Method::DELETE, &path, Some(&admin), Some(key), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a replay must not execute the delete again and return 404"
+    );
+    assert!(replayed(&headers));
+    assert_eq!(second_body, first_body);
+    assert_eq!(rewrite_count(&app, &admin).await, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_allowlist_is_exact() {
+    let actual: Vec<(&str, &str)> = ALLOWLIST
+        .iter()
+        .map(|entry| (entry.method, entry.template))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("PUT", "/api/v2/config"),
+            ("POST", "/api/v2/rewrites"),
+            ("PUT", "/api/v2/rewrites/{id}"),
+            ("DELETE", "/api/v2/rewrites/{id}"),
+            ("POST", "/api/v2/clients/groups"),
+            ("PUT", "/api/v2/clients/groups/{name}"),
+        ]
+    );
+    assert_eq!(ALLOWLIST.len(), 6);
+}
+
+#[tokio::test]
+async fn test_large_completed_response_replays_as_unavailable() {
+    let (dir, ctx, admin) = setup_admin().await;
+    let inner = Router::new().route(
+        "/rewrites",
+        post(|| async { (StatusCode::OK, "x".repeat(MAX_BODY_BYTES + 1)).into_response() }),
+    );
+    let app = idempotent_test_router(&ctx, inner);
+    let key = "key-large-response";
+
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "first response body: {}",
+        String::from_utf8_lossy(&body[..body.len().min(512)])
+    );
+    assert_eq!(body.len(), MAX_BODY_BYTES + 1);
+    let (state, stored_body): (String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT state, body FROM idempotency_keys WHERE idem_key = ?")
+            .bind(key)
+            .fetch_one(&ctx.idempotency.inner.as_ref().unwrap().pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "completed");
+    assert_eq!(stored_body, None, "over-cap bodies are never stored");
+
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        json(&body)["type"],
+        "urn:sito:api:idempotency_replay_unavailable"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_openapi_documents_idempotency_only_on_the_allowlist() {
     let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
@@ -831,6 +1540,12 @@ fn test_openapi_documents_idempotency_only_on_the_allowlist() {
                 entry.template
             );
         }
+        assert!(
+            operation["responses"]["409"]["headers"]["Retry-After"].is_object(),
+            "{} {} must document Retry-After on every allowlisted 409",
+            entry.method,
+            entry.template
+        );
         let success = operation["responses"]
             .as_object()
             .unwrap()
