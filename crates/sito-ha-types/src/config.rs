@@ -212,6 +212,20 @@ pub struct PromotionConfig {
     #[serde(default)]
     pub candidate: bool,
 
+    /// Stable `node_id` of the designated candidate, required on the master
+    /// when automatic public distribution is enabled. It authorizes exactly one
+    /// recipient; any other capable peer is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_node_id: Option<String>,
+
+    /// BLAKE3 fingerprint of the candidate's authenticated TLS client
+    /// certificate (DER), required when automatic distribution is enabled.
+    /// The master binds the requested `node_id` to the authenticated session's
+    /// certificate fingerprint, so a peer cannot impersonate the candidate by
+    /// claiming its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_fingerprint: Option<String>,
+
     /// Stable cluster identifier shared with the witness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<String>,
@@ -224,9 +238,9 @@ pub struct PromotionConfig {
     #[serde(default = "default_promotion_backend")]
     pub backend: String,
 
-    /// Reserved distributed-state mode for a promoted node. One of `"manual"`,
-    /// `"public_artifacts"` or `"encrypted_key"`; default `"manual"`. Validated
-    /// always, like `backend`, but inert in 2.0 (no distribution behavior).
+    /// Automatic public state/certificate distribution mode. One of `"manual"`
+    /// (default), `"public_artifacts"` (phase 1) or `"encrypted_key"` (phase 1
+    /// plus the reserved phase-2 envelope). Validated always, like `backend`.
     #[serde(default = "default_state_distribution")]
     pub state_distribution: String,
 
@@ -261,6 +275,8 @@ impl Default for PromotionConfig {
         Self {
             enabled: false,
             candidate: false,
+            candidate_node_id: None,
+            candidate_fingerprint: None,
             cluster_id: None,
             node_id: None,
             backend: default_promotion_backend(),
@@ -312,6 +328,20 @@ impl PromotionConfig {
             });
         }
 
+        if let Some(candidate_node_id) = self.candidate_node_id.as_deref() {
+            validate_identifier("ha.promotion.candidate_node_id", candidate_node_id)?;
+        }
+        if let Some(candidate_fingerprint) = self.candidate_fingerprint.as_deref() {
+            crate::hash::normalize_blake3_hash(candidate_fingerprint).map_err(|error| {
+                HaError::Validation {
+                    field: "ha.promotion.candidate_fingerprint".to_string(),
+                    reason: format!(
+                        "must be blake3:<64 hex> (the candidate's DER client certificate): {error}"
+                    ),
+                }
+            })?;
+        }
+
         if !self.enabled {
             return Ok(());
         }
@@ -338,6 +368,44 @@ impl PromotionConfig {
             reason: "node_id is required when ha.promotion.enabled = true".to_string(),
         })?;
         validate_identifier("ha.promotion.node_id", node_id)?;
+
+        let distribution_enabled = self.state_distribution != "manual";
+        if distribution_enabled {
+            self.candidate_fingerprint.as_deref().ok_or_else(|| {
+                HaError::Validation {
+                    field: "ha.promotion.candidate_fingerprint".to_string(),
+                    reason: "candidate_fingerprint is required on every node when ha.promotion.state_distribution is not \"manual\"; it binds the candidate node_id to the authenticated TLS session".to_string(),
+                }
+            })?;
+            match role {
+                "master" => {
+                    let candidate_node_id = self.candidate_node_id.as_deref().ok_or_else(|| {
+                        HaError::Validation {
+                            field: "ha.promotion.candidate_node_id".to_string(),
+                            reason: "candidate_node_id is required on a master when ha.promotion.state_distribution is not \"manual\"; it authorizes exactly one recipient".to_string(),
+                        }
+                    })?;
+                    validate_identifier("ha.promotion.candidate_node_id", candidate_node_id)?;
+                }
+                "slave" => {
+                    let candidate_node_id = self.candidate_node_id.as_deref().ok_or_else(|| {
+                        HaError::Validation {
+                            field: "ha.promotion.candidate_node_id".to_string(),
+                            reason: "candidate_node_id is required on every node when ha.promotion.state_distribution is not \"manual\"; on the candidate it must equal node_id".to_string(),
+                        }
+                    })?;
+                    if self.candidate && candidate_node_id != node_id {
+                        return Err(HaError::Validation {
+                            field: "ha.promotion.candidate_node_id".to_string(),
+                            reason: format!(
+                                "candidate_node_id '{candidate_node_id}' must equal this candidate's node_id '{node_id}'"
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
 
         if !(5..=300).contains(&self.lease_ttl_secs) {
             return Err(HaError::Validation {
@@ -1203,6 +1271,7 @@ pinned_slave_fingerprints = ["blake3:11223344"]
         let promotion = &cfg.promotion;
         assert!(!promotion.enabled);
         assert!(!promotion.candidate);
+        assert_eq!(promotion.candidate_node_id, None);
         assert_eq!(promotion.cluster_id, None);
         assert_eq!(promotion.node_id, None);
         assert_eq!(promotion.backend, "witness");
@@ -1236,6 +1305,8 @@ pinned_slave_fingerprints = ["blake3:11223344"]
             r#"
 enabled = true
 candidate = true
+candidate_node_id = "sito-node-a"
+candidate_fingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 cluster_id = "home-dns"
 node_id = "sito-node-a"
 backend = "witness"
@@ -1261,6 +1332,39 @@ token_file = "/etc/sito/witness.token"
             Some("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
         );
         parsed.validate("slave", 15).unwrap();
+    }
+
+    #[test]
+    fn automatic_distribution_requires_a_master_side_candidate_identity() {
+        let mut cfg = valid_promotion();
+        cfg.state_distribution = "public_artifacts".to_string();
+        cfg.candidate_fingerprint = Some("ab".repeat(32));
+        // Every node must name the authorized candidate; on the candidate it
+        // must equal its own node_id.
+        let error = cfg.validate("slave", 15).unwrap_err();
+        assert!(error.to_string().contains("candidate_node_id"), "{error}");
+        cfg.candidate_node_id = Some("sito-node-a".to_string());
+        cfg.validate("slave", 15).unwrap();
+
+        cfg.candidate = false;
+        cfg.candidate_node_id = None;
+        let error = cfg.validate("master", 15).unwrap_err();
+        assert!(error.to_string().contains("candidate_node_id"), "{error}");
+        cfg.candidate_node_id = Some("sito-node-b".to_string());
+        cfg.candidate_fingerprint = Some("ab".repeat(32));
+        cfg.validate("master", 15).unwrap();
+
+        // On the candidate, an explicit id must match its own node_id.
+        cfg.candidate = true;
+        cfg.node_id = Some("sito-node-a".to_string());
+        cfg.candidate_node_id = Some("sito-node-b".to_string());
+        let error = cfg.validate("slave", 15).unwrap_err();
+        assert!(error.to_string().contains("must equal"), "{error}");
+
+        // A non-candidate slave may name the actual candidate while its own
+        // node_id stays different.
+        cfg.candidate = false;
+        cfg.validate("slave", 15).unwrap();
     }
 
     #[test]

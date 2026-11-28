@@ -82,6 +82,41 @@ impl MasterCoordinator {
                 self.process_hello(slave_instance, connection_id);
                 true
             }
+            HaMessage::StateDistributionRequest {
+                node_id,
+                have_term,
+                have_version,
+                ..
+            } => self.process_distribution_request(
+                slave_instance,
+                connection_id,
+                &node_id,
+                have_term,
+                have_version,
+            ),
+            HaMessage::StateDistributionAck {
+                distribution_id,
+                applied,
+                pending,
+                reason,
+            } => {
+                if applied || pending {
+                    info!(
+                        instance = %slave_instance,
+                        distribution_id = %distribution_id,
+                        pending,
+                        "ha.state_distribution.acknowledged: candidate verified the public distribution"
+                    );
+                } else {
+                    warn!(
+                        instance = %slave_instance,
+                        distribution_id = %distribution_id,
+                        reason = ?reason,
+                        "ha.state_distribution.rejected: candidate refused the public distribution"
+                    );
+                }
+                true
+            }
             _ => true,
         }
     }

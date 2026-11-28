@@ -39,6 +39,8 @@ pub struct SlaveStatusTracker {
     dns_ready_signaled: Arc<std::sync::atomic::AtomicBool>,
     /// Last received master frame (liveness only, never a safety input).
     last_master_frame: Arc<Mutex<Option<std::time::Instant>>>,
+    /// Phase-1 automatic public state/certificate distribution, if enabled.
+    distribution: Arc<Mutex<Option<Arc<crate::distribution::SlaveDistribution>>>>,
 }
 
 impl SlaveStatusTracker {
@@ -58,7 +60,24 @@ impl SlaveStatusTracker {
             dns_starter: Arc::new(Mutex::new(None)),
             dns_ready_signaled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_master_frame: Arc::new(Mutex::new(None)),
+            distribution: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Attaches the phase-1 distribution runtime.
+    #[must_use]
+    pub fn with_distribution(
+        self,
+        distribution: Arc<crate::distribution::SlaveDistribution>,
+    ) -> Self {
+        *sito_core::sync::lock_or_recover(&self.distribution) = Some(distribution);
+        self
+    }
+
+    /// Returns the attached phase-1 distribution runtime, if enabled.
+    #[must_use]
+    pub fn distribution(&self) -> Option<Arc<crate::distribution::SlaveDistribution>> {
+        sito_core::sync::lock_or_recover(&self.distribution).clone()
     }
 
     /// Restores the applied-version watermark from `path` and enables

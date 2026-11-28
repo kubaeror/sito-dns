@@ -5,6 +5,10 @@ use std::collections::HashMap;
 
 use crate::error::HaError;
 
+pub use crate::distribution::{
+    CAPABILITY_STATE_DISTRIBUTION, StateDistributionManifest, StateDistributionPayload,
+};
+
 /// Current HA wire/state protocol version.
 ///
 /// Version 2 is intentionally incompatible with v1: peers must negotiate it in
@@ -169,6 +173,46 @@ pub enum HaMessage {
     /// Heartbeat response to ping.
     #[serde(rename = "pong")]
     Pong { ts: u64 },
+
+    /// Candidate requests the current public state/certificate distribution.
+    ///
+    /// Additive and optional (ADR-0010 update): a peer that does not advertise
+    /// [`CAPABILITY_STATE_DISTRIBUTION`] never sends or answers this frame.
+    #[serde(rename = "state_distribution_request")]
+    StateDistributionRequest {
+        /// Requesting node's stable `ha.promotion.node_id`.
+        node_id: String,
+        /// Term of the requester's applied/published baseline.
+        have_term: u64,
+        /// Version of the requester's applied/published baseline.
+        have_version: u64,
+        /// Last accepted distribution id, if any (idempotent catch-up).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distribution_id: Option<String>,
+    },
+
+    /// Master sends a signed public state/certificate distribution.
+    #[serde(rename = "state_distribution")]
+    StateDistribution {
+        /// Signed manifest binding every payload hash.
+        manifest: StateDistributionManifest,
+        /// Base64 of the canonical serialized [`StateDistributionPayload`].
+        payload_b64: String,
+    },
+
+    /// Candidate acknowledges verification/install of a distribution.
+    #[serde(rename = "state_distribution_ack")]
+    StateDistributionAck {
+        distribution_id: String,
+        /// True when the payload was verified and installed (or already
+        /// installed idempotently).
+        applied: bool,
+        /// True when the payload was verified and staged for a later install.
+        pending: bool,
+        /// Stable rejection reason; never contains payload material.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl HaMessage {
@@ -304,6 +348,59 @@ mod tests {
             pong,
             HaMessage::from_json(&pong.to_json().unwrap()).unwrap()
         );
+
+        let request = HaMessage::StateDistributionRequest {
+            node_id: "node-b".to_string(),
+            have_term: 3,
+            have_version: 7,
+            distribution_id: None,
+        };
+        assert_eq!(
+            request,
+            HaMessage::from_json(&request.to_json().unwrap()).unwrap()
+        );
+        let ack = HaMessage::StateDistributionAck {
+            distribution_id: "d-1".to_string(),
+            applied: true,
+            pending: false,
+            reason: None,
+        };
+        assert_eq!(ack, HaMessage::from_json(&ack.to_json().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn state_distribution_frame_roundtrips() {
+        use crate::distribution::{
+            DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS, DISTRIBUTION_SCHEMA, StateDistributionManifest,
+        };
+
+        let manifest = StateDistributionManifest {
+            schema: DISTRIBUTION_SCHEMA,
+            distribution_id: "d-1".to_string(),
+            cluster_id: "home-dns".to_string(),
+            node_id: "node-b".to_string(),
+            term: 3,
+            version: 7,
+            bundle_hash: "ab".repeat(32),
+            state_hash: "cd".repeat(32),
+            published_version: 7,
+            published_hash: "ab".repeat(32),
+            cert_fingerprint: "ef".repeat(32),
+            signing_key_fingerprint: "12".repeat(32),
+            payload_hash: "34".repeat(32),
+            phase: DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS,
+            envelope_id: None,
+            created_unix_ms: 1,
+            expires_unix_ms: 2,
+            signature: "ed25519:00".to_string(),
+        };
+        let frame = HaMessage::StateDistribution {
+            manifest,
+            payload_b64: "cGF5bG9hZA==".to_string(),
+        };
+        let json = frame.to_json().unwrap();
+        assert!(json.contains("\"type\":\"state_distribution\""));
+        assert_eq!(frame, HaMessage::from_json(&json).unwrap());
     }
 
     fn hello_json(have_bundle_hash: &str) -> String {

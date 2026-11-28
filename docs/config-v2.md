@@ -284,14 +284,19 @@ schema also fails the fixture test.
 - The 2.0 fields are optional and live: `web.idempotency_enabled`
   (default `true`), `web.idempotency_ttl_hours` (default `24`, range `1`–`168`)
   and `web.idempotency_max_entries` (default `10000`, range `100`–`100000`)
-  drive the API replay store; `ha.promotion.state_distribution` (default
-  `"manual"`; `"manual"`/`"public_artifacts"`/`"encrypted_key"`) selects HA
-  distribution mode; `clients.entries[].upstream_weights` (target → `1`–`100`,
+  drive the API replay store; `stats.watermark_skip` (default `false`) gates
+  the conservative dirty/no-rows retention guard (ADR-0013); discovery stays
+  `MIN(ts)`, no speedup is claimed, and markers are written/cleaned regardless
+  of the flag. `clients.entries[].upstream_weights` (target → `1`–`100`,
   default `1`, explicit > matching global server name > default) weights
-  per-client scopes in config/REST. `stats.watermark_skip` (default `false`)
-  gates the conservative dirty/no-rows retention guard (ADR-0013); discovery
-  stays `MIN(ts)`, no speedup is claimed, and markers are written/cleaned
-  regardless of the flag. The web UI has no per-client weight editor. See
+  per-client scopes in config/REST. The web UI has no per-client weight editor.
+  `ha.promotion.state_distribution` (default `"manual"`) selects HA
+  distribution: `"public_artifacts"` enables phase-1 public state/certificate
+  distribution (see the HA runbook §9), and `"encrypted_key"` currently uses
+  phase 1 until the phase-2 envelope lands in T10b.
+  `ha.promotion.candidate_node_id` names the single authorized recipient and
+  `ha.promotion.candidate_fingerprint` binds that id to the candidate's
+  authenticated mTLS client certificate. See
   [`docs/configuration-reference.md` §12](configuration-reference.md#12-stats--metrics-and-query-logging).
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including

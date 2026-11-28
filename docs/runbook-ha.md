@@ -1233,3 +1233,99 @@ slave rejects the new signature and keeps its last applied configuration.
   `sito_ha::rotate_master_signing_key` must stop the master and exclude every
   server from the data directory for the whole call; the library function
   validates the key/state identity but does not inspect the service lease.
+
+## 9. Automatic public state/certificate distribution (phase 1)
+
+`ha.promotion.state_distribution = "public_artifacts"` lets the current master
+send the candidate the public state projection and public certificate/CA
+material over the existing authenticated replication WebSocket. It removes only
+the **state and public-certificate copy** step from the manual promotion
+procedure. It does not distribute the Ed25519 private signing key or the TLS
+private key, and it never grants authority: the candidate still acquires the
+witness lease, quiesces, reconciles and publishes as described in §2.
+
+```toml
+[ha.promotion]
+enabled = true
+candidate = true          # on the designated candidate only
+candidate_node_id = "sito-node-b"  # every node must name the candidate
+candidate_fingerprint = "blake3:<candidate-client-cert-fingerprint>"
+cluster_id = "home-dns"
+node_id = "sito-node-b"
+state_distribution = "public_artifacts"
+```
+
+Every node requires `[ha.promotion] candidate_node_id` and
+`candidate_fingerprint` when automatic distribution is enabled (on the
+candidate the id must equal `node_id`). The master matches the requested id to
+the BLAKE3 fingerprint of the candidate's authenticated mTLS client
+certificate, so a peer that merely claims the candidate id is refused. It is the
+only authorized recipient; any other
+authenticated peer that advertises the capability and requests state is refused
+(`state_distribution_unauthorized`) without a frame.
+
+Every HA node must run a build that advertises the
+`ha_state_distribution_v1` capability. A mixed-version peer that lacks it is
+logged as `state_distribution_capability_missing`, counted in
+`sito_ha_state_distribution_capability_missing_total`, and keeps using the manual
+procedure. `"manual"` is the default and creates no distribution traffic.
+
+What the candidate verifies before installing:
+
+- the Ed25519 manifest signature with its pinned `ha.master_pubkey`;
+- manifest `cluster_id`/`node_id` bindings and expiry;
+- the distributed `ha_state.toml` term/version/hash against its applied
+  watermark and any installed distribution (no stale replay, no same-version
+  fork);
+- the payload hash, state hash, bundle hash, signing-key fingerprint and the
+  certificate-set contents;
+- the local `ha_signing.key` matches the distributed signing key;
+- the distributed leaf/SAN verifies against the distributed CA and the stable
+  `ha.master_url` endpoint, and the distributed witness CA matches the local
+  `ha.promotion.witness.ca`. The leaf is **staged** under
+  `<data_dir>/ha_distribution/master_leaf.pem` for the future server role; the
+  live client `ha.cert`/`ha.key` identity is not replaced, so existing pins and
+  reconnects keep working. Before promotion the operator must provision the
+  master TLS private key (phase 1 does not distribute it) and point the
+  promoted listener at the staged certificate; a mismatch is reported and the
+  candidate stays read-only;
+- the public payload contains no private key, bearer token, cookie or client
+  secret. The master itself accepts only `CERTIFICATE` PEM blocks and refuses a
+  combined cert+key file before anything is queued.
+
+A verified offer is durable `pending_install`, not an immediate overwrite. The
+candidate promotion supervisor installs it only at its pre-acquisition barrier
+(after master loss and before the lease request), and re-verifies it at that
+point so a cold-restarted pending file that became stale/expired/forked is
+rejected. The install is atomic: state and metadata are written `0600` through temp files and renamed after
+`0600` backups, and public certificate files are kept under
+`<data_dir>/ha_distribution/`. Any failure restores state, metadata and the
+staged certificate set; the candidate then stays read-only. The live client
+certificate is never overwritten. The staged offer is
+`ha_distribution.pending.json`; backups use the `.distribution.bak` suffix and
+are removed after a successful install.
+
+Operating notes:
+
+- The master offers state only while it holds a valid lease and is not fenced or
+  in hello-only reconciliation. A fenced/read-only master sends nothing.
+- Offers are rate-limited, checked against the WebSocket `MAX_WS_MESSAGE_SIZE`
+  cap before queueing, and use the per-slave queue budget. A slow, queue-full
+  or oversize candidate never blocks normal configuration pushes; it falls back
+  to the manual procedure on reconnect.
+- A candidate that sends its catch-up request but receives no offer within the
+  negotiation timeout logs `state_distribution_capability_missing` and counts
+  `sito_ha_state_distribution_capability_missing_total`; this is the pre-T10a
+  peer path and keeps the manual procedure. A rejected pending install blocks
+  lease acquisition until the operator fixes it or the process restarts.
+- The candidate never publishes as a side effect of receiving a distribution.
+- Phase 2 (`encrypted_key`) adds the encrypted signing-key envelope in a
+  follow-up; until then it behaves as phase 1. A candidate that still lacks the
+  private signing key, the TLS private key or a matching TLS certificate is
+  refused with `state_distribution_identity_mismatch` and stays read-only.
+
+Inspect the result with the normal promotion status
+(`GET /api/v2/ha/status`) and the distribution metrics
+(`sito_ha_state_distribution_*`). A rejected offer logs only ids, term/version
+and a stable reason; payload bytes and certificate private material are never
+logged.
