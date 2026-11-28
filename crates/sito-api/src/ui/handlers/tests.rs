@@ -1,4 +1,7 @@
 #![cfg(test)]
+// These tests drive the full UI router/state and intentionally hold large
+// futures; the size lint is not actionable for test-only code.
+#![allow(clippy::large_futures)]
 
 use super::*;
 use arc_swap::ArcSwap;

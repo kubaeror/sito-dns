@@ -4,6 +4,8 @@
 # The source text must match the trimmed offending line exactly. See
 # docs/audit6-best-effort.md for the rationale behind each category.
 crates/sito/src/cli.rs	let _ = dir.sync_all();	Parent-directory fsync after a successful rename: best effort, the rename already happened.
+crates/sito/src/cli.rs	let _ = std::fs::remove_file(&tmp_path);	Cleanup of the atomic-write temp after owner/mode/xattr application failed; the error is returned and the destination is untouched.
+crates/sito-ha/src/distribution/slave.rs	let _ = std::fs::remove_file(&tmp);	Cleanup of the sibling temp after a failed atomic distribution write; the destination is untouched and the write error is returned.
 crates/sito/src/service_lock.rs	let _ = std::fs::remove_file(&self.path);	Drop-time lock cleanup; a leftover lock is reported by the next startup, not actionable here.
 crates/sito/src/service_lock.rs	let _ = self.file.unlock();	Drop-time lease release; a failed unlock cannot be acted on and the lock file is removed by Drop.
 crates/sito-transport/src/dot.rs	let _ = writer.shutdown().await;	Best-effort FIN after the DoT response/close path; the answer or transport error was already reported.

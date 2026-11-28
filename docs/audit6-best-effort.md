@@ -40,6 +40,10 @@ secret/certificate, or hide a dead listener.
 real replacement either succeeded or did not happen. A failure here leaves a
 stray temp file; it cannot corrupt the live config/cache because the rename
 that publishes the new file is the commit point and is handled explicitly.
+`cli::write_file_atomic_preserving` also removes its unique sibling temp when
+applying the captured owner/mode/xattrs fails; it returns that error and the
+destination file is untouched. `sito-ha`'s distribution sibling-temp writer
+uses the same rule: a failed write removes the temp and returns the error.
 
 ### Directory/file fsync after rename (`sync_all`)
 
