@@ -290,6 +290,16 @@ impl StatsDb {
 
         self.invalidate_stats_cache();
 
+        // A full clear leaves only no-row dirty markers; remove them with the
+        // same explicit bounded cleanup used after a sweep. Best-effort: the
+        // clear already committed, and a surviving marker only disables a skip.
+        if let Err(e) = self.cleanup_stale_dirty_markers().await {
+            tracing::warn!(
+                error = %e,
+                "stats dirty-hour marker cleanup after clear failed; the next sweep retries"
+            );
+        }
+
         // The threshold is per run. A keep-aggregates clear that was interrupted
         // and resumed in several sub-threshold runs would otherwise never
         // vacuum, so also vacuum when the detailed log is empty and there are

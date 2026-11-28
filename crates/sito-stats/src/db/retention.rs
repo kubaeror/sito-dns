@@ -92,9 +92,13 @@
 //! `stats_dirty_hours` in the same transaction as a late/backdated detailed
 //! row. The sweep always processes an expired hour that still has rows; a late
 //! row is therefore merged with the durable prior rollup and the hour's
-//! counters/top lists are **replaced** with the complete value. A retry after a
-//! crash recomputes the same value (no blind increment), and a repeated sweep
-//! changes nothing.
+//! counters/top lists are **replaced** with the complete value. Each chunk
+//! re-reads the current `stats_hourly` row inside its `BEGIN IMMEDIATE`
+//! transaction and adds only the progress since its last write, so a concurrent
+//! full/partial clear cannot be resurrected; a deleted row starts a new epoch
+//! and a zero-row chunk never creates an empty rollup. A retry after a crash
+//! recomputes the same value (no blind increment), and a repeated sweep changes
+//! nothing.
 //!
 //! When `stats.watermark_skip = true`, the sweep may additionally skip a closed
 //! candidate only when it has no dirty marker and no detailed rows
@@ -113,6 +117,19 @@
 
 #[allow(clippy::wildcard_imports, unused_imports)]
 use super::*;
+
+#[cfg(test)]
+use std::cell::Cell;
+
+// Test-only skip-probe failpoint. `FAIL_SKIP_PROBE_AT = N` makes the Nth
+// successful-guard evaluation on this thread return an injected error, so a
+// mid-sweep `probe_failed` path can be tested deterministically. It is
+// thread-local and compiled only for tests.
+#[cfg(test)]
+thread_local! {
+    static SKIP_PROBE_CALLS: Cell<usize> = const { Cell::new(0) };
+    static FAIL_SKIP_PROBE_AT: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Outcome of the per-hour skip guard for one discovered candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,11 +348,15 @@ impl StatsDb {
             // policy inside the transaction and strips names, so the stale
             // snapshot cannot resurrect them.
             let existing = load_existing_hour_rollup(&mut conn, hour).await?;
+            let has_prior_rollup = existing.is_some();
             let (existing_counts, existing_tops) = existing.unwrap_or_default();
             let mut retention_state = RetentionRollupState {
-                existing: existing_tops,
+                existing: existing_tops.clone(),
                 existing_counts,
                 cumulative: (0, 0, 0),
+                // The pre-sweep row is the baseline for the first chunk's delta.
+                // Without a prior row, the first write is the full new value.
+                last_written: has_prior_rollup.then_some((existing_counts, existing_tops)),
             };
             let mut chunk_base = ChunkRollupBase::Retention(&mut retention_state);
 
@@ -404,7 +425,14 @@ impl StatsDb {
             }
         }
         report.dirty_hours = Self::count_dirty_hours(&mut conn).await.unwrap_or(0);
-        report.watermark_lag_seconds = Self::watermark_lag_seconds(&mut conn, now_ms).await?;
+        match Self::watermark_lag_seconds(&mut conn, now_ms).await {
+            Ok(lag) => report.watermark_lag_seconds = lag,
+            Err(e) => {
+                // Diagnostic only: a failed watermark read must not fail a sweep
+                // whose rollups and deletes already committed.
+                tracing::warn!(error = %e, "stats watermark lag read failed; leaving it unset");
+            }
+        }
 
         let total_deleted = report
             .deleted_records
@@ -481,6 +509,33 @@ impl StatsDb {
         bucket_end: i64,
         now_ms: i64,
     ) -> Result<RetentionCandidate, StatsError> {
+        #[cfg(test)]
+        {
+            let fail = FAIL_SKIP_PROBE_AT.with(|target| {
+                let limit = target.get();
+                if limit == 0 {
+                    false
+                } else {
+                    let call = SKIP_PROBE_CALLS.with(|calls| {
+                        let next = calls.get() + 1;
+                        calls.set(next);
+                        next
+                    });
+                    if call == limit {
+                        target.set(0);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            });
+            if fail {
+                return Err(StatsError::Io(std::io::Error::other(
+                    "injected skip probe failure",
+                )));
+            }
+        }
+
         // Open hours are never skipped.
         if bucket_end > now_ms {
             return Ok(RetentionCandidate::Process { dirty: false });
@@ -547,37 +602,6 @@ impl StatsDb {
             }
         }
         Ok(total)
-    }
-
-    /// Conditionally clears one hour's dirty marker after a chunk loop.
-    ///
-    /// The guard is part of the statement, so a concurrent late row that
-    /// commits before this delete re-marks/keeps the hour and is processed by
-    /// the next sweep; a row that commits after it gets a fresh marker. A
-    /// failure (for example a deliberately dropped table) is logged and does
-    /// not fail the sweep — the explicit cleanup or the next sweep retries.
-    async fn delete_hour_marker_if_row_free(
-        conn: &mut SqliteConnection,
-        hour: i64,
-    ) -> Result<u64, StatsError> {
-        let (_, hour_end) = hour_bounds(hour);
-        let deleted = sqlx::query(
-            r"
-            DELETE FROM stats_dirty_hours
-            WHERE hour_ts = ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM query_log
-                  WHERE ts >= ? AND ts < ?
-              )
-            ",
-        )
-        .bind(hour)
-        .bind(hour)
-        .bind(hour_end)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
-        Ok(deleted)
     }
 
     async fn count_dirty_hours(conn: &mut SqliteConnection) -> Result<i64, StatsError> {
@@ -1027,6 +1051,50 @@ impl StatsDb {
         // wait instead of failing the aggregate/delete with `SQLITE_BUSY`.
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
 
+        // Retention must act on the rollup row that exists *now*, inside this
+        // transaction. The full clear deletes `query_log` and `stats_hourly`
+        // without the maintenance lock, so a snapshot read before the chunk
+        // loop can be stale. Reading here lets the chunk detect a deleted row
+        // and never resurrect pre-clear counts/top lists (or create an empty
+        // rollup for a zero-row chunk).
+        let current_retention: Option<StoredHourRollup> = match base {
+            ChunkRollupBase::Retention(_) => {
+                let row: Option<StoredHourRow> = sqlx::query_as(
+                    r"
+                    SELECT queries, blocked, cached, top_domains, top_clients, top_upstreams
+                    FROM stats_hourly WHERE hour = ?
+                    ",
+                )
+                .bind(hour)
+                .fetch_optional(&mut *tx)
+                .await?;
+                row.map(|(queries, blocked, cached, domains, clients, upstreams)| {
+                    ((queries, blocked, cached), (domains, clients, upstreams))
+                })
+            }
+            ChunkRollupBase::CurrentRow(_) => None,
+        };
+        if let ChunkRollupBase::Retention(state) = base
+            && state.last_written.is_some()
+            && current_retention.is_none()
+        {
+            // The row this sweep last wrote (or the pre-sweep snapshot) was
+            // deleted mid-run, for example by a full clear. Start a new epoch
+            // so the next write contains only rows that still exist; the
+            // cleared rows/rollup must not be restored.
+            state.existing = StoredTops::default();
+            state.existing_counts = (0, 0, 0);
+            state.cumulative = (0, 0, 0);
+            state.last_written = None;
+            for sql in [
+                "DELETE FROM retention_domain_counts WHERE hour = ?",
+                "DELETE FROM retention_client_counts WHERE hour = ?",
+                "DELETE FROM retention_upstream_counts WHERE hour = ?",
+            ] {
+                sqlx::query(sql).bind(hour).execute(&mut *tx).await?;
+            }
+        }
+
         let row = sqlx::query(
             r"
             SELECT
@@ -1053,145 +1121,189 @@ impl StatsDb {
         let max_seen_ts = row.get::<Option<i64>, _>("max_ts").unwrap_or(0);
 
         // A bounded clear can discover a chunk whose rows were removed by a
-        // concurrent writer. Do not create or increment a rollup for zero rows.
-        if queries == 0 && matches!(base, ChunkRollupBase::CurrentRow(_)) {
-            drop(tx);
-            return Ok(0);
-        }
+        // concurrent writer. A zero-row chunk never creates or increments a
+        // rollup (in particular it must not recreate a rollup a concurrent
+        // full clear just deleted). Marker cleanup still runs below.
+        let zero_rows = queries == 0;
 
-        // Accumulate exact per-hour counts for this chunk. The temp tables are
-        // updated in the same transaction as the delete, so a crash cannot
-        // leave deleted rows without their counts.
-        sqlx::query(
-            r"
-            INSERT INTO retention_domain_counts (hour, qname, total, blocked)
-            SELECT ?, qname, COUNT(*), SUM(CASE WHEN verdict = 'blocked' THEN 1 ELSE 0 END)
-            FROM query_log INDEXED BY idx_ql_ts_id
-            WHERE (ts, id) >= (?, ?) AND (ts, id) < (?, ?)
-            GROUP BY qname
-            ON CONFLICT(hour, qname) DO UPDATE SET
-                total = total + excluded.total,
-                blocked = blocked + excluded.blocked
-            ",
-        )
-        .bind(hour)
-        .bind(lower.0)
-        .bind(lower.1)
-        .bind(upper.0)
-        .bind(upper.1)
-        .execute(&mut *tx)
-        .await?;
+        if !zero_rows {
+            // Accumulate exact per-hour counts for this chunk. The temp tables
+            // are updated in the same transaction as the delete, so a crash
+            // cannot leave deleted rows without their counts.
+            sqlx::query(
+                r"
+                INSERT INTO retention_domain_counts (hour, qname, total, blocked)
+                SELECT ?, qname, COUNT(*), SUM(CASE WHEN verdict = 'blocked' THEN 1 ELSE 0 END)
+                FROM query_log INDEXED BY idx_ql_ts_id
+                WHERE (ts, id) >= (?, ?) AND (ts, id) < (?, ?)
+                GROUP BY qname
+                ON CONFLICT(hour, qname) DO UPDATE SET
+                    total = total + excluded.total,
+                    blocked = blocked + excluded.blocked
+                ",
+            )
+            .bind(hour)
+            .bind(lower.0)
+            .bind(lower.1)
+            .bind(upper.0)
+            .bind(upper.1)
+            .execute(&mut *tx)
+            .await?;
 
-        sqlx::query(
-            r"
-            INSERT INTO retention_client_counts (hour, client_ip, client_name, total, blocked, last_seen)
-            SELECT ?, client_ip, COALESCE(MAX(client_name), ''), COUNT(*),
-                   SUM(CASE WHEN verdict = 'blocked' THEN 1 ELSE 0 END), MAX(ts)
-            FROM query_log INDEXED BY idx_ql_ts_id
-            WHERE (ts, id) >= (?, ?) AND (ts, id) < (?, ?)
-            GROUP BY client_ip
-            ON CONFLICT(hour, client_ip) DO UPDATE SET
-                total = total + excluded.total,
-                blocked = blocked + excluded.blocked,
-                last_seen = MAX(last_seen, excluded.last_seen),
-                client_name = CASE
-                    WHEN client_name = '' THEN excluded.client_name
-                    WHEN excluded.client_name = '' THEN client_name
-                    WHEN excluded.client_name > client_name THEN excluded.client_name
-                    ELSE client_name
-                END
-            ",
-        )
-        .bind(hour)
-        .bind(lower.0)
-        .bind(lower.1)
-        .bind(upper.0)
-        .bind(upper.1)
-        .execute(&mut *tx)
-        .await?;
+            sqlx::query(
+                r"
+                INSERT INTO retention_client_counts (hour, client_ip, client_name, total, blocked, last_seen)
+                SELECT ?, client_ip, COALESCE(MAX(client_name), ''), COUNT(*),
+                       SUM(CASE WHEN verdict = 'blocked' THEN 1 ELSE 0 END), MAX(ts)
+                FROM query_log INDEXED BY idx_ql_ts_id
+                WHERE (ts, id) >= (?, ?) AND (ts, id) < (?, ?)
+                GROUP BY client_ip
+                ON CONFLICT(hour, client_ip) DO UPDATE SET
+                    total = total + excluded.total,
+                    blocked = blocked + excluded.blocked,
+                    last_seen = MAX(last_seen, excluded.last_seen),
+                    client_name = CASE
+                        WHEN client_name = '' THEN excluded.client_name
+                        WHEN excluded.client_name = '' THEN client_name
+                        WHEN excluded.client_name > client_name THEN excluded.client_name
+                        ELSE client_name
+                    END
+                ",
+            )
+            .bind(hour)
+            .bind(lower.0)
+            .bind(lower.1)
+            .bind(upper.0)
+            .bind(upper.1)
+            .execute(&mut *tx)
+            .await?;
 
-        sqlx::query(
-            r"
-            INSERT INTO retention_upstream_counts (hour, upstream, total, errors, elapsed_sum)
-            SELECT ?, upstream, COUNT(*),
-                   SUM(CASE WHEN rcode IS NOT NULL AND rcode NOT IN (0, 3) THEN 1 ELSE 0 END),
-                   SUM(COALESCE(elapsed_us, 0))
-            FROM query_log INDEXED BY idx_ql_ts_id
-            WHERE (ts, id) >= (?, ?) AND (ts, id) < (?, ?)
-              AND upstream IS NOT NULL
-            GROUP BY upstream
-            ON CONFLICT(hour, upstream) DO UPDATE SET
-                total = total + excluded.total,
-                errors = errors + excluded.errors,
-                elapsed_sum = elapsed_sum + excluded.elapsed_sum
-            ",
-        )
-        .bind(hour)
-        .bind(lower.0)
-        .bind(lower.1)
-        .bind(upper.0)
-        .bind(upper.1)
-        .execute(&mut *tx)
-        .await?;
+            sqlx::query(
+                r"
+                INSERT INTO retention_upstream_counts (hour, upstream, total, errors, elapsed_sum)
+                SELECT ?, upstream, COUNT(*),
+                       SUM(CASE WHEN rcode IS NOT NULL AND rcode NOT IN (0, 3) THEN 1 ELSE 0 END),
+                       SUM(COALESCE(elapsed_us, 0))
+                FROM query_log INDEXED BY idx_ql_ts_id
+                WHERE (ts, id) >= (?, ?) AND (ts, id) < (?, ?)
+                  AND upstream IS NOT NULL
+                GROUP BY upstream
+                ON CONFLICT(hour, upstream) DO UPDATE SET
+                    total = total + excluded.total,
+                    errors = errors + excluded.errors,
+                    elapsed_sum = elapsed_sum + excluded.elapsed_sum
+                ",
+            )
+            .bind(hour)
+            .bind(lower.0)
+            .bind(lower.1)
+            .bind(upper.0)
+            .bind(upper.1)
+            .execute(&mut *tx)
+            .await?;
 
-        // Write the accumulated top lists on every chunk, not only the final
-        // one. If the process dies after a non-final chunk, the top-list
-        // contributions of the deleted rows are already durable. The top lists
-        // are cumulative for the hour, so a heavy hitter below a chunk-local
-        // top-N is not dropped; counters below are still per-chunk deltas.
-        let tops = Self::load_temp_hour_tops(&mut tx, hour).await?;
-        let mut write_rollup = true;
-        // Retention writes the complete hour value (prior rollup + chunks so
-        // far), a replacement. The keep-aggregates clear keeps its documented
-        // per-chunk additive counters and cumulative top lists.
-        let mut write_counts = (queries, blocked, cached);
-        let mut replace_counts = false;
-        let merged = match base {
-            ChunkRollupBase::Retention(state) => {
-                state.cumulative.0 = state.cumulative.0.saturating_add(queries);
-                state.cumulative.1 = state.cumulative.1.saturating_add(blocked);
-                state.cumulative.2 = state.cumulative.2.saturating_add(cached);
-                write_counts = (
-                    state.existing_counts.0.saturating_add(state.cumulative.0),
-                    state.existing_counts.1.saturating_add(state.cumulative.1),
-                    state.existing_counts.2.saturating_add(state.cumulative.2),
-                );
-                replace_counts = true;
-                self.merge_hour_rollup(state.existing.clone(), tops, rollup_client_names)
-            }
-            ChunkRollupBase::CurrentRow(state) => {
-                // Re-read inside this transaction so a row deleted between
-                // chunks is not resurrected and an external top-list update is
-                // captured rather than overwritten.
-                let current: Option<StoredTops> = sqlx::query_as(
-                    r"
-                    SELECT top_domains, top_clients, top_upstreams
-                    FROM stats_hourly WHERE hour = ?
-                    ",
-                )
-                .bind(hour)
-                .fetch_optional(&mut *tx)
-                .await?;
-                match current {
-                    Some(stored) => {
-                        if let Some(last_written) = state.last_written.as_ref() {
-                            accumulate_external_delta(&mut state.external, &stored, last_written);
-                        }
-                        let base_merged = self.merge_hour_rollup(
-                            state.existing.clone(),
-                            tops,
-                            rollup_client_names,
+            // Write the accumulated top lists on every chunk, not only the final
+            // one. If the process dies after a non-final chunk, the top-list
+            // contributions of the deleted rows are already durable. The top
+            // lists are cumulative for the hour, so a heavy hitter below a
+            // chunk-local top-N is not dropped; counters below are still
+            // per-chunk deltas.
+            let tops = Self::load_temp_hour_tops(&mut tx, hour).await?;
+            let mut write_rollup = true;
+            // Retention writes the complete hour value (current rollup + chunks
+            // since the last write), a replacement. The keep-aggregates clear
+            // keeps its documented per-chunk additive counters and cumulative
+            // top lists.
+            let mut write_counts = (queries, blocked, cached);
+            let mut replace_counts = false;
+            let merged = match base {
+                ChunkRollupBase::Retention(state) => {
+                    state.cumulative.0 = state.cumulative.0.saturating_add(queries);
+                    state.cumulative.1 = state.cumulative.1.saturating_add(blocked);
+                    state.cumulative.2 = state.cumulative.2.saturating_add(cached);
+                    let new_complete_counts = (
+                        state.existing_counts.0.saturating_add(state.cumulative.0),
+                        state.existing_counts.1.saturating_add(state.cumulative.1),
+                        state.existing_counts.2.saturating_add(state.cumulative.2),
+                    );
+                    let new_complete =
+                        self.merge_hour_rollup(state.existing.clone(), tops, rollup_client_names);
+                    let new_complete_tops = (
+                        encode_tops(&new_complete.domains),
+                        encode_tops(&new_complete.clients),
+                        encode_tops(&new_complete.upstreams),
+                    );
+
+                    let (current_counts, current_tops) =
+                        current_retention.clone().unwrap_or_default();
+                    let mut external = HourRollup::default();
+                    if let Some(last) = state.last_written.as_ref() {
+                        // Preserve external changes since our last write, then
+                        // add only the contribution accumulated after it. Using
+                        // `new_complete - last` (not `new_complete` as a delta)
+                        // keeps retries and repeated chunks exact.
+                        accumulate_external_delta(&mut external, &current_tops, &last.1);
+                        let delta = (
+                            new_complete_counts.0.saturating_sub(last.0.0),
+                            new_complete_counts.1.saturating_sub(last.0.1),
+                            new_complete_counts.2.saturating_sub(last.0.2),
                         );
-                        self.merge_external_rollup(
-                            base_merged,
-                            &state.external,
-                            rollup_client_names,
-                        )
+                        write_counts = (
+                            current_counts.0.saturating_add(delta.0),
+                            current_counts.1.saturating_add(delta.1),
+                            current_counts.2.saturating_add(delta.2),
+                        );
+                    } else {
+                        // No row was written in this epoch (no prior rollup, or
+                        // a clear deleted it). Preserve a row another writer
+                        // created after the snapshot, but never restore the
+                        // deleted epoch's counters.
+                        external = HourRollup {
+                            domains: decode_tops(current_tops.0.as_deref()),
+                            clients: decode_tops(current_tops.1.as_deref()),
+                            upstreams: decode_tops(current_tops.2.as_deref()),
+                        };
+                        write_counts = (
+                            current_counts.0.saturating_add(new_complete_counts.0),
+                            current_counts.1.saturating_add(new_complete_counts.1),
+                            current_counts.2.saturating_add(new_complete_counts.2),
+                        );
                     }
-                    None => {
-                        if state.allow_insert {
+                    replace_counts = true;
+                    state.last_written = Some((
+                        new_complete_counts,
+                        (
+                            Some(new_complete_tops.0),
+                            Some(new_complete_tops.1),
+                            Some(new_complete_tops.2),
+                        ),
+                    ));
+                    self.merge_external_rollup(new_complete, &external, rollup_client_names)
+                }
+                ChunkRollupBase::CurrentRow(state) => {
+                    // Re-read inside this transaction so a row deleted between
+                    // chunks is not resurrected and an external top-list update
+                    // is captured rather than overwritten.
+                    let current: Option<StoredTops> = sqlx::query_as(
+                        r"
+                        SELECT top_domains, top_clients, top_upstreams
+                        FROM stats_hourly WHERE hour = ?
+                        ",
+                    )
+                    .bind(hour)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match current {
+                        Some(stored) => {
+                            if let Some(last_written) = state.last_written.as_ref() {
+                                accumulate_external_delta(
+                                    &mut state.external,
+                                    &stored,
+                                    last_written,
+                                );
+                            }
                             let base_merged = self.merge_hour_rollup(
-                                StoredTops::default(),
+                                state.existing.clone(),
                                 tops,
                                 rollup_client_names,
                             );
@@ -1200,64 +1312,78 @@ impl StatsDb {
                                 &state.external,
                                 rollup_client_names,
                             )
-                        } else {
-                            // The row was deleted after this clear observed it
-                            // (for example by rollup retention). Delete the
-                            // detailed rows but do not resurrect it.
-                            write_rollup = false;
-                            HourRollup::default()
+                        }
+                        None => {
+                            if state.allow_insert {
+                                let base_merged = self.merge_hour_rollup(
+                                    StoredTops::default(),
+                                    tops,
+                                    rollup_client_names,
+                                );
+                                self.merge_external_rollup(
+                                    base_merged,
+                                    &state.external,
+                                    rollup_client_names,
+                                )
+                            } else {
+                                // The row was deleted after this clear observed it
+                                // (for example by rollup retention). Delete the
+                                // detailed rows but do not resurrect it.
+                                write_rollup = false;
+                                HourRollup::default()
+                            }
                         }
                     }
                 }
-            }
-        };
-        if write_rollup {
-            let encoded = (
-                encode_tops(&merged.domains),
-                encode_tops(&merged.clients),
-                encode_tops(&merged.upstreams),
-            );
-            // Retention replaces the complete value; the clear adds this
-            // chunk's delta. A reopen/retry therefore recomputes the same
-            // totals instead of double counting.
-            let upsert = if replace_counts {
-                r"
-                INSERT INTO stats_hourly (hour, queries, blocked, cached, top_domains, top_clients, top_upstreams)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(hour) DO UPDATE SET
-                    queries = excluded.queries,
-                    blocked = excluded.blocked,
-                    cached = excluded.cached,
-                    top_domains = excluded.top_domains,
-                    top_clients = excluded.top_clients,
-                    top_upstreams = excluded.top_upstreams
-                "
-            } else {
-                r"
-                INSERT INTO stats_hourly (hour, queries, blocked, cached, top_domains, top_clients, top_upstreams)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(hour) DO UPDATE SET
-                    queries = queries + excluded.queries,
-                    blocked = blocked + excluded.blocked,
-                    cached = cached + excluded.cached,
-                    top_domains = excluded.top_domains,
-                    top_clients = excluded.top_clients,
-                    top_upstreams = excluded.top_upstreams
-                "
             };
-            sqlx::query(upsert)
-                .bind(hour)
-                .bind(write_counts.0)
-                .bind(write_counts.1)
-                .bind(write_counts.2)
-                .bind(&encoded.0)
-                .bind(&encoded.1)
-                .bind(&encoded.2)
-                .execute(&mut *tx)
-                .await?;
-            if let ChunkRollupBase::CurrentRow(state) = base {
-                state.last_written = Some((Some(encoded.0), Some(encoded.1), Some(encoded.2)));
-                state.allow_insert = false;
+            if write_rollup {
+                let encoded = (
+                    encode_tops(&merged.domains),
+                    encode_tops(&merged.clients),
+                    encode_tops(&merged.upstreams),
+                );
+                // Retention replaces the complete value; the clear adds this
+                // chunk's delta. A reopen/retry therefore recomputes the same
+                // totals instead of double counting.
+                let upsert = if replace_counts {
+                    r"
+                    INSERT INTO stats_hourly (hour, queries, blocked, cached, top_domains, top_clients, top_upstreams)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(hour) DO UPDATE SET
+                        queries = excluded.queries,
+                        blocked = excluded.blocked,
+                        cached = excluded.cached,
+                        top_domains = excluded.top_domains,
+                        top_clients = excluded.top_clients,
+                        top_upstreams = excluded.top_upstreams
+                    "
+                } else {
+                    r"
+                    INSERT INTO stats_hourly (hour, queries, blocked, cached, top_domains, top_clients, top_upstreams)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(hour) DO UPDATE SET
+                        queries = queries + excluded.queries,
+                        blocked = blocked + excluded.blocked,
+                        cached = cached + excluded.cached,
+                        top_domains = excluded.top_domains,
+                        top_clients = excluded.top_clients,
+                        top_upstreams = excluded.top_upstreams
+                    "
+                };
+                sqlx::query(upsert)
+                    .bind(hour)
+                    .bind(write_counts.0)
+                    .bind(write_counts.1)
+                    .bind(write_counts.2)
+                    .bind(&encoded.0)
+                    .bind(&encoded.1)
+                    .bind(&encoded.2)
+                    .execute(&mut *tx)
+                    .await?;
+                if let ChunkRollupBase::CurrentRow(state) = base {
+                    state.last_written = Some((Some(encoded.0), Some(encoded.1), Some(encoded.2)));
+                    state.allow_insert = false;
+                }
             }
         }
 
@@ -1289,22 +1415,66 @@ impl StatsDb {
             .await?;
         }
 
+        if final_hour {
+            // Delete the reopen marker in the same transaction as the detailed
+            // rows and the rollup replacement. A crash before commit leaves all
+            // three unchanged; a crash after commit leaves none to replay. The
+            // NOT EXISTS guard keeps the marker if a concurrent late row is
+            // already present anywhere in the hour bucket.
+            //
+            // A missing/malformed marker table is already fail-closed for the
+            // skip; it must not make the full sweep fail. The commit below is
+            // still atomic for the rollup and row delete, and a surviving
+            // marker only causes a harmless reprocess.
+            let (_, hour_end) = hour_bounds(hour);
+            match sqlx::query(
+                r"
+                DELETE FROM stats_dirty_hours
+                WHERE hour_ts = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM query_log
+                      WHERE ts >= ? AND ts < ?
+                  )
+                ",
+            )
+            .bind(hour)
+            .bind(hour)
+            .bind(hour_end)
+            .execute(&mut *tx)
+            .await
+            {
+                Ok(_) => {}
+                Err(e) if dirty_marker_table_unavailable(&e) => {
+                    // Missing/malformed marker table: the full sweep continues
+                    // (fail-closed for the skip), and the next explicit cleanup
+                    // retries once the table is repaired.
+                    tracing::warn!(
+                        error = %e,
+                        hour,
+                        "stats dirty-hour marker table unavailable; skipping marker delete"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
         tx.commit().await?;
         if final_hour {
             Self::clear_retention_temp_hour(conn, hour).await?;
-            // Clear the reopen marker only when the whole hour bucket is
-            // row-free. A concurrent late row keeps it marked for the next
-            // sweep; a best-effort failure is retried by the explicit cleanup.
-            if let Err(e) = Self::delete_hour_marker_if_row_free(conn, hour).await {
-                tracing::warn!(
-                    error = %e,
-                    hour,
-                    "stats dirty-hour marker delete failed; explicit cleanup retries"
-                );
-            }
         }
         Ok(del_res.rows_affected())
     }
+}
+
+/// True when a marker-table statement failed because the optional additive
+/// table is missing or has an unexpected shape.
+///
+/// Such a failure must not abort an otherwise valid full sweep (ADR-0013
+/// fail-closed). Any other error — for example an injected/IO failure — still
+/// rolls back the chunk transaction.
+fn dirty_marker_table_unavailable(error: &sqlx::Error) -> bool {
+    let message = error.to_string();
+    message.contains("no such table: stats_dirty_hours") || message.contains("no such column")
 }
 
 /// Accumulates positive-only top-list deltas between two stored snapshots.
@@ -2882,5 +3052,291 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total, seeded + concurrent);
+    }
+
+    async fn run_retention_chunk(
+        db: &StatsDb,
+        conn: &mut SqliteConnection,
+        hour: i64,
+        state: &mut RetentionRollupState,
+        lower: (i64, i64),
+        upper: (i64, i64),
+        final_hour: bool,
+    ) -> u64 {
+        let mut base = ChunkRollupBase::Retention(state);
+        db.rollup_and_delete_chunk(
+            conn,
+            &RetentionChunk { hour, lower, upper },
+            &mut base,
+            final_hour,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// T8b critical: a full clear commits between the pre-sweep snapshot and a
+    /// later chunk. The chunk must re-read the current row inside its
+    /// transaction, drop the deleted epoch, and never restore pre-clear counts,
+    /// top lists, or a zero-count rollup.
+    #[tokio::test]
+    async fn test_retention_full_clear_between_chunks_does_not_resurrect_rollup() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let hour = hour_of(now - 100 * 86_400_000);
+        let chunk = RETENTION_ROWS_PER_CHUNK;
+        let rows = 2 * chunk;
+
+        let entries: Vec<QueryLogEntry> = (0..rows)
+            .map(|i| {
+                entry(
+                    hour + i,
+                    "chunk.example",
+                    if i % 2 == 0 { "blocked" } else { "allowed" },
+                )
+            })
+            .collect();
+        db.insert_batch(&entries).await.unwrap();
+
+        let mut conn = db.pool.acquire().await.unwrap();
+        StatsDb::ensure_retention_temp_tables(&mut conn)
+            .await
+            .unwrap();
+        StatsDb::clear_retention_temp_all(&mut conn).await.unwrap();
+        StatsDb::clear_retention_temp_hour(&mut conn, hour)
+            .await
+            .unwrap();
+        let existing = load_existing_hour_rollup(&mut conn, hour).await.unwrap();
+        let has_prior = existing.is_some();
+        let (existing_counts, existing_tops) = existing.unwrap_or_default();
+        let mut state = RetentionRollupState {
+            existing: existing_tops.clone(),
+            existing_counts,
+            cumulative: (0, 0, 0),
+            last_written: has_prior.then_some((existing_counts, existing_tops)),
+        };
+
+        assert_eq!(
+            run_retention_chunk(
+                &db,
+                &mut conn,
+                hour,
+                &mut state,
+                (hour, i64::MIN),
+                (hour + chunk, i64::MIN),
+                false,
+            )
+            .await,
+            u64::try_from(chunk).unwrap()
+        );
+        assert_eq!(hour_totals(&db, hour).await, (chunk, chunk / 2, 0));
+
+        // The full clear deletes the remaining detail rows, the rollup and the
+        // watermark, without taking the retention maintenance lock.
+        db.delete_query_logs().await.unwrap();
+        assert_eq!(detailed_rows(&db).await, 0);
+        let rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_hourly")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rollups, 0);
+
+        // Zero-row chunk after the clear: must not recreate the deleted rollup.
+        assert_eq!(
+            run_retention_chunk(
+                &db,
+                &mut conn,
+                hour,
+                &mut state,
+                (hour + chunk, i64::MIN),
+                (hour + HOUR_MS, i64::MIN),
+                true,
+            )
+            .await,
+            0
+        );
+        let rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_hourly")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rollups, 0, "a zero-row chunk must not create a rollup");
+
+        // A genuinely new row after the clear starts a new epoch: its rollup is
+        // only the new row's aggregate, not the cleared chunk's resurrection.
+        db.insert_batch(&[entry(hour + chunk + 10, "new.example", "blocked")])
+            .await
+            .unwrap();
+        assert_eq!(
+            run_retention_chunk(
+                &db,
+                &mut conn,
+                hour,
+                &mut state,
+                (hour + chunk, i64::MIN),
+                (hour + HOUR_MS, i64::MIN),
+                true,
+            )
+            .await,
+            1
+        );
+        assert_eq!(hour_totals(&db, hour).await, (1, 1, 0));
+        assert_eq!(
+            hour_top_domains(&db, hour).await,
+            vec![("new.example".to_string(), 1, 1)]
+        );
+    }
+
+    /// T8b important: the dirty marker is deleted inside the same chunk
+    /// transaction. A failure at the marker delete rolls back the rollup write
+    /// and the detailed-row delete; the retry is exact.
+    #[tokio::test]
+    async fn test_retention_marker_delete_is_atomic_with_chunk() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let hour = hour_of(now - 100 * 86_400_000);
+        db.insert_batch(&[
+            entry(hour + 1, "atomic.example", "allowed"),
+            entry(hour + 2, "atomic.example", "blocked"),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(dirty_marker_hours(&db).await, vec![hour]);
+
+        sqlx::query(
+            r"
+            CREATE TRIGGER fail_marker_delete
+            BEFORE DELETE ON stats_dirty_hours
+            BEGIN
+                SELECT RAISE(ABORT, 'injected marker delete failure');
+            END
+            ",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(
+            db.cleanup_retention_with_policy_and_skip(90, 365, false, true)
+                .await
+                .is_err(),
+            "a real marker-delete failure must abort the chunk transaction"
+        );
+
+        // Everything rolled back: rows, no rollup, marker still present.
+        assert_eq!(detailed_rows(&db).await, 2);
+        let rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_hourly")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rollups, 0);
+        assert_eq!(dirty_marker_hours(&db).await, vec![hour]);
+
+        sqlx::query("DROP TRIGGER fail_marker_delete")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let report = retention_flag_on(&db).await;
+        assert_eq!(report.reopened_hours, 1);
+        assert_eq!(report.deleted_records, 2);
+        assert_eq!(hour_totals(&db, hour).await, (2, 1, 0));
+        assert_eq!(detailed_rows(&db).await, 0);
+        assert_eq!(dirty_marker_hours(&db).await, Vec::<i64>::new());
+
+        // Retry is idempotent.
+        retention_flag_on(&db).await;
+        assert_eq!(hour_totals(&db, hour).await, (2, 1, 0));
+    }
+
+    /// T8b: the startup cleanup removes no-row markers and keeps a marker whose
+    /// hour still has detailed rows.
+    #[tokio::test]
+    async fn test_startup_cleanup_removes_no_row_marker_and_keeps_row_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "sito-stats-startup-clean-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("stats.db");
+        let now = chrono::Utc::now().timestamp_millis();
+        let no_row_hour = hour_of(now - 200 * 86_400_000);
+        let row_hour = hour_of(now - 100 * 86_400_000);
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        insert_marker(&db, no_row_hour, now).await;
+        db.insert_batch(&[entry(row_hour + 1, "startup.example", "allowed")])
+            .await
+            .unwrap();
+        assert_eq!(dirty_marker_hours(&db).await, vec![no_row_hour, row_hour]);
+        drop(db);
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        assert_eq!(
+            dirty_marker_hours(&db).await,
+            vec![row_hour],
+            "startup cleanup must delete only the no-row marker"
+        );
+
+        sqlx::query("DELETE FROM query_log")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(db.cleanup_stale_dirty_markers().await.unwrap(), 1);
+        assert_eq!(dirty_marker_hours(&db).await, Vec::<i64>::new());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T8b: a per-hour probe failure mid-sweep disables the skip for the rest
+    /// of that sweep and the remaining hours take the full path.
+    #[tokio::test]
+    async fn test_retention_mid_sweep_probe_failure_disables_skip() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let h1 = hour_of(now - 101 * 86_400_000);
+        let h2 = h1 + HOUR_MS;
+        db.insert_batch(&[
+            entry(h1 + 1, "first.example", "allowed"),
+            entry(h2 + 1, "second.example", "blocked"),
+        ])
+        .await
+        .unwrap();
+
+        SKIP_PROBE_CALLS.with(|calls| calls.set(0));
+        FAIL_SKIP_PROBE_AT.with(|target| target.set(2));
+        let report = retention_flag_on(&db).await;
+        FAIL_SKIP_PROBE_AT.with(|target| target.set(0));
+
+        assert_eq!(report.skip_error.as_deref(), Some("probe_failed"));
+        assert_eq!(report.skipped_hours, 0);
+        assert_eq!(report.aggregated_hours, 2);
+        assert_eq!(report.deleted_records, 2);
+        assert_eq!(hour_totals(&db, h1).await, (1, 0, 0));
+        assert_eq!(hour_totals(&db, h2).await, (1, 1, 0));
+        assert_eq!(detailed_rows(&db).await, 0);
+    }
+
+    /// T8b minor: the reopen metric is zero when the guard is disabled (the
+    /// table is not consulted by retention), while the hour is still processed
+    /// and its marker cleared.
+    #[tokio::test]
+    async fn test_retention_flag_off_processes_reopened_hour_without_guard_metrics() {
+        let db = StatsDb::in_memory().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let hour = hour_of(now - 100 * 86_400_000);
+        db.insert_batch(&[entry(hour + 1, "flag-off.example", "allowed")])
+            .await
+            .unwrap();
+        assert_eq!(dirty_marker_hours(&db).await, vec![hour]);
+
+        let report = db
+            .cleanup_retention_with_policy(90, 365, false)
+            .await
+            .unwrap();
+        assert_eq!(report.reopened_hours, 0);
+        assert_eq!(report.skipped_hours, 0);
+        assert_eq!(report.skip_error, None);
+        assert_eq!(report.aggregated_hours, 1);
+        assert_eq!(hour_totals(&db, hour).await, (1, 0, 0));
+        assert_eq!(dirty_marker_hours(&db).await, Vec::<i64>::new());
     }
 }

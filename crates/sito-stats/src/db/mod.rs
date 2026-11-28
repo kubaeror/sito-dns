@@ -228,8 +228,12 @@ struct RetentionRollupState {
     existing: StoredTops,
     /// `(queries, blocked, cached)` stored for the hour before this sweep.
     existing_counts: (i64, i64, i64),
-    /// Counters aggregated by the chunks this sweep has committed so far.
+    /// Counters aggregated by the chunks this epoch has committed so far.
     cumulative: (i64, i64, i64),
+    /// The conceptual complete value (`existing + cumulative`) last written.
+    /// Used to add only the progress since that write to the row read inside
+    /// the next chunk transaction, and to detect a concurrent rollup deletion.
+    last_written: Option<StoredHourRollup>,
 }
 
 /// Per-hour merge state for the bounded keep-aggregates clear.

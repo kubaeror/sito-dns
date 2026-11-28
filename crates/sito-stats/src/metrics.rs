@@ -1884,7 +1884,7 @@ impl MetricsRegistry {
         out.push_str("# TYPE sito_stats_retention_skipped_hours_total counter\n");
         let _ = writeln!(
             out,
-            "sito_stats_retention_skipped_hours_total {}",
+            "sito_stats_retention_skipped_hours_total{{reason=\"row_free\"}} {}",
             self.stats_retention_skipped_hours_total
                 .load(Ordering::Relaxed)
         );
@@ -2691,7 +2691,7 @@ sito_stats_retention_rollup_deleted_rows_total 0
 sito_stats_retention_failures_total 0
 # HELP sito_stats_retention_skipped_hours_total Closed row-free hours skipped by the conservative guard (not a performance signal)
 # TYPE sito_stats_retention_skipped_hours_total counter
-sito_stats_retention_skipped_hours_total 0
+sito_stats_retention_skipped_hours_total{reason="row_free"} 0
 # HELP sito_stats_retention_reopened_hours_total Hours processed while a late-row dirty marker was present
 # TYPE sito_stats_retention_reopened_hours_total counter
 sito_stats_retention_reopened_hours_total 0
@@ -3182,7 +3182,9 @@ mod allocation_tests {
         reg.record_retention_guard(&report);
 
         let rendered = reg.render_prometheus();
-        assert!(rendered.contains("sito_stats_retention_skipped_hours_total 2"));
+        assert!(
+            rendered.contains("sito_stats_retention_skipped_hours_total{reason=\"row_free\"} 2")
+        );
         assert!(rendered.contains("sito_stats_retention_reopened_hours_total 1"));
         assert!(rendered.contains("sito_stats_retention_markers_cleaned_total 3"));
         assert!(rendered.contains("sito_stats_retention_dirty_hours 4"));
@@ -3194,7 +3196,9 @@ mod allocation_tests {
 
         reg.record_retention_guard(&report);
         let rendered = reg.render_prometheus();
-        assert!(rendered.contains("sito_stats_retention_skipped_hours_total 4"));
+        assert!(
+            rendered.contains("sito_stats_retention_skipped_hours_total{reason=\"row_free\"} 4")
+        );
         assert!(
             rendered.contains("sito_stats_retention_skip_errors_total{reason=\"table_missing\"} 2")
         );
