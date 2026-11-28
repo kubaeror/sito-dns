@@ -256,7 +256,7 @@ and re-run the upgrade without the opt-out.
 
 The command and startup both restore the data-directory ownership even under
 `sudo`: every file created or changed (`stats.db`, `-wal`/`-shm`, `stats-salt`,
-the `.bak`) is restored to the owner of the existing `stats.db`, so the
+`querylog_cursor.key`, the `.bak`) is restored to the owner of the existing `stats.db`, so the
 `User=sito` service can open it again. Running the command as the service user
 (`sudo -u sito sito db migrate ...`) also avoids the issue.
 

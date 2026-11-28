@@ -352,8 +352,10 @@ pub fn migration_created_paths(
     for suffix in ["", "-wal", "-shm", "-journal"] {
         paths.push(path_with_suffix(db_path, suffix));
     }
-    // `load_or_create_salt` creates `<data_dir>/stats-salt` during the open.
+    // Opening the stats database creates `<data_dir>/stats-salt` and
+    // `<data_dir>/querylog_cursor.key`.
     paths.push(data_dir.join("stats-salt"));
+    paths.push(data_dir.join("querylog_cursor.key"));
     paths.push(data_dir.join(DB_MIGRATE_LOCK_FILE));
     if let Some(backup) = backup_path {
         paths.push(backup.to_path_buf());

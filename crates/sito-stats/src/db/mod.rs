@@ -83,6 +83,9 @@ const DIRTY_HOUR_REASON_CLOSED_HOUR_INSERT: &str = "closed_hour_insert";
 /// Per-install salt file name under the stats data directory.
 const SALT_FILE_NAME: &str = "stats-salt";
 
+/// Per-install HMAC key for query-log cursors, under the stats data directory.
+const CURSOR_KEY_FILE_NAME: &str = "querylog_cursor.key";
+
 /// Schema version written by this binary into `stats_meta.schema_version`.
 ///
 /// Version 1 is implicit: databases written by 1.9.x do not have the marker.
@@ -506,6 +509,9 @@ pub struct StatsDb {
     db_path: Option<PathBuf>,
     /// Per-install key for hashing rollup client identifiers.
     salt: Arc<[u8; 32]>,
+    /// Per-install HMAC key for query-log cursors. Never exposed to callers;
+    /// only the cursor encode/decode helpers receive it.
+    cursor_key: Arc<cursor::CursorKey>,
     /// Live policy used by the compatibility retention wrapper, rollup merge
     /// and one-time rollup backfill. Shared across clones so a hot config
     /// apply changes the policy for every handle without a restart.
@@ -627,10 +633,10 @@ async fn load_existing_hour_rollup(
     )
 }
 
-fn random_salt() -> [u8; 32] {
-    let mut salt = [0u8; 32];
-    rand::rng().fill(&mut salt);
-    salt
+fn random_secret() -> [u8; 32] {
+    let mut secret = [0u8; 32];
+    rand::rng().fill(&mut secret);
+    secret
 }
 
 #[cfg(unix)]
@@ -701,16 +707,47 @@ fn ensure_private_db_file(path: &Path) -> Result<(), StatsError> {
 /// when it does not exist. A short/corrupt salt is a hard error: regenerating
 /// it would silently change every stored rollup hash.
 fn load_or_create_salt(directory: &Path) -> Result<[u8; 32], StatsError> {
+    load_or_create_secret(
+        directory,
+        SALT_FILE_NAME,
+        "stats salt",
+        "Restore the original salt; deleting it changes every stored rollup hash.",
+    )
+}
+
+/// Loads the per-install cursor HMAC key, creating it atomically with mode
+/// 0600 when it does not exist. A short/corrupt key is a hard error (fail
+/// closed): regenerating it silently would invalidate every outstanding cursor
+/// without the operator asking for a rotation.
+fn load_or_create_cursor_key(directory: &Path) -> Result<[u8; 32], StatsError> {
+    load_or_create_secret(
+        directory,
+        CURSOR_KEY_FILE_NAME,
+        "query-log cursor key",
+        "Restore the original key, or delete this file to generate a new one. \
+         A new key rotates the cursor secret and invalidates every outstanding \
+         cursor (clients restart from the first page).",
+    )
+}
+
+/// Shared 32-byte secret loader: atomic `create_new` at mode 0600, symlinks
+/// refused, existing permissions repaired, and corrupt lengths rejected.
+fn load_or_create_secret(
+    directory: &Path,
+    file_name: &str,
+    label: &str,
+    recovery_hint: &str,
+) -> Result<[u8; 32], StatsError> {
     use std::io::Write;
 
-    let path = directory.join(SALT_FILE_NAME);
+    let path = directory.join(file_name);
     std::fs::create_dir_all(directory)?;
     if let Ok(meta) = std::fs::symlink_metadata(&path)
         && meta.file_type().is_symlink()
     {
         return Err(StatsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("refusing to use symlinked stats salt '{}'", path.display()),
+            format!("refusing to use symlinked {label} '{}'", path.display()),
         )));
     }
 
@@ -726,26 +763,26 @@ fn load_or_create_salt(directory: &Path) -> Result<[u8; 32], StatsError> {
 
     match options.write(true).create_new(true).open(&path) {
         Ok(mut file) => {
-            let salt = random_salt();
-            file.write_all(&salt)?;
+            let secret = random_secret();
+            file.write_all(&secret)?;
             file.sync_all()?;
             set_private_permissions(&path)?;
-            Ok(salt)
+            Ok(secret)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Repair permissions on an existing file before reading it.
             set_private_permissions(&path)?;
             let bytes = std::fs::read(&path)?;
-            let salt: [u8; 32] = bytes.try_into().map_err(|_| {
+            let secret: [u8; 32] = bytes.try_into().map_err(|_| {
                 StatsError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
-                        "stats salt '{}' must contain exactly 32 bytes",
+                        "{label} '{}' must contain exactly 32 bytes. {recovery_hint}",
                         path.display()
                     ),
                 ))
             })?;
-            Ok(salt)
+            Ok(secret)
         }
         Err(e) => Err(e.into()),
     }

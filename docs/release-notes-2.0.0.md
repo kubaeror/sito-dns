@@ -58,7 +58,10 @@ remains **1.9.5** until that tag is published.
   updater (systemd/Docker refusal, locking, rollback, signature policy).
 - Bounded stats retention, keyed rollup PII hashing, live-tail clone gating and
   a cached dashboard aggregate; explicit schema/PII migration with a `0600`
-  backup and fail-closed startup.
+  backup and fail-closed startup. Query-log cursors are tamper-evident:
+  HMAC-SHA256-16 over the version/position/filter payload, keyed by a `0600`
+  `<data_dir>/querylog_cursor.key`; v1 cursors and rotated keys fail closed
+  with `400`/restart from the first page.
 - ADR-0011 default-deny DNS client ACL for fresh wizard installs, with
   compatibility `allow` for upgrades/headless installs, hot reload and HA
   provisioning/capability gates.
@@ -91,7 +94,8 @@ index is BC-1 through BC-12:
 ## Upgrade
 
 1. Back up the whole data directory and `config.toml` (including `users.toml`,
-   `totp.key`, `stats.db`, `stats-salt`, ACME material and HA state/watermark).
+   `totp.key`, `stats.db`, `stats-salt`, `querylog_cursor.key`, ACME material
+   and HA state/watermark).
 2. Stop the service.
 3. Migrate the config and review the report:
 

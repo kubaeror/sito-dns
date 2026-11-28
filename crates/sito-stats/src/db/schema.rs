@@ -1,5 +1,6 @@
 //! Schema creation, additive migrations, and rollup PII backfill.
 
+use super::cursor::CursorKey;
 #[allow(clippy::wildcard_imports, unused_imports)]
 use super::*;
 
@@ -33,7 +34,8 @@ impl StatsDb {
             .connect_with(connection_options)
             .await?;
 
-        let db = Self::new(pool, None, random_salt(), options);
+        let cursor_key = CursorKey::new(&random_secret());
+        let db = Self::new(pool, None, random_secret(), cursor_key, options);
         db.run_migrations_with_mode(options.migration_mode).await?;
         Self::cleanup_dirty_markers_on_open(&db).await;
         db.backfill_rollup_pii().await?;
@@ -47,8 +49,9 @@ impl StatsDb {
     }
 
     /// Opens or creates a SQLite database on disk with an explicit rollup
-    /// client-name policy. The per-install salt lives next to the database as
-    /// `<data_dir>/stats-salt`.
+    /// client-name policy. The per-install salt and cursor HMAC key live next
+    /// to the database as `<data_dir>/stats-salt` and
+    /// `<data_dir>/querylog_cursor.key`.
     pub async fn open_with_rollup_client_names(
         db_path: impl AsRef<Path>,
         rollup_client_names: bool,
@@ -77,6 +80,7 @@ impl StatsDb {
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         tokio::fs::create_dir_all(&directory).await?;
         let salt = load_or_create_salt(&directory)?;
+        let cursor_key = CursorKey::new(&load_or_create_cursor_key(&directory)?);
         ensure_private_db_file(&path)?;
 
         let connection_options = SqliteConnectOptions::new()
@@ -95,7 +99,7 @@ impl StatsDb {
             .connect_with(connection_options)
             .await?;
 
-        let db = Self::new(pool, Some(path), salt, options);
+        let db = Self::new(pool, Some(path), salt, cursor_key, options);
         db.run_migrations_with_mode(options.migration_mode).await?;
         Self::cleanup_dirty_markers_on_open(&db).await;
         db.repair_permissions()?;
@@ -108,12 +112,14 @@ impl StatsDb {
         pool: Pool<Sqlite>,
         db_path: Option<PathBuf>,
         salt: [u8; 32],
+        cursor_key: CursorKey,
         options: StatsOpenOptions,
     ) -> Self {
         Self {
             pool,
             db_path,
             salt: Arc::new(salt),
+            cursor_key: Arc::new(cursor_key),
             rollup_client_names: Arc::new(AtomicBool::new(options.rollup_client_names)),
             maintenance_lock: Arc::new(tokio::sync::Mutex::new(())),
             cache: Arc::new(StatsCache::default()),
@@ -458,9 +464,10 @@ impl StatsDb {
         parse_schema_version(&raw)
     }
 
-    /// Repairs permissions on the database file and WAL/SHM sidecars so a
-    /// pre-existing loose `stats.db` cannot leak query history to other local
-    /// users. No-op for in-memory databases.
+    /// Repairs permissions on the database file, its WAL/SHM sidecars and the
+    /// per-install secrets so a pre-existing loose file cannot leak query
+    /// history or key material to other local users. No-op for in-memory
+    /// databases.
     pub fn repair_permissions(&self) -> Result<(), StatsError> {
         let Some(ref path) = self.db_path else {
             return Ok(());
@@ -469,6 +476,10 @@ impl StatsDb {
             let mut candidate = path.as_os_str().to_os_string();
             candidate.push(suffix);
             set_private_permissions(Path::new(&candidate))?;
+        }
+        if let Some(directory) = path.parent() {
+            set_private_permissions(&directory.join(SALT_FILE_NAME))?;
+            set_private_permissions(&directory.join(CURSOR_KEY_FILE_NAME))?;
         }
         Ok(())
     }

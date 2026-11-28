@@ -690,7 +690,10 @@ key before any retention task starts.
 > serialized. Large clears are vacuumed (and a resumed clear vacuums when its
 > completing run empties the detailed log) and
 > SQLite runs with `secure_delete=ON`. Rollup client IPs are keyed BLAKE3
-> hashes using `<data_dir>/stats-salt` (0600); client names are omitted unless
+> hashes using `<data_dir>/stats-salt` (0600). Query-log cursors are
+> tamper-evident with HMAC-SHA256 keyed by `<data_dir>/querylog_cursor.key`
+> (0600); deleting or replacing that key invalidates all outstanding cursors,
+> and clients restart from the first page. Client names are omitted unless
 > `rollup_client_names = true`. Switching `rollup_client_names` from `true` to
 > `false` scrubs names from existing rollups immediately on a live config
 > apply (the scrub runs in one `BEGIN IMMEDIATE` transaction, so it waits for
@@ -698,7 +701,7 @@ key before any retention task starts.
 > Startup re-runs the same sync if the marker did not commit. Archived
 > per-client rows therefore show the keyed hash (`blake3:…`) instead of a raw
 > address for data older than the detailed query-log retention. Symlinked
-> `stats.db` or `stats-salt` paths are refused. Hashes written by the
+> `stats.db`, `stats-salt` or `querylog_cursor.key` paths are refused. Hashes written by the
 > unreleased pre-release base may use the legacy `b3:` prefix; both prefixes
 > are recognized and are never re-hashed. Existing raw
 > rollups are hashed once on startup by the database backfill; existing raw
