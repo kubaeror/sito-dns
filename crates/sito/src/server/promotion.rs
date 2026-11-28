@@ -715,13 +715,12 @@ impl PromotionHost for RuntimePromotionHost {
                 coordinator.clone(),
                 master_shutdown_rx,
             );
-            if let Ok(mut slot) = self.state.master_shutdown.lock() {
-                *slot = Some(master_shutdown_tx);
-            }
-            if let Ok(mut slot) = self.state.master_handle.lock() {
-                *slot = Some(handle);
-            }
-
+            // Poisoned locks must not drop the freshly spawned listener:
+            // dropping the handle detaches the task and the shutdown sender
+            // would never reach it.
+            *sito_core::sync::lock_or_recover(&self.state.master_shutdown) =
+                Some(master_shutdown_tx);
+            *sito_core::sync::lock_or_recover(&self.state.master_handle) = Some(handle);
             // Fail closed: the spawned listener reports TLS-init/bind/refusal
             // failures asynchronously. Only install the coordinator and mark
             // the node writable once the listener is actually active;

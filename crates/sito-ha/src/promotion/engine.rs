@@ -25,7 +25,7 @@ use sito_ha_types::bundle::{AppliedWatermark, ConfigBundle};
 use sito_ha_types::config::PromotionConfig;
 use sito_ha_types::status::PublicationState;
 use sito_stats::MetricsRegistry;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::error::HaError;
 use crate::witness::{AcquireRequest, LeaseInfo, LeaseRecord, RenewRequest};
@@ -2911,13 +2911,50 @@ impl PromotionEngine {
         }
     }
 
+    /// Latches an in-memory fence when the durable fence state is unreadable.
+    ///
+    /// The supervisor treats `PromotionOutcome::Fenced` as terminal, so this is
+    /// sticky for the lifetime of the process: a later successful marker read
+    /// does not resume serving. A restart re-runs `boot`, which fails closed on
+    /// the same marker instead of trusting this in-memory flag.
+    fn latch_unreadable_fence(&self, error: &HaError) {
+        error!(
+            node_id = %self.node_id,
+            error = %error,
+            "HA fence marker is unreadable; fencing in memory until reconciliation"
+        );
+        // Mirror the local (non-persisting) steps of `fence`: stop publishing
+        // before reporting the terminal state, then clear any leased fields.
+        self.host.stop_publishing();
+        self.host.close_replication_sessions("fenced");
+        self.host
+            .set_writable(false, Some("ha_promotion_fenced".to_string()));
+        let mut inner = self.lock();
+        inner.snapshot.fenced = true;
+        inner.snapshot.phase = PromotionPhase::Fenced;
+        inner.snapshot.reason = Some("fenced_until_reconciled".to_string());
+        inner.snapshot.lease_revision = None;
+        inner.snapshot.lease_expires_unix_ms = None;
+        inner.snapshot.lease_expires_in_secs = None;
+        inner.snapshot.lease_held = false;
+        inner.snapshot.witness_reachable = false;
+        inner.grant = None;
+        inner.deadline = None;
+    }
+
     fn is_fenced(&self) -> bool {
         // A marker read/parse failure must fail closed: `FenceStore::load`
         // documents that a corrupt marker refuses startup, and at runtime an
         // unreadable fence must not let the engine resume serving/publishing.
+        // The error is logged and latched into the snapshot/host (sticky; see
+        // `latch_unreadable_fence`), so status observers see `fenced: true`
+        // even though this predicate is re-evaluated on every call.
         match self.fence.load() {
             Ok(marker) => marker.is_some() || self.lock().snapshot.fenced,
-            Err(_) => true,
+            Err(error) => {
+                self.latch_unreadable_fence(&error);
+                true
+            }
         }
     }
 

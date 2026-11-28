@@ -1501,6 +1501,31 @@ async fn unreadable_fence_marker_fails_closed_at_runtime() {
         PromotionOutcome::Fenced,
         "an unreadable fence marker must fail closed"
     );
+    let snapshot = engine.snapshot();
+    assert!(snapshot.fenced, "status must report fenced: true");
+    assert_eq!(snapshot.phase, PromotionPhase::Fenced);
+    assert_eq!(snapshot.reason.as_deref(), Some("fenced_until_reconciled"));
+    assert!(!snapshot.lease_held, "a fence must not advertise a lease");
+    assert_eq!(snapshot.lease_revision, None);
+    assert_eq!(snapshot.lease_expires_unix_ms, None);
+    assert!(!harness.host.writable.load(Ordering::SeqCst));
+    assert!(
+        harness
+            .events()
+            .iter()
+            .any(|event| event == "stop_publishing"),
+        "the fail-closed path must stop the replication listener"
+    );
+
+    // The in-memory latch is sticky: repairing the path is not enough to
+    // resume in this process; the predicate still reports fenced.
+    std::fs::remove_dir(&marker).unwrap();
+    assert_eq!(
+        engine.start_master().await,
+        PromotionOutcome::Fenced,
+        "a latched fence must not clear without a restart"
+    );
+    assert!(engine.snapshot().fenced);
 }
 
 #[tokio::test]

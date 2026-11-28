@@ -99,7 +99,9 @@ temp-file/rename/cleanup pattern as the API/config paths:
   one consumer can win. If the staged file is unreadable or malformed the
   consume returns `Invalid` (fail closed) and removes the file; after a
   successful consume it removes the one-shot file. `discard` is best effort
-  because age/identity checks reject any confirmation left behind.
+  after the decision to abandon the confirmation: a failed removal can leave a
+  still-valid file, but `consume`'s atomic rename still lets at most one later
+  attempt take it, and the next boot discards it.
 - `promotion::state`, `rotation` and `witness::store` remove a temp/probe/failed
   backup candidate after the real rename either succeeded or did not happen. A
   failure leaves a stray file; it cannot corrupt the live state because the
@@ -141,8 +143,20 @@ and their failure has an explicit fail-safe fallback:
 `.ok()` and fell back to the in-memory flag. That failed open: an unreadable or
 corrupt marker in a long-running process could let the node resume serving even
 though `FenceStore` documents that a corrupt marker must refuse startup. It now
-treats any load error as fenced and is deliberately **not** in the allowlist;
-`unreadable_fence_marker_fails_closed_at_runtime` pins the behavior.
+logs the `HaError`, stops publishing, sets the host non-writable and records
+`fenced: true` / phase `fenced` / reason `fenced_until_reconciled` with the lease
+fields cleared, so `PromotionStatus` matches the supervisor's decision. It is
+deliberately **not** in the allowlist;
+`unreadable_fence_marker_fails_closed_at_runtime` pins the status and host
+state.
+
+The latch is sticky for the process lifetime: the supervisor treats
+`PromotionOutcome::Fenced` as terminal and exits its role loop, while
+`is_fenced` is still re-evaluated by late error paths. A later successful marker
+read therefore does not resume serving; after an operator repairs the marker the
+node must restart, and `boot` re-checks it on disk. The predicate's in-memory
+result and the supervisor's terminal outcome are intentionally the same decision,
+but only the supervisor's exit ends the supervisor task.
 
 ## Poison recovery is not a swallow
 
