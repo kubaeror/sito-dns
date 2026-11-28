@@ -43,10 +43,13 @@ pub struct QueryLogQueryParams {
     pub qtype: Option<u16>,
     pub from: Option<i64>,
     pub to: Option<i64>,
-    /// Opaque cursor from the previous response's `next_cursor`.
+    /// Opaque, server-keyed v2 cursor from the previous response's
+    /// `next_cursor`.
     ///
-    /// Bound to the other filter parameters: reusing it with a different
-    /// filter set returns `400 Bad Request`.
+    /// Tamper-evident: the version, position and filter binding are covered by
+    /// an HMAC-SHA256 tag. Bound to the other filter parameters: reusing it
+    /// with a different filter set returns `400 Bad Request`. Treat it as an
+    /// uninterpreted string; its internal format may change.
     pub cursor: Option<String>,
     /// Page size, clamped to `1..=500`. Defaults to `50`.
     pub limit: Option<usize>,

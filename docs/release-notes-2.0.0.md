@@ -60,8 +60,8 @@ remains **1.9.5** until that tag is published.
   a cached dashboard aggregate; explicit schema/PII migration with a `0600`
   backup and fail-closed startup. Query-log cursors are tamper-evident:
   HMAC-SHA256-16 over the version/position/filter payload, keyed by a `0600`
-  `<data_dir>/querylog_cursor.key`; v1 cursors and rotated keys fail closed
-  with `400`/restart from the first page.
+  `<data_dir>/querylog_cursor.key`; v1 cursors and keys replaced between starts
+  fail closed on the next start with `400`/restart from the first page.
 - ADR-0011 default-deny DNS client ACL for fresh wizard installs, with
   compatibility `allow` for upgrades/headless installs, hot reload and HA
   provisioning/capability gates.
