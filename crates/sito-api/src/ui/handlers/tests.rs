@@ -5326,6 +5326,31 @@ async fn test_upstreams_per_domain_add_edit_delete_round_trip() {
         Vec::<u32>::new()
     );
 
+    // A page loaded before `original_weights` existed must still deserialize
+    // (safe 409), not fail form extraction with 422.
+    let legacy_form: UpdatePerDomainUpstreamForm = serde_json::from_value(serde_json::json!({
+        "index": 0,
+        "original_domains": "corp.example",
+        "original_servers": "10.0.0.53:53",
+        "domains": "corp.example",
+        "servers": "10.0.0.53:53",
+        "weights": "2"
+    }))
+    .expect("missing original_weights defaults");
+    assert_eq!(legacy_form.original_weights, "");
+    let legacy_stale = upstreams_per_domain_update_handler(
+        State(ctx.clone()),
+        Extension(ApplyHooks::default()),
+        session_headers(&session),
+        Form(legacy_form),
+    )
+    .await;
+    assert_eq!(legacy_stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        ctx.config.load().upstream.per_domain[0].weights,
+        Vec::<u32>::new()
+    );
+
     let response = upstreams_per_domain_delete_handler(
         State(ctx.clone()),
         Extension(ApplyHooks::default()),

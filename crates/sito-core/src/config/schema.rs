@@ -1350,17 +1350,20 @@ impl UpstreamConfig {
     /// Validates one per-domain suffix using the same domain normalization as
     /// the runtime router.
     ///
-    /// The runtime accepts a leading wildcard or dot as a suffix marker and
-    /// then normalizes the remaining name (IDNA to punycode, lowercasing,
-    /// trailing-dot removal). Validating the same candidate here rejects a
-    /// suffix that could only be silently filtered at apply time, while still
-    /// accepting the documented `*.lan` form. Internal wildcard labels, empty
+    /// The runtime lowercases, strips every leading wildcard/dot marker and
+    /// every trailing dot, then calls `NormalizedDomain::parse_idna`
+    /// (`crates/sito-upstream/src/manager.rs::clean_rule_domain`). This
+    /// validator mirrors that pipeline exactly so a suffix that loads and
+    /// matches at runtime is never rejected here, and vice versa. In
+    /// particular UTS46 dot equivalents (for example `。` and `．`) and
+    /// repeated/trailing dots remain valid. Internal wildcard labels, empty
     /// labels, the root and invalid IDNA are rejected.
     fn validate_per_domain_suffix(domain: &str, field: &str) -> Result<(), ConfigError> {
-        let candidate = domain
-            .trim()
+        let lowered = domain.trim().to_lowercase();
+        let candidate = lowered
             .trim_start_matches('*')
-            .trim_start_matches('.');
+            .trim_start_matches('.')
+            .trim_end_matches('.');
         if candidate.is_empty() || candidate.contains('*') {
             return Err(ConfigError::validation(
                 field,
@@ -1369,7 +1372,7 @@ impl UpstreamConfig {
                 ),
             ));
         }
-        NormalizedDomain::parse(candidate).map_err(|e| {
+        NormalizedDomain::parse_idna(candidate).map_err(|e| {
             ConfigError::validation(field, format!("invalid per-domain suffix '{domain}': {e}"))
         })?;
         Ok(())

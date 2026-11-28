@@ -364,6 +364,10 @@ pub struct UpdatePerDomainUpstreamForm {
     pub original_domains: String,
     pub original_servers: String,
     /// Effective weights echoed by the form; a weight-only edit changes this.
+    /// Defaulted so a page loaded before this field existed is a safe 409
+    /// (an empty value never matches the non-empty effective list) instead of
+    /// an extractor 422.
+    #[serde(default)]
     pub original_weights: String,
     pub domains: String,
     pub servers: String,
@@ -428,6 +432,9 @@ pub struct DeletePerDomainUpstreamForm {
     pub original_domains: String,
     pub original_servers: String,
     /// Effective weights echoed by the form; a weight-only edit changes this.
+    /// Defaulted so a page loaded before this field existed is a safe 409
+    /// instead of an extractor 422.
+    #[serde(default)]
     pub original_weights: String,
 }
 

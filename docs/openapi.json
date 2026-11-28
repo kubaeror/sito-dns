@@ -6234,14 +6234,16 @@
             "items": {
               "type": "string"
             },
-            "description": "Domain suffixes routed by this rule. At least one entry is required;\neach value is validated with the core domain normalizer (IDNA and\n`*.suffix` accepted) and normalized at runtime."
+            "description": "Domain suffixes routed by this rule. At least one entry is required;\neach value is validated with the core domain normalizer (IDNA,\nUTS46 dot equivalents, trailing dots and `*.suffix` accepted) and\nnormalized at runtime.",
+            "minItems": 1
           },
           "servers": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Upstream targets for the matching domains (same syntax and SSRF rules\nas the global `servers` list)."
+            "description": "Upstream targets for the matching domains (same syntax and SSRF rules\nas the global `servers` list). At least one entry is required.",
+            "minItems": 1
           },
           "weights": {
             "type": [

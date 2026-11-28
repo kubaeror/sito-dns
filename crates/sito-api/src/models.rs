@@ -354,11 +354,14 @@ fn default_a_record() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PerDomainUpstreamDto {
     /// Domain suffixes routed by this rule. At least one entry is required;
-    /// each value is validated with the core domain normalizer (IDNA and
-    /// `*.suffix` accepted) and normalized at runtime.
+    /// each value is validated with the core domain normalizer (IDNA,
+    /// UTS46 dot equivalents, trailing dots and `*.suffix` accepted) and
+    /// normalized at runtime.
+    #[schema(min_items = 1)]
     pub domains: Vec<String>,
     /// Upstream targets for the matching domains (same syntax and SSRF rules
-    /// as the global `servers` list).
+    /// as the global `servers` list). At least one entry is required.
+    #[schema(min_items = 1)]
     pub servers: Vec<String>,
     /// Optional weights index-aligned with `servers`, each in `1..=100`.
     ///

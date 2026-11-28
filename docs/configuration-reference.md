@@ -262,7 +262,7 @@ servers = ["udp://192.168.1.1:53"]
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `per_domain.domains` | array of strings | required | Domain suffixes served by this rule. Each value is validated with the core domain normalizer (raw IDN is accepted and converted to punycode at runtime; `*.suffix` and a leading-dot suffix are accepted; empty labels, invalid IDNA and wildcard-only entries are rejected with `upstream.per_domain[i].domains[j]`). |
+| `per_domain.domains` | array of strings | required | Domain suffixes served by this rule. Each value uses the runtime's exact normalization: lowercase, strip leading wildcard/dot markers and trailing dots, then IDNA-to-punycode with UTS46 dot equivalents (`。`, `．`). Raw IDN, `*.suffix`, leading-dot suffixes and repeated/trailing dots are accepted; empty labels, invalid IDNA, internal wildcards and wildcard-only entries are rejected with `upstream.per_domain[i].domains[j]`. |
 | `per_domain.servers` | array of strings | required | Upstream targets for the matching domains. Same syntax and SSRF rules as `upstream.servers`. |
 | `per_domain.weights` | array of integers | `[]` | Optional weights for this rule, index-aligned with `per_domain.servers` and using the same `1`–`100` bounds and `load_balance` semantics as `upstream.weights`. The REST DTO and the per-domain editor expose the list as `weights`; on update an omitted field preserves the stored weights when the server list stays at the same index (a domains-only edit keeps them), an explicit `[]` clears them, and a new/changed server list without weights uses the default `1`. The UI drops a list it normalizes back to all `1` so default documents stay minimal. |
 

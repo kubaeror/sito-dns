@@ -855,13 +855,21 @@ fn test_upstream_per_domain_requires_domains_and_servers() {
 fn test_per_domain_upstream_suffixes_validate_syntax_and_idna() {
     let document = format!(
         "{TEST_BASE}[[upstream.per_domain]]\n\
-         domains = [\"MÜNCHEN.de.\", \"*.lan\", \".internal\"]\n\
+         domains = [\"MÜNCHEN.de.\", \"*.lan\", \".internal\", \"münchen。de\", \"example．com\", \"lan..\"]\n\
          servers = [\"192.168.1.1\"]\n"
     );
-    let config = Config::from_toml_str(&document).expect("IDNA and wildcard suffixes are valid");
+    let config = Config::from_toml_str(&document)
+        .expect("IDNA, UTS46-dot, wildcard and trailing-dot suffixes are valid");
     assert_eq!(
         config.upstream.per_domain[0].domains,
-        vec!["MÜNCHEN.de.", "*.lan", ".internal"]
+        vec![
+            "MÜNCHEN.de.",
+            "*.lan",
+            ".internal",
+            "münchen。de",
+            "example．com",
+            "lan.."
+        ]
     );
 
     expect_validation_field(
@@ -892,6 +900,14 @@ fn test_per_domain_upstream_suffixes_validate_syntax_and_idna() {
         &format!(
             "{TEST_BASE}[[upstream.per_domain]]\n\
              domains = [\"*\"]\n\
+             servers = [\"192.168.1.1\"]\n"
+        ),
+        "upstream.per_domain[0].domains[0]",
+    );
+    expect_validation_field(
+        &format!(
+            "{TEST_BASE}[[upstream.per_domain]]\n\
+             domains = [\"lan.*.example\"]\n\
              servers = [\"192.168.1.1\"]\n"
         ),
         "upstream.per_domain[0].domains[0]",
