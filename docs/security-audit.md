@@ -1,9 +1,14 @@
-# Security Review and Threat Model (2.0.0 final)
+# Security Review and Threat Model (2.0.0, historical at `39ba6da`)
 
-**Reviewed tree:** `39ba6da71f1068dd7da2ebf339909328bff2df26` (`39ba6da`, 2026-11-27)
+**Reviewed tree (historical):** `39ba6da71f1068dd7da2ebf339909328bff2df26`
+(`39ba6da`, 2026-11-27)
 **Workspace version:** `2.0.0`; the `v2.0.0` tag and publication are the
-release-manager steps (H10), not a code change. This page describes the
-frozen 2.0.0 release tree.
+release-manager steps (H10), not a code change.
+**Current tree:** `9d78f47` (T0–T13/T16/T11 merged). This document describes
+what was reviewed at `39ba6da`; it is **not** a security sign-off on `9d78f47`.
+The H4 review update against the current tree is pending T15. Delivered
+implementation evidence for R-6/R-14/R-16/R-18/R-20 was added after that review
+and is labeled where it appears.
 **Reviewer:** security reviewer (H4), read-only review of the implementation,
 tests and release configuration.
 
@@ -132,15 +137,16 @@ referenced modules are the implementation of record.
 
 ## 3. Verification
 
-The frozen full gate is green on `39ba6da` and on the final `ec66274` (runtime
+The historical full gate was green on `39ba6da` and on `ec66274` (runtime
 code still `39ba6da`; version `a8ac3a3`): fmt, clippy
 all-features/all-targets
 `-D warnings`, `cargo test --workspace --all-features --locked` (65 suites,
 **2,469 passed / 0 failed / 5 ignored**), `cargo test --workspace --locked`
 (**2,229 passed / 0 failed / 5 ignored**), `cargo deny check`, catalog check,
-and the docs/config/migration/test-matrix/fuzz/bench checks. This review did not
-rerun the full workspace suite; it reran the focused checks below on the same
-SHA.
+and the docs/config/migration/test-matrix/fuzz/bench checks. That evidence is
+historical and not valid for `9d78f47`; T15 re-runs the gate there. This review
+did not rerun the full workspace suite; it reran the focused checks below on
+`39ba6da`.
 
 ```bash
 cargo deny check
@@ -161,16 +167,16 @@ git diff --check
 ```
 
 Results are recorded in the [review §12](phase3-security-review.md#12-verification-evidence).
-`cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`,
+`cargo deny check` reported `advisories ok, bans ok, licenses ok, sources ok`,
 with the expected `advisory-not-detected` warning for the two reviewed
-suppressions. The H1 24-hour fuzz campaign is green at `39ba6da` (run
-45922217501, 25/25 fuzz jobs, zero crash artifacts); the H2 live soak is
-release-checklist evidence still in progress (458/458 probes healthy, 0 error
-lines, 0 restarts; operator selected the 3-day minimum, due about
-`2026-11-30T09:38Z`) and is not claimed by this review. The H3 DNAME
+suppressions. The historical H1 24-hour fuzz campaign is green at `39ba6da`
+(run 45922217501, 25/25 fuzz jobs, zero crash artifacts); it must be re-run on
+`9d78f47`. The historical H2 soak ran on the `39ba6da` image and is superseded;
+the final soak is pending. The H3 DNAME
 acceptance, H6 version bump, H7/H8 upgrade E2E, installer and archived-installer
 E2E, local Gate 11 root lane and the thresholded benchmark gate (run 45998874503
-on `119e98b`, attempt 1) are green as recorded in the release checklist.
+on `119e98b`, attempt 1) were green on the pre-deferred tree and are re-run by
+T15 on `9d78f47`.
 
 ---
 
@@ -265,12 +271,12 @@ on `119e98b`, attempt 1) are green as recorded in the release checklist.
   `benches/baseline.json` and fails above the stored tolerance (the 2.0.0
   release baseline stores 50% because shared runner hosts varied by 20–35%;
   the default is 10%, with one retry). The checker fails closed on an
-  environment mismatch. The 2.0.0 release comparison passed on `119e98b`
-  (run 45998874503, 34 benchmarks, attempt 1).
-* The H1 24-hour fuzz campaign (five targets × five shards × 17,280 s) is green
-  at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash artifacts). The H2
-  live soak started `2026-11-27T10:38+01:00` and is in progress (458/458 probes
-  healthy, 0 error lines, 0 restarts; operator selected the 3-day minimum, due
-  about `2026-11-30T09:38Z`); it is release-checklist evidence with an owner,
-  and this review does not claim a completed soak before the accepted window is
-  recorded.
+  environment mismatch. The historical 2.0.0 release comparison passed on
+  `119e98b` (run 45998874503, 34 benchmarks, attempt 1); T15 runs the
+  current-tree comparison.
+* The H1 24-hour fuzz campaign (five targets × five shards × 17,280 s) was green
+  historically at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash
+  artifacts). The H2 historical run started on `sito-soak:39ba6da` and is
+  superseded. Neither is current-tree evidence: T15 re-runs H1 and H2 on
+  `9d78f47`, and this review does not claim a completed soak before the accepted
+  window is recorded.

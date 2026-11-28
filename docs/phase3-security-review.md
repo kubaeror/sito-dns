@@ -1,19 +1,23 @@
 # 2.0.0 Security Review and Threat Model Update
 
-**Date:** 2026-11-27
+**Date:** 2026-11-27 (historical review)
 **Commit:** `39ba6da71f1068dd7da2ebf339909328bff2df26` (`39ba6da`)
-**Scope:** frozen 2.0.0 release tree on `feat/2.0.0` (workspace version
+**Scope:** pre-deferred 2.0.0 release tree on `feat/2.0.0` (workspace version
 `2.0.0`; the `v2.0.0` tag and publication are release-manager steps);
-read-only code and release-configuration review
+read-only code and release-configuration review. This is **not** a sign-off on
+the current tree `9d78f47` (T0–T13/T16/T11 merged): the H4 review update on that
+commit is pending T15. Delivered implementation evidence added after this
+review (R-6/R-14/R-16/R-18/R-20, R-3) is marked in the residual register.
 **Companion documents:** [security audit and threat model](security-audit.md),
 [P0/P1 test matrix](audit6-test-matrix.md), [2.0 claim matrix](2.0-claim-matrix.md),
 [HA runbook](runbook-ha.md), [ADR-0010](adr/0010-ha-automatic-promotion.md),
 [ADR-0011](adr/0011-default-deny-dns-client-acl.md)
 
 This review updates the Phase 3 review originally run at
-`67269ea` on 2026-11-21 to the final 2.0.0 tree. The earlier review was correct
+`67269ea` on 2026-11-21 to the pre-deferred 2.0.0 tree. The earlier review was correct
 for its commit but several of its “deferred” gaps were delivered later; this
-document records what is true at `39ba6da`. Historical release notes and
+document records what is true at `39ba6da`. Later delivered controls are noted
+where their residual rows were updated. Historical release notes and
 point-in-time audits remain historical and are not rewritten.
 
 ## 1. Verdict
@@ -32,6 +36,7 @@ point-in-time audits remain historical and are not rewritten.
 | Secrets/unsafe/FFI | Key/state/cert/token modes, no private-key/token logging, five production unsafe modules and the advisory suppressions reviewed (§5, §6, §11). |
 | Supply chain/release | `cargo deny check` green; SHA-pinned actions, digest-pinned bases, SBOM/provenance/image-signature gates and the release-bound catalog pin reviewed. |
 | 2.0.0 security decision | **No security fix is required before the final tag.** The DNAME residual and the accepted operational/supply-chain residuals have owners and review dates in §13. |
+| Current tree `9d78f47` | **Review update pending T15.** The implementation evidence for the post-review controls is recorded, but this document's sign-off applies only to `39ba6da`. |
 
 No open P0. The only open P1 is R-1 (DNAME), accepted because the
 validate/strict path fails closed; the other P1 findings remain closed.
@@ -57,7 +62,7 @@ The review used the following evidence sources:
   `scripts/test-verify-release-gate.sh`, `scripts/test-release-workflow.sh`,
   `scripts/test-release-attestation-gate.sh`).
 - `cargo deny check` and `cargo tree` for the two suppressions.
-- The controller-recorded frozen full gate is green on `39ba6da` and on the final
+- The historical controller-recorded full gate was green on `39ba6da` and on
   `ec66274` (runtime code unchanged; version `a8ac3a3`): fmt, clippy
   all-features/all-targets `-D warnings`,
   `cargo test --workspace --all-features --locked` (65 suites, **2,469 passed /
@@ -224,7 +229,7 @@ publish only the non-regex subset, never a silently emptied set.
 `test_ip_identified_client_cannot_spoof_exception_with_untrusted_id`,
 `test_exception_requires_authenticated_identity`,
 `test_group_budget_failure_publishes_non_regex_subset`.
-The focused `sito-filter`/`sito-rewrites` suites are recorded in the frozen
+The focused `sito-filter`/`sito-rewrites` suites are recorded in the historical
 gate.
 
 **Residual risk.** A subscription-list publisher can still change blocking
@@ -333,7 +338,7 @@ generic; detailed reasons are on authenticated status endpoints.
 `test_backup_config_member_is_mode_0600`,
 `test_openapi_paths_match_router`,
 `test_openapi_security_schemes_and_operation_security`,
-`test_sensitive_responses_have_no_store_and_vary_cookie`; the frozen gate
+`test_sensitive_responses_have_no_store_and_vary_cookie`; the historical gate
 recorded 26 `config_v2` tests.
 
 **Residual risk.** The admin UI is plain HTTP by default and must be kept on
@@ -513,15 +518,15 @@ rewrite; `.github/workflows/artifact-e2e.yml` verifies checksums, cosign
 identity and every packaged binary's `--version`/`check-config`;
 `docker-build-push` scans `linux/amd64`, `linux/arm64` and `linux/arm/v7` from
 the published digest and runs the live DNS/health/API-v2/schema-v2 smoke.
-These checks were green in the frozen gate; H4 reran the catalog check and
+These checks were green in the historical gate; H4 reran the catalog check and
 `cargo deny`, not the GitHub-hosted release workflows.
 
 **Residual risk.** Image scanning fails only on **fixed** HIGH/CRITICAL
-findings; unfixed findings are reported but do not block (R-4). The H1 24-hour
-fuzz campaign is green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash
-artifacts); the H2 live soak is in progress (458/458 probes healthy, 0 error
-lines, 0 restarts; operator selected the 3-day minimum, due about
-`2026-11-30T09:38Z`) and is not claimed (R-2). The GitHub-hosted E4 scan and E5
+findings; unfixed findings are reported but do not block (R-4). The historical
+H1 24-hour fuzz campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz
+jobs, zero crash artifacts), and the historical H2 soak ran on the `39ba6da`
+image. Both are superseded for `9d78f47` and re-run by T15 (R-2). The
+GitHub-hosted E4 scan and E5
 root lane remain tag-time H10 evidence; the local Gate 11 root lane is green
 (see [release verification § HA ownership](release-verification.md#ha-certificate-ownership-evidence-root-gated-lane)).
 The Compose images stay pinned to `1.9.5` until the release manager moves them
@@ -548,7 +553,7 @@ release-bound by `CATALOG_SHA256` and the offline
 `python3 scripts/generate-catalog.py --check` → `catalog check passed`;
 `python3 scripts/test_check_bench_regression.py`,
 `bash scripts/test-release-workflow.sh`,
-`bash scripts/test-release-attestation-gate.sh` pass in the frozen gate.
+`bash scripts/test-release-attestation-gate.sh` pass in the historical gate.
 
 **Residual risk.** The two unmaintained-crate suppressions below; per-arch
 scanning ignores unfixed findings; and the release process still depends on
@@ -919,25 +924,27 @@ verifying the graph; both suppressions remain in place.
 
 ## 12. Verification evidence
 
-Run on `39ba6da` on 2026-11-27. The final controller-recorded frozen full gate
-ran on `ec66274` (runtime code frozen at `39ba6da`; version bump `a8ac3a3`;
-later `119e98b` is benchmark policy only) and is green: fmt; clippy
+**Historical review run.** Run on `39ba6da` on 2026-11-27. The historical
+controller-recorded full gate
+ran on `ec66274` (runtime code `39ba6da`; version bump `a8ac3a3`;
+later `119e98b` is benchmark policy only) and was green: fmt; clippy
 all-features/all-targets `-D warnings`; `cargo test --workspace
 --all-features --locked` 65 suites, **2,469 passed / 0 failed / 5 ignored**;
 `cargo test --workspace --locked` **2,229 passed / 0 failed / 5 ignored**;
 `cargo deny check`; catalog check and the
 docs/config/migration/test-matrix/fuzz/bench checks. H4 did not rerun the full
-workspace suite.
+workspace suite. None of this is evidence for `9d78f47`; T15 re-runs the gate and
+the H4 update.
 
-Post-review release gates recorded green (not rerun by H4): H3 DNAME acceptance
+Historical post-review release gates (not rerun by H4): H3 DNAME acceptance
 (`test_dname_unknown_rdata_fails_closed` rerun ok), H6 version (`a8ac3a3`,
 `sito 2.0.0`), H7 binary upgrade/rollback (`sito 2.0.0`,
 `/api/v2/status version=2.0.0`), H8 Docker upgrade/rollback
 (`sito:1.9.5 → sito:2.0.0 → rollback`), installer E2E, archived-installer E2E,
 the local Gate 11 root lane (exactly one passing
 `test_m8_root_owned_key_chown_activates_ha`) and the thresholded benchmark
-comparison (run 45998874503 on `119e98b`, 34 benchmarks, attempt 1). The H2 soak
-remains in progress (3-day minimum due about `2026-11-30T09:38Z`); H10, the
+comparison (run 45998874503 on `119e98b`, 34 benchmarks, attempt 1). T15 re-runs
+H1, H2, H4, H7/H8, installer/archive, root HA and bench on `9d78f47`; H10, the
 GitHub-hosted E4/E5 runs and the image signature/live smoke remain pending.
 
 Focused H4/H5 reruns:
@@ -980,8 +987,8 @@ Focused H4/H5 reruns:
 | ID | Residual | Severity | Disposition |
 |---|---|---|---|
 | R-1 | DNAME decoded as `RData::Unknown`; validate/strict returns SERVFAIL, log-only returns AD=0 | P1 (availability/compatibility) | **Open P1, accepted for 2.0.0**; fail-closed test required; owner DNSSEC maintainer; re-review by 2027-01-31 or hickory upgrade |
-| R-2 | The H1 24-hour fuzz campaign is green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts). The H2 live soak started `2026-11-27T10:38+01:00` and is in progress (458/458 probes healthy, 0 error lines, 0 restarts; operator selected the 3-day minimum, due about `2026-11-30T09:38Z`); it is not recorded as complete for this SHA | Release evidence | H1 closed; soak remains an open release-checklist item; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
-| R-3 | Installer/container `config.toml` auto-migration remains deferred; config v1→v2 and the SQLite schema/PII migration are delivered | Migration scope | Documented product scope; owner ops; the config migration command is the supported path |
+| R-2 | Historical evidence only: the H1 24-hour fuzz campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts), and the historical H2 run started on `sito-soak:39ba6da`. Neither covers the T10b/T11 changes. H1 and H2 must be re-run on `9d78f47` by T15 | Release evidence | Historical H1 closed on its SHA; current H1/H2 pending T15; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
+| R-3 | Installer/container `config.toml` auto-migration is **delivered**, not deferred: both paths run the shared migration before the database migration/start (v2 no-op; v1/unversioned gets a 0600 `.v1.bak` preserving owner/mode/xattrs and a `check-config`-validated replacement; failure restores the original; `--no-config-migrate`/`SITO_NO_CONFIG_MIGRATE=1` fails closed). Residual: the tagged release-profile image E2E (H10) remains; this tree's evidence is a local candidate binary on Ubuntu and distroless `cc-debian13` runtime images plus static release checks | Migration scope | Delivered; residual is H10 image E2E only; owner ops; the manual `sito config migrate` command remains the documented fallback |
 | R-4 | Image scan fails only on **fixed** HIGH/CRITICAL findings and depends on the scanner/runner | Release evidence | Accepted; owner release manager; unfixed findings are visible but non-blocking |
 | R-5 | DNS ACL typed default is `allow`; only fresh wizard installs write `deny`; `dns.bind` defaults to wildcard | Exposure | Accepted compatibility trade-off; owner security reviewer; firewall/bind restriction is defense in depth |
 | R-6 | HA shared `config.toml` edits are drift-detected after the write, not rejected at edit time; the filtering/clients/rewrites/upstreams UI residual is closed because those pages now render read-only on a replica | Availability/operability | **Closed for 2.0.0**; the replica renders filtering/clients/rewrites/upstreams read-only with a “Managed by the master” notice and master URL, the slave middleware and RBAC/CSRF checks remain defense in depth (`test_shared_pages_are_read_only_on_a_replica_slave`). Remaining residuals: the System reload action is middleware-blocked only, direct hand edits still reconcile on the next push/restart, direct role/logging/legacy-auth edits are not drift-detected, and a pre-upgrade watermark may force one full apply. The push merge now reads the node-local snapshot and persists under `apply_lock` (`test_ha_push_merge_holds_apply_lock_and_preserves_concurrent_local_edit`) |

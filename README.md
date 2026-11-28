@@ -14,22 +14,26 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 
 `sito` is designed as a modern, rock-solid alternative to AdGuard Home and Pi-hole. Engineered in Rust (edition 2024), it combines sub-millisecond p99 latency, comprehensive ad/tracker/malware blocking (using AdGuard/ABP rule syntax), multi-protocol encryption (DoT, DoH H2, DoQ, DoH3), and automated master/slave high availability.
 
-> **Development status:** the `main` line is the **2.0.0 final tree** (code
-> frozen at `39ba6da`; the workspace version is `2.0.0`). The latest stable
-> release remains **1.9.5**;
+> **Development status:** the `main` line is the **2.0.0 tree at `9d78f47`**
+> (the integrated feature set after T0–T13/T16/T11; the workspace version is
+> `2.0.0`). The latest stable release remains **1.9.5**;
 > the quickstart below intentionally pins the published stable installer and
 > container image. The `v2.0.0` tag/publication (H10) is pending, the tagged
-> release workflow has not run, and `latest` has not moved. The H1 24-hour fuzz
-> campaign is green (run 45922217501); the H2 7-day soak is in progress and is
-> not yet claimed. The 2.0 administrative API is `/api/v2` only; `/api/v1` was
+> release workflow has not run, and `latest` has not moved. Historical H1 fuzz
+> evidence exists at `39ba6da`; the full CI gate, H1 fuzz, H2 soak, H4 review
+> update, H7/H8/installer/archive/root-HA E2E and bench are **pending T15** on
+> this tree. The 2.0 administrative API is `/api/v2` only; `/api/v1` was
 > removed. SQLite schema/PII migration (`sito db migrate`), installer/container
 > `config.toml` auto-migration, weighted upstream balancing (global,
 > per-domain API/UI, and per-client config/REST weights), edit-time read-only
-> HA enforcement and the ADR-0011 default-deny ACL for fresh wizard installs
-> are delivered. Per-client weights are config-file and `/api/v2/clients` only;
-> the 2.0 web UI has no client-weight editor. Genuinely deferred: maintained
-> external parental/service data. The tagged release-profile image E2E remains
-> H10 (a distroless runtime smoke passed). The current evidence matrix is
+> HA enforcement, HA public state/certificate distribution (phase 1; the
+> operator TLS-key step still applies), opt-in `encrypted_key` signing-key
+> distribution (phase 2), and the ADR-0011 default-deny ACL for fresh wizard
+> installs are delivered. Per-client weights are config-file and
+> `/api/v2/clients` only; the 2.0 web UI has no client-weight editor.
+> Genuinely deferred: maintained external parental/service data. The tagged
+> release-profile image E2E remains H10 (a distroless runtime smoke passed). The
+> current evidence matrix is
 > [`docs/2.0-claim-matrix.md`](docs/2.0-claim-matrix.md), and the final
 > operator notes are [`docs/release-notes-2.0.0.md`](docs/release-notes-2.0.0.md).
 
