@@ -217,6 +217,8 @@ impl ServerContext {
     pub(crate) fn publish_cache_size(&self) {
         self.metrics
             .set_cache_size_bytes(cache_size_bytes(&self.cache));
+        self.metrics
+            .set_cache_ttl_reclamps(self.cache.ttl_reclamps());
     }
 
     /// The coordinator actually running the master role.

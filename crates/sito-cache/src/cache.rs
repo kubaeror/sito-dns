@@ -296,7 +296,7 @@ impl DnsCache {
             self.resize(config.size_mb as u64).await;
         }
         debug!(
-            elapsed_ms = started.elapsed().as_millis(),
+            elapsed_us = started.elapsed().as_micros(),
             size_changed,
             ttl_epoch,
             "Published TTL-only cache policy; warm entries keep serving and are re-clamped \
@@ -365,9 +365,12 @@ impl DnsCache {
         );
     }
 
-    /// Re-clamps `entry` to `policy` if it was clamped by an older TTL epoch.
+    /// Re-clamps `entry` to `policy` only when the entry was clamped by an
+    /// older TTL epoch.
     ///
-    /// The write-back compares the cached `Arc` with the one this call read, so
+    /// An entry from a newer epoch is returned unchanged: a read that loaded an
+    /// older policy must never clamp newer data backwards. The write-back
+    /// compares the cached `Arc` with the one this call read, so
     /// a concurrent fresh insert (new upstream data) is never overwritten by a
     /// re-clamped copy of the older entry. Returns the entry that should be
     /// served, or `None` if it was evicted/invalidated in the meantime.
@@ -378,7 +381,12 @@ impl DnsCache {
         entry: Arc<CacheEntry>,
         policy: &CachePolicy,
     ) -> Option<Arc<CacheEntry>> {
-        if entry.ttl_epoch == policy.ttl_epoch {
+        if entry.ttl_epoch >= policy.ttl_epoch {
+            // Equal: already clamped. Greater: a concurrent TTL apply has
+            // already clamped this entry with a newer policy; re-clamping it
+            // with the older policy this read loaded could tighten a TTL that
+            // the newer policy legitimately raised (or retag it to the older
+            // epoch and force a second clamp). Serve it unchanged.
             return Some(entry);
         }
         // Mirror the eager scan: only entries that are still fresh under the
@@ -405,7 +413,7 @@ impl DnsCache {
             {
                 return None;
             }
-            if current.ttl_epoch == policy.ttl_epoch {
+            if current.ttl_epoch >= policy.ttl_epoch {
                 return Some(current);
             }
             let reclamped = Arc::new(reclamp_entry(&current, &policy.config, policy.ttl_epoch));
@@ -585,6 +593,24 @@ impl DnsCache {
             .await
     }
 
+    /// Replays a fresh read against an older published policy (test only).
+    ///
+    /// Regression tests use this to hold the policy snapshot a query captured
+    /// before a concurrent TTL apply; the entry may already have been inserted
+    /// or re-clamped under the newer epoch.
+    #[cfg(test)]
+    pub(crate) async fn get_for_query_with_stale_policy_for_test(
+        &self,
+        query: &Message,
+        config: CacheConfig,
+        ttl_epoch: u64,
+    ) -> Option<(Message, ValidationStatus, u64)> {
+        let policy = CachePolicy { config, ttl_epoch };
+        let key = CacheKey::for_query(query)?;
+        self.get_by_key_with_status_using_policy(&key, &policy)
+            .await
+    }
+
     async fn get_by_key(&self, key: &CacheKey) -> Option<(Message, ValidationStatus)> {
         self.get_by_key_with_status(key)
             .await
@@ -597,6 +623,18 @@ impl DnsCache {
         key: &CacheKey,
     ) -> Option<(Message, ValidationStatus, u64)> {
         let policy = self.policy.load();
+        self.get_by_key_with_status_using_policy(key, &policy).await
+    }
+
+    /// Fresh read against an explicitly supplied policy snapshot.
+    ///
+    /// The public getters load the live policy; this split lets the regression
+    /// tests replay a read that started before a TTL-only apply.
+    async fn get_by_key_with_status_using_policy(
+        &self,
+        key: &CacheKey,
+        policy: &CachePolicy,
+    ) -> Option<(Message, ValidationStatus, u64)> {
         let config = &policy.config;
         if !config.enabled {
             return None;
@@ -629,7 +667,7 @@ impl DnsCache {
             return None;
         }
 
-        let entry = self.ensure_ttl_policy(&cache, key, entry, &policy).await?;
+        let entry = self.ensure_ttl_policy(&cache, key, entry, policy).await?;
 
         // Defense in depth for the fail-closed/inconclusive windows: even an
         // entry that reached the cache without the insert-time clamp (for

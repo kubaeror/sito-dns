@@ -129,7 +129,9 @@ serve_stale_hours = 12
 > **A TTL-only live apply keeps warm entries.** A live config apply that changes
 > only `min_ttl`/`max_ttl`/`negative_ttl_max`/`serve_stale_hours` and/or
 > `size_mb` publishes the new policy atomically and re-clamps each existing
-> entry lazily on its next access; it does not advance the cache-policy epoch.
+> entry lazily on its next access; it advances a separate TTL epoch but not the
+> DNSSEC/filter policy epoch. Entry eviction is likewise lazy (on the next
+> access), not synchronous with the apply.
 > New inserts use the new policy immediately, a lowered ceiling never
 > over-serves, a raised `min_ttl` never extends Secure entries, and a `size_mb`
 > change still resizes the cache. Filter-list, DNSSEC and non-TTL cache-policy

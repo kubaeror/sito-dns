@@ -565,6 +565,129 @@ async fn test_ttl_only_apply_with_recompiled_identical_filter_stays_warm() {
     );
 }
 
+/// `enabled`/`prefetch` alter cache semantics rather than only clamping, so
+/// changing either alongside a TTL edit must stay on the invalidation path.
+#[tokio::test]
+async fn test_non_ttl_cache_fields_are_never_warm() {
+    use sito_proto::{DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType};
+
+    for mutate in ["prefetch", "enabled"] {
+        let (state, cache) = state();
+        state
+            .apply(plan(5334, "||cold-cache-field.example^"))
+            .await
+            .expect("initial generation");
+        let epoch = state.generation();
+        let current = state.snapshot();
+
+        let name = sito_proto::Name::from_ascii("cold-cache-field.example.").unwrap();
+        let mut query = Message::new(34, MessageType::Query, OpCode::Query);
+        query
+            .queries
+            .push(Query::query(name.clone(), RecordType::A));
+        let mut response = Message::response(34, OpCode::Query);
+        response.queries = query.queries.clone();
+        response.answers.push(Record::from_rdata(
+            name.clone(),
+            300,
+            RData::A(sito_proto::rdata::A("192.0.2.59".parse().unwrap())),
+        ));
+        assert!(
+            cache
+                .insert_with_status_at_epoch(&query, &response, ValidationStatus::Insecure, epoch)
+                .await
+        );
+
+        let mut next = plan(5334, "||cold-cache-field.example^");
+        next.filter = current.filter.clone();
+        next.group_filters = Arc::clone(&current.group_filters);
+        next.config.dns.cache.min_ttl = 0;
+        next.config.dns.cache.max_ttl = 7;
+        match mutate {
+            "prefetch" => next.config.dns.cache.prefetch = !next.config.dns.cache.prefetch,
+            "enabled" => next.config.dns.cache.enabled = false,
+            other => panic!("unhandled mutation {other}"),
+        }
+        next.cache_policy = next.config.dns.cache.clone();
+        let new_epoch = state.apply(next).await.expect("cold cache-field apply");
+
+        assert!(
+            new_epoch > epoch,
+            "{mutate} must advance the generation even with a TTL edit"
+        );
+        assert!(
+            cache.policy_epoch() > epoch,
+            "{mutate} must invalidate old entries through the policy epoch"
+        );
+        if mutate == "prefetch" {
+            assert!(
+                cache
+                    .get(&name, RecordType::A, DNSClass::IN)
+                    .await
+                    .is_none(),
+                "prefetch change must make old-generation entries unservable"
+            );
+        }
+    }
+}
+
+/// A size-only change is a warm apply: entries are carried over by the resize
+/// and keep their TTL policy (the TTL epoch still triggers a no-op re-clamp).
+#[tokio::test]
+async fn test_size_only_apply_is_warm() {
+    use sito_proto::{DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType};
+
+    let (state, cache) = state();
+    state
+        .apply(plan(5335, "||size-only.example^"))
+        .await
+        .expect("initial generation");
+    let epoch = state.generation();
+
+    let name = sito_proto::Name::from_ascii("size-only.example.").unwrap();
+    let mut query = Message::new(35, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(Query::query(name.clone(), RecordType::A));
+    let mut response = Message::response(35, OpCode::Query);
+    response.queries = query.queries.clone();
+    response.answers.push(Record::from_rdata(
+        name.clone(),
+        300,
+        RData::A(sito_proto::rdata::A("192.0.2.60".parse().unwrap())),
+    ));
+    assert!(
+        cache
+            .insert_with_status_at_epoch(&query, &response, ValidationStatus::Insecure, epoch)
+            .await
+    );
+
+    let current = state.snapshot();
+    let mut next = plan(5335, "||size-only.example^");
+    next.filter = current.filter.clone();
+    next.group_filters = Arc::clone(&current.group_filters);
+    next.config.dns.cache.size_mb = 32;
+    next.cache_policy = next.config.dns.cache.clone();
+    let new_epoch = state.apply(next).await.expect("size-only apply");
+
+    assert_eq!(new_epoch, epoch, "a size-only change must stay warm");
+    let served = cache
+        .get_for_query_with_status(&query)
+        .await
+        .expect("the resize must carry the entry over");
+    assert_eq!(
+        served.0.answers[0].ttl, 300,
+        "a size-only change must not alter the TTL policy"
+    );
+    let name = sito_proto::Name::from_ascii("size-only.example.").unwrap();
+    assert!(
+        cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .is_some()
+    );
+}
+
 /// A `size_mb` resize combined with a TTL change is still a warm apply: the
 /// resize carries entries over and the lazy re-clamp applies the new TTL.
 #[tokio::test]

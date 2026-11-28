@@ -18,7 +18,8 @@ pub use key::CacheKey;
 /// This is the same type (and counter) as the WP-1.4 [`PolicyEpoch`]:
 /// `sito-runtime::RuntimeGeneration` is also an alias of it. It is re-exported
 /// under the §10.7 interface name so cache-policy code and runtime code cannot
-/// drift onto two counters.
+/// drift onto two policy counters. A separate per-entry TTL epoch (not this
+/// type) drives warm lazy re-clamping.
 pub type CachePolicyEpoch = PolicyEpoch;
 
 #[cfg(test)]
@@ -2747,6 +2748,63 @@ mod tests {
         );
     }
 
+    /// A read that captured an older policy must not clamp an entry inserted
+    /// (or re-clamped) under a newer TTL epoch. Before the fix this read would
+    /// re-tag the newer entry with the old epoch and clamp its TTL to the old,
+    /// lower ceiling.
+    #[tokio::test]
+    async fn test_stale_policy_read_does_not_clamp_newer_epoch_entry() {
+        let mut old_config = make_test_config(0, 5, 3600);
+        let cache = DnsCache::new(old_config.clone());
+        let old_epoch = cache.policy_epoch();
+
+        // A newer TTL policy raises max_ttl. A query that started before this
+        // apply still holds `old_config`.
+        old_config.max_ttl = 100;
+        cache.update_config_for_ttl_apply(old_config.clone()).await;
+
+        let qname = Name::from_str("stale-read-newer.example.").unwrap();
+        let query = query_for(209, &qname);
+        let mut response = answer_response(209, &qname, [192, 0, 2, 209]);
+        response.answers[0].ttl = 100;
+        cache
+            .insert_with_status(&query, &response, ValidationStatus::Insecure)
+            .await;
+
+        // Replay the old-policy read. The entry was clamped by the new policy;
+        // the old read must return it unchanged, not clamp it to 5 s or retag
+        // it with the old TTL epoch.
+        let stale_read = cache
+            .get_for_query_with_stale_policy_for_test(
+                &query,
+                make_test_config(0, 5, 3600),
+                old_epoch.get(),
+            )
+            .await
+            .expect("the newer entry is servable");
+        assert!(
+            stale_read.0.answers[0].ttl >= 99,
+            "an older-policy read must not clamp a newer-epoch entry (got {})",
+            stale_read.0.answers[0].ttl
+        );
+        assert_eq!(
+            cache.ttl_reclamps(),
+            0,
+            "an older-policy read must not write back a backwards re-clamp"
+        );
+
+        let current = cache
+            .get_for_query_with_status(&query)
+            .await
+            .expect("the entry must still be cached under the new policy");
+        assert!(
+            current.0.answers[0].ttl >= 99,
+            "the newer-epoch entry must keep the raised TTL (got {})",
+            current.0.answers[0].ttl
+        );
+        assert_eq!(cache.ttl_reclamps(), 0);
+    }
+
     /// A raised `min_ttl` is applied lazily to unvalidated warm entries.
     #[tokio::test]
     async fn test_ttl_apply_reclamps_raised_min_ttl_lazily() {
@@ -2970,64 +3028,113 @@ mod tests {
         );
     }
 
-    /// Concurrent queries during a TTL-only apply must not panic and must never
-    /// serve a TTL above the published ceiling once the apply has completed.
-    #[tokio::test]
+    /// Concurrent queries during a TTL-only apply must not panic, must see the
+    /// new ceiling once they observe the new policy, and must never serve an
+    /// entry that the new policy has made expired.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_ttl_apply_concurrent_with_queries_has_no_torn_reads() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         let mut config = make_test_config(0, 3600, 3600);
         let cache = Arc::new(DnsCache::new(config.clone()));
-        let qname = Name::from_str("lazy-concurrent.example.").unwrap();
-        let query = query_for(208, &qname);
-        let mut response = answer_response(208, &qname, [192, 0, 2, 208]);
-        response.answers[0].ttl = 300;
+
+        let fresh_name = Name::from_str("lazy-concurrent-fresh.example.").unwrap();
+        let fresh_query = query_for(208, &fresh_name);
+        let mut fresh_response = answer_response(208, &fresh_name, [192, 0, 2, 208]);
+        fresh_response.answers[0].ttl = 300;
         cache
-            .insert_with_status(&query, &response, ValidationStatus::Insecure)
+            .insert_with_status(&fresh_query, &fresh_response, ValidationStatus::Insecure)
+            .await;
+
+        // This entry is already 10 s old. Lowering max_ttl to 5 s makes its
+        // re-clamped lifespan shorter than the elapsed time, so the lazy path
+        // must remove it instead of serving it as fresh.
+        let expiring_name = Name::from_str("lazy-concurrent-expired.example.").unwrap();
+        let expiring_query = query_for(210, &expiring_name);
+        let mut expiring_response = answer_response(210, &expiring_name, [192, 0, 2, 210]);
+        expiring_response.answers[0].ttl = 300;
+        cache
+            .insert_with_status(
+                &expiring_query,
+                &expiring_response,
+                ValidationStatus::Insecure,
+            )
+            .await;
+        cache
+            .backdate_entry_for_test(&expiring_query, Duration::from_secs(10))
             .await;
 
         let stop = Arc::new(AtomicBool::new(false));
-        let overserved = Arc::new(AtomicUsize::new(0));
+        let check = Arc::new(AtomicBool::new(false));
+        let violations = Arc::new(AtomicUsize::new(0));
+        let post_reads = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(9));
         let mut readers = Vec::new();
         for _ in 0..8 {
             let cache = Arc::clone(&cache);
-            let query = query.clone();
+            let fresh_query = fresh_query.clone();
+            let expiring_query = expiring_query.clone();
             let stop = Arc::clone(&stop);
-            let overserved = Arc::clone(&overserved);
+            let check = Arc::clone(&check);
+            let violations = Arc::clone(&violations);
+            let post_reads = Arc::clone(&post_reads);
+            let barrier = Arc::clone(&barrier);
             readers.push(tokio::spawn(async move {
+                barrier.wait().await;
                 while !stop.load(Ordering::Relaxed) {
-                    if let Some(hit) = cache.get_for_query(&query).await {
-                        // A reader that loaded the old policy may still see the
-                        // old TTL; the new ceiling is 5 s.
-                        if hit.answers[0].ttl > 300 {
-                            overserved.fetch_add(1, Ordering::Relaxed);
+                    let fresh = cache.get_for_query(&fresh_query).await;
+                    let expiring = cache.get_for_query(&expiring_query).await;
+                    if check.load(Ordering::Acquire) {
+                        post_reads.fetch_add(1, Ordering::Relaxed);
+                        match fresh {
+                            Some(hit) if hit.answers[0].ttl <= 5 => {}
+                            _ => {
+                                violations.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if expiring.is_some() {
+                            violations.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     tokio::task::yield_now().await;
                 }
             }));
         }
+        barrier.wait().await;
 
         config.max_ttl = 5;
         cache.update_config_for_ttl_apply(config).await;
-        let served = cache
-            .get_for_query(&query)
-            .await
-            .expect("the entry must remain servable");
-        assert!(
-            served.answers[0].ttl <= 5,
-            "after the apply every new read must honor max_ttl (got {})",
-            served.answers[0].ttl
-        );
 
-        stop.store(true, Ordering::Relaxed);
+        // Let reads that loaded the old policy drain before enabling the
+        // post-apply assertions; reads after this point load the new policy.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        check.store(true, Ordering::Release);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while post_reads.load(Ordering::Relaxed) < 100 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        stop.store(true, Ordering::Release);
         for reader in readers {
             reader.await.expect("reader task must not panic");
         }
+
+        assert!(
+            post_reads.load(Ordering::Relaxed) > 0,
+            "readers must have observed the post-apply policy"
+        );
         assert_eq!(
-            overserved.load(Ordering::Relaxed),
+            violations.load(Ordering::Relaxed),
             0,
-            "queries must never observe a TTL above the old or new policy"
+            "post-apply reads must honor max_ttl and must not serve entries the new policy made expired"
+        );
+        assert!(
+            cache.get_for_query(&fresh_query).await.is_some(),
+            "the fresh entry must remain servable"
+        );
+        assert!(
+            cache.get_for_query(&expiring_query).await.is_none(),
+            "an entry whose new lifespan is shorter than its age must be removed"
         );
     }
 
@@ -3058,12 +3165,20 @@ mod tests {
 
         config.max_ttl = 30;
         let started = std::time::Instant::now();
+        cache.update_config_for_ttl_apply(config.clone()).await;
+        let first = started.elapsed();
+
+        config.max_ttl = 20;
+        let started = std::time::Instant::now();
         cache.update_config_for_ttl_apply(config).await;
-        let elapsed = started.elapsed();
-        println!("TTL-only apply on 100k entries took {elapsed:?}");
-        assert!(
-            elapsed < Duration::from_millis(250),
-            "a TTL-only apply must not scan 100k entries (took {elapsed:?})"
-        );
+        let second = started.elapsed();
+
+        println!("TTL-only applies on 100k entries took {first:?} then {second:?}");
+        for elapsed in [first, second] {
+            assert!(
+                elapsed < Duration::from_millis(10),
+                "a TTL-only apply must not scan 100k entries (took {elapsed:?})"
+            );
+        }
     }
 }

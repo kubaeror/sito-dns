@@ -8,11 +8,12 @@ use std::time::Instant;
 /// Monotonic generation that tags cached validation decisions.
 ///
 /// The same value is the cache's DNSSEC policy epoch and the runtime's
-/// `RuntimeGeneration`: there is exactly one counter, owned here, so a query
-/// cannot pair a cache epoch with a different runtime generation. Every runtime
-/// apply that can change a validation or filtering decision advances it; a
-/// TTL-only cache apply does not, because it re-clamps warm entries without
-/// invalidating them.
+/// `RuntimeGeneration`: there is exactly one DNSSEC/filter policy counter,
+/// owned here, so a query cannot pair a cache epoch with a different runtime
+/// generation. Every runtime apply that can change a validation or filtering
+/// decision advances it; a TTL-only cache apply does not, because it re-clamps
+/// warm entries without invalidating them (that path uses the separate
+/// `CacheEntry::ttl_epoch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PolicyEpoch(u64);
 

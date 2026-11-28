@@ -676,6 +676,7 @@ CREATE TABLE stats_hourly (
 | `sito_upstream_health` | gauge | upstream |
 | `sito_cache_hits_total` / `sito_cache_misses_total` | counter | — |
 | `sito_cache_size_bytes` | gauge | — |
+| `sito_cache_ttl_reclamps_total` | counter | — |
 | `sito_cache_stale_served_total` | counter | — |
 | `sito_filter_rules` | gauge | list |
 | `sito_filter_compile_seconds` | histogram | — |
