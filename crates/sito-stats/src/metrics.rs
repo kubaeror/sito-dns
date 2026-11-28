@@ -358,6 +358,7 @@ pub struct MetricsRegistry {
     cache_hits: Arc<AtomicU64>,
     cache_misses: Arc<AtomicU64>,
     cache_size_bytes: Arc<AtomicI64>,
+    cache_ttl_reclamps: Arc<AtomicU64>,
     dnssec_key_cache_hits: Arc<AtomicU64>,
     dnssec_key_cache_misses: Arc<AtomicU64>,
     dnssec_validations_secure: Arc<AtomicU64>,
@@ -476,6 +477,7 @@ impl MetricsRegistry {
             cache_hits: Arc::new(AtomicU64::new(0)),
             cache_misses: Arc::new(AtomicU64::new(0)),
             cache_size_bytes: Arc::new(AtomicI64::new(0)),
+            cache_ttl_reclamps: Arc::new(AtomicU64::new(0)),
             dnssec_key_cache_hits: Arc::new(AtomicU64::new(0)),
             dnssec_key_cache_misses: Arc::new(AtomicU64::new(0)),
             dnssec_validations_secure: Arc::new(AtomicU64::new(0)),
@@ -631,6 +633,12 @@ impl MetricsRegistry {
 
     pub fn set_cache_size_bytes(&self, bytes: i64) {
         self.cache_size_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Publishes the cumulative count of entries re-clamped by a TTL-only
+    /// cache apply (eager direct reloads plus lazy per-entry write-backs).
+    pub fn set_cache_ttl_reclamps(&self, count: u64) {
+        self.cache_ttl_reclamps.store(count, Ordering::Relaxed);
     }
 
     /// Publishes DNSSEC validated-key cache hit/miss counters.
@@ -1552,6 +1560,15 @@ impl MetricsRegistry {
             "sito_cache_size_bytes {}",
             self.cache_size_bytes.load(Ordering::Relaxed)
         );
+        out.push_str(
+            "# HELP sito_cache_ttl_reclamps_total Entries re-clamped by a TTL-only cache apply\n",
+        );
+        out.push_str("# TYPE sito_cache_ttl_reclamps_total counter\n");
+        let _ = writeln!(
+            out,
+            "sito_cache_ttl_reclamps_total {}",
+            self.cache_ttl_reclamps.load(Ordering::Relaxed)
+        );
 
         // 9. sito_cache_stale_served_total
         out.push_str("# HELP sito_cache_stale_served_total Total stale cache answers served\n");
@@ -2408,6 +2425,7 @@ mod tests {
         reg.inc_cache_hits();
         reg.inc_cache_misses();
         reg.set_cache_size_bytes(1024 * 1024);
+        reg.set_cache_ttl_reclamps(3);
         reg.inc_cache_stale_served();
         reg.inc_dnssec_bogus("tls://dns.quad9.net");
         reg.set_dnssec_key_cache(7, 3);
@@ -2434,6 +2452,7 @@ mod tests {
         assert!(rendered.contains("sito_cache_hits_total"));
         assert!(rendered.contains("sito_cache_misses_total"));
         assert!(rendered.contains("sito_cache_size_bytes"));
+        assert!(rendered.contains("sito_cache_ttl_reclamps_total 3"));
         assert!(rendered.contains("sito_cache_stale_served_total"));
         assert!(rendered.contains("sito_filter_rules"));
         assert!(rendered.contains("sito_filter_compile_seconds"));
@@ -2473,6 +2492,7 @@ mod tests {
         reg.inc_cache_hits();
         reg.inc_cache_misses();
         reg.set_cache_size_bytes(1024 * 1024);
+        reg.set_cache_ttl_reclamps(3);
         reg.inc_cache_stale_served();
         reg.inc_dnssec_bogus("tls://dns.quad9.net");
         reg.set_dnssec_key_cache(7, 3);
@@ -2594,6 +2614,9 @@ sito_dnssec_key_cache_misses_total 3
 # HELP sito_cache_size_bytes Current memory size of cache in bytes
 # TYPE sito_cache_size_bytes gauge
 sito_cache_size_bytes 1048576
+# HELP sito_cache_ttl_reclamps_total Entries re-clamped by a TTL-only cache apply
+# TYPE sito_cache_ttl_reclamps_total counter
+sito_cache_ttl_reclamps_total 3
 # HELP sito_cache_stale_served_total Total stale cache answers served
 # TYPE sito_cache_stale_served_total counter
 sito_cache_stale_served_total 1

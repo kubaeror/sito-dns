@@ -1520,6 +1520,237 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// A TTL-only HA slave push (which uses the same apply function as the API
+    /// and the file watcher) keeps warm entries and does not advance the
+    /// generation. Filter/DNSSEC invalidation is covered separately.
+    #[tokio::test]
+    async fn test_ha_ttl_only_push_keeps_warm_cache_entries() {
+        use sito_proto::{
+            DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType,
+        };
+
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_ha_warm_ttl");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let name = sito_proto::Name::from_ascii("ha-warm-ttl.example.").unwrap();
+        let mut query = Message::new(7, MessageType::Query, OpCode::Query);
+        query
+            .queries
+            .push(Query::query(name.clone(), RecordType::A));
+        let mut response = Message::response(7, OpCode::Query);
+        response.queries = query.queries.clone();
+        response.answers.push(Record::from_rdata(
+            name.clone(),
+            300,
+            RData::A(sito_proto::rdata::A("192.0.2.210".parse().unwrap())),
+        ));
+        ctx.cache.insert(&query, &response).await;
+        let before = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("cache seed must be warm");
+        assert_eq!(before.answers[0].ttl, 300);
+
+        let generation = ctx.runtime.generation();
+        let filter_epoch = ctx.cache.filter_epoch();
+        let applies = ctx.runtime.apply_count();
+
+        let mut candidate = (**ctx.config.load()).clone();
+        candidate.dns.cache.min_ttl = 0;
+        candidate.dns.cache.max_ttl = 5;
+        let document = toml::to_string_pretty(&candidate).unwrap();
+        apply_and_persist_document_rejecting_restart(
+            &ctx,
+            &candidate,
+            &document,
+            FilterApply::Deferred,
+            None,
+        )
+        .await
+        .expect("HA TTL-only push");
+
+        assert_eq!(ctx.runtime.apply_count(), applies + 1);
+        assert_eq!(
+            ctx.runtime.generation(),
+            generation,
+            "a TTL-only HA push must not advance the generation"
+        );
+        assert_eq!(ctx.cache.policy_epoch(), generation);
+        assert_eq!(
+            ctx.cache.filter_epoch(),
+            filter_epoch,
+            "a TTL-only HA push must not touch the filter epoch"
+        );
+
+        let after = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("a TTL-only HA push must keep warm entries servable");
+        assert!(
+            after.answers[0].ttl <= 5,
+            "the warm entry must be re-clamped to the pushed max_ttl (got {})",
+            after.answers[0].ttl
+        );
+
+        let persisted =
+            Config::from_toml_str(&tokio::fs::read_to_string(&ctx.config_path).await.unwrap())
+                .expect("persisted config must parse");
+        assert_eq!(persisted.dns.cache.max_ttl, 5);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Production HA uses `FilterApply::Sync` and a non-empty client group.
+    /// A TTL-only push must keep warm entries when the recompiled filter/group
+    /// content is identical, and a group rule change must still invalidate.
+    #[tokio::test]
+    async fn test_ha_sync_ttl_only_push_with_groups_warm_then_invalidates() {
+        use sito_proto::{
+            DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType,
+        };
+
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_ha_sync_warm_groups");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut clients = sito_clients::ClientsConfig::default();
+        clients.groups.insert(
+            "kids".to_string(),
+            sito_clients::ClientGroupConfig {
+                custom_rules: vec!["||blocked-by-group.example^".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let mut seed = (**ctx.config.load()).clone();
+        seed.filtering.enabled = true;
+        seed.filtering.custom_rules = vec!["||global-sync.example^".to_string()];
+        seed.clients = Some(toml::Value::try_from(&clients).unwrap());
+        apply_and_persist_config(&ctx, &seed, FilterApply::Sync, None)
+            .await
+            .expect("initial Sync apply");
+
+        let initial = ctx.runtime.snapshot();
+        assert!(
+            !initial
+                .filter
+                .as_ref()
+                .expect("global filter")
+                .rules
+                .is_empty(),
+            "the fixture must compile non-empty global rules"
+        );
+        assert!(
+            !initial
+                .group_filters
+                .get("kids")
+                .expect("kids group")
+                .rules
+                .is_empty(),
+            "the fixture must compile non-empty group rules"
+        );
+
+        let name = sito_proto::Name::from_ascii("sync-ha-warm.example.").unwrap();
+        let mut query = Message::new(8, MessageType::Query, OpCode::Query);
+        query
+            .queries
+            .push(Query::query(name.clone(), RecordType::A));
+        let mut response = Message::response(8, OpCode::Query);
+        response.queries = query.queries.clone();
+        response.answers.push(Record::from_rdata(
+            name.clone(),
+            300,
+            RData::A(sito_proto::rdata::A("192.0.2.211".parse().unwrap())),
+        ));
+        ctx.cache.insert(&query, &response).await;
+
+        let generation = ctx.runtime.generation();
+        let filter_epoch = ctx.cache.filter_epoch();
+
+        // TTL-only push: `Sync` recompiles the same global and group rules into
+        // new Arcs; content equality must keep the entry warm.
+        let mut ttl_only = seed.clone();
+        ttl_only.dns.cache.min_ttl = 0;
+        ttl_only.dns.cache.max_ttl = 5;
+        let document = toml::to_string_pretty(&ttl_only).unwrap();
+        apply_and_persist_document_rejecting_restart(
+            &ctx,
+            &ttl_only,
+            &document,
+            FilterApply::Sync,
+            None,
+        )
+        .await
+        .expect("HA Sync TTL-only push");
+
+        assert_eq!(
+            ctx.runtime.generation(),
+            generation,
+            "identical recompiled filter content must keep a TTL-only apply warm"
+        );
+        assert_eq!(
+            ctx.cache.filter_epoch(),
+            filter_epoch,
+            "identical recompiled filter content must not advance the filter epoch"
+        );
+        let warm = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("warm entry must survive a Sync TTL-only push");
+        assert!(
+            warm.answers[0].ttl <= 5,
+            "the warm entry must be re-clamped to the pushed max_ttl (got {})",
+            warm.answers[0].ttl
+        );
+
+        // A group rule change must invalidate: the compiled group snapshots
+        // differ even though the cache policy is otherwise unchanged.
+        let mut group_changed = ttl_only.clone();
+        let mut changed_clients: sito_clients::ClientsConfig = group_changed
+            .clients
+            .clone()
+            .expect("clients")
+            .try_into()
+            .expect("clients config");
+        changed_clients
+            .groups
+            .get_mut("kids")
+            .expect("kids group")
+            .custom_rules
+            .push("||blocked-second.example^".to_string());
+        group_changed.clients = Some(toml::Value::try_from(&changed_clients).unwrap());
+        let document = toml::to_string_pretty(&group_changed).unwrap();
+        apply_and_persist_document_rejecting_restart(
+            &ctx,
+            &group_changed,
+            &document,
+            FilterApply::Sync,
+            None,
+        )
+        .await
+        .expect("HA Sync group-change push");
+
+        assert!(
+            ctx.runtime.generation() > generation,
+            "a group rule change must advance the generation"
+        );
+        assert!(
+            ctx.cache.filter_epoch() > filter_epoch,
+            "a group rule change must advance the filter epoch"
+        );
+        assert!(
+            ctx.cache
+                .get(&name, RecordType::A, DNSClass::IN)
+                .await
+                .is_none(),
+            "a group rule change must invalidate entries from the old generation"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// B regression: two rapid pushes end at the newer document (a stale event
     /// for A re-reads B), but an external revert to the older A document within
     /// the old 120 s window must be applied, leaving runtime and file at A.

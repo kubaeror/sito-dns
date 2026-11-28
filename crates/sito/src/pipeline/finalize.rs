@@ -19,6 +19,9 @@ impl PipelineContext<'_> {
             m.observe_query_duration(outcome.verdict, elapsed_secs);
             if outcome.from_cache {
                 m.inc_cache_hits();
+                // A lazy TTL re-clamp happens on the read path; publish the
+                // cumulative count while the hit is being recorded.
+                m.set_cache_ttl_reclamps(self.pipeline.cache.ttl_reclamps());
             }
         }
 

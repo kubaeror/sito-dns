@@ -157,13 +157,15 @@ See [`docs/release-verification.md`](release-verification.md) and the
   full sweep. The `--keep-aggregates` clear is unchanged and does not use the
   skip; its documented deleted-rollup exception still applies. See
   [migration §10.1](2.0-migration.md#101-backendstats-residual-b7).
-- **A TTL-only live cache apply is cold by design (B8, accepted residual).** The
-  runtime apply advances the cache-policy epoch instead of re-clamping warm
+- **Superseded in 2.0.0 — a TTL-only live cache apply was cold by design in
+  rc.2 (B8).** 2.0.0 delivers warm lazy re-clamping; this item is kept as
+  historical rc.2 behavior only. In rc.2 the runtime apply advanced the
+  cache-policy epoch instead of re-clamping warm
   entries, so old-generation entries are unservable and the cache refills; new
   inserts use the new TTL policy. `DnsCache::update_config` keeps the warm
   re-clamp for direct cache users. Expect a transient hit-rate drop only; there
-  is no correctness issue, and preserving warm entries is a future
-  optimization. See [migration §10.2](2.0-migration.md#102-cache-ttl-residual-b8)
+  is no correctness issue. See
+  [migration §10.2](2.0-migration.md#102-ttl-only-cache-applies-keep-warm-entries-b8)
   and the [cache configuration reference](configuration-reference.md#4-dnscache--caching-layer).
 - **Release-image vulnerability scanning** covers linux/amd64 only; arm64/armv7
   are executed by artifact E2E. Root-gated HA ownership checks are manual.
