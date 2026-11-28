@@ -129,8 +129,10 @@ impl StatsDb {
     ///
     /// A database written by a newer binary is always refused before any DDL
     /// runs. Under [`MigrationMode::RequireCurrent`] an older database is
-    /// refused before any DDL runs as well. A current database is left
-    /// untouched, which makes reopening idempotent.
+    /// refused before any DDL runs as well. A current database is left at the
+    /// same version, which makes reopening idempotent; only the additive
+    /// dirty-hour marker table is ensured on every successful open (see
+    /// [`Self::ensure_dirty_hours_table`]).
     pub async fn run_migrations_with_mode(&self, mode: MigrationMode) -> Result<(), StatsError> {
         let found = self.schema_version().await?;
         if found > SCHEMA_VERSION {
@@ -141,8 +143,11 @@ impl StatsDb {
         }
         if found == SCHEMA_VERSION {
             // The version marker is committed atomically with the additive
-            // DDL, so a current database is already fully migrated.
-            return Ok(());
+            // DDL, so a current database is already fully migrated. The
+            // dirty-hour table is added outside that pass, so an existing v2
+            // database opened by this build still gets it without a version
+            // bump.
+            return self.ensure_dirty_hours_table().await;
         }
         if mode == MigrationMode::RequireCurrent {
             return Err(StatsError::MigrationRequired {
@@ -155,7 +160,32 @@ impl StatsDb {
             .run(&self.pool)
             .await
             .map_err(StatsError::Migration)?;
-        self.ensure_additive_schema().await
+        self.ensure_additive_schema().await?;
+        self.ensure_dirty_hours_table().await
+    }
+
+    /// Ensures the additive `stats_dirty_hours` table exists.
+    ///
+    /// This runs on every database open, including an already-current v2
+    /// database where [`Self::ensure_additive_schema`] returns early. The
+    /// table records hours that received a detailed row after the hour closed
+    /// (a late/backdated insert), so a future retention skip can stay
+    /// conservative. It is deliberately **not** a sqlx migration and does not
+    /// bump [`SCHEMA_VERSION`]: a 1.9.x or existing v2 database opens in place.
+    async fn ensure_dirty_hours_table(&self) -> Result<(), StatsError> {
+        sqlx::query(
+            r"
+            CREATE TABLE IF NOT EXISTS stats_dirty_hours (
+                hour_ts INTEGER PRIMARY KEY,
+                first_seen INTEGER,
+                last_seen INTEGER,
+                reason TEXT NOT NULL
+            )
+            ",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Applies additive tables that old 1.9.3 binaries can ignore, then
@@ -648,6 +678,98 @@ mod schema_version_tests {
         assert_eq!(stored, SCHEMA_VERSION.to_string());
 
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T8a: an existing v2 database short-circuits the additive pass, but the
+    /// dirty-hour table is still created on every open without a version bump.
+    #[tokio::test]
+    async fn test_current_v2_open_recreates_dirty_hours_table_without_version_bump() {
+        let dir = temp_dir("schema-dirty-v2-in-place");
+        let db_path = dir.join("stats.db");
+        let db = StatsDb::open(&db_path).await.unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
+
+        sqlx::query("DROP TABLE stats_dirty_hours")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        drop(db);
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        assert_eq!(
+            db.schema_version().await.unwrap(),
+            SCHEMA_VERSION,
+            "creating the additive table must not bump the schema version"
+        );
+        let has_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = 'stats_dirty_hours'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(has_table, 1, "a current v2 open must recreate the table");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T8a: a database written by a newer binary is still refused before any
+    /// DDL, so the fail-closed path does not create the dirty-hour table or
+    /// rewrite the newer marker.
+    #[tokio::test]
+    async fn test_too_new_schema_open_does_not_create_dirty_hours_table() {
+        let dir = temp_dir("schema-dirty-too-new");
+        let db_path = dir.join("stats.db");
+        let db = StatsDb::open(&db_path).await.unwrap();
+
+        let newer = SCHEMA_VERSION + 1;
+        sqlx::query("UPDATE stats_meta SET value = ? WHERE key = 'schema_version'")
+            .bind(newer.to_string())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE stats_dirty_hours")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        drop(db);
+
+        let Err(err) = StatsDb::open(&db_path).await else {
+            panic!("a too-new database must be refused");
+        };
+        assert!(
+            matches!(
+                err,
+                StatsError::SchemaTooNew { found, supported }
+                    if found == newer && supported == SCHEMA_VERSION
+            ),
+            "expected SchemaTooNew, got {err}"
+        );
+
+        let pool = Pool::<Sqlite>::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        let has_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = 'stats_dirty_hours'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            has_table, 0,
+            "a too-new database must be refused before creating the table"
+        );
+        let stored: String =
+            sqlx::query_scalar("SELECT value FROM stats_meta WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, newer.to_string());
+        pool.close().await;
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

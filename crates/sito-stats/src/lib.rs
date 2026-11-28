@@ -2088,6 +2088,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(has_index, 1);
+        // T8a: the additive dirty-hour marker table is created on the same
+        // open without becoming a visible sqlx migration version.
+        let has_dirty_hours: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type='table' AND name='stats_dirty_hours'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(has_dirty_hours, 1);
 
         // One-time backfill hashed the raw IP and dropped the name.
         let payload: String = sqlx::query_scalar("SELECT top_clients FROM stats_hourly LIMIT 1")

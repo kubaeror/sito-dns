@@ -657,6 +657,14 @@ anonymize_querylog = false
 | `stats.watermark_skip` | boolean | `false` | Reserved for watermark-based rollup skipping; no 2.0 behavior yet. The field loads, validates and serializes, but the production retention path still reads and aggregates every row. |
 | `privacy.anonymize_querylog` | boolean | `false` | Mask client IPs (/24 for IPv4, /56 for IPv6) before persisting to database and before live-tail broadcast. IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`) IPv6 spellings use the embedded IPv4 `/24`; the `::` and `::1` special addresses keep the IPv6 `/56` mask. |
 
+The `stats_dirty_hours` SQLite table is additive infrastructure for a future
+watermark skip. Every database open creates it with `CREATE TABLE IF NOT
+EXISTS` (no schema version bump, so 1.9.x and existing 2.0 databases open in
+place), and the query-log writer records a bounded `late_insert` marker for any
+inserted row whose hour has already closed. Retention does not read the table
+yet and `stats.watermark_skip` remains `false`; a marker only disables a future
+skip for a reopened hour.
+
 `[stats]` and `[privacy]` are typed sections parsed with `deny_unknown_fields`;
 `retention_days` and `rollup_retention_days` must be at least 1, so a zero
 cannot silently delete every row while query logging is advertised as enabled.

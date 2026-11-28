@@ -75,6 +75,11 @@ const RETENTION_ROWS_PER_CHUNK: i64 = 5_000;
 /// Length of one rollup bucket in milliseconds.
 const HOUR_MS: i64 = 3_600_000;
 
+/// Reason recorded in `stats_dirty_hours` for a detailed row inserted after
+/// its hour closed. A fixed, bounded string: no client or query data is stored
+/// in the marker table.
+const DIRTY_HOUR_REASON_LATE_INSERT: &str = "late_insert";
+
 /// Per-install salt file name under the stats data directory.
 const SALT_FILE_NAME: &str = "stats-salt";
 
