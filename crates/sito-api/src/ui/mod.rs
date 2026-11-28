@@ -496,6 +496,8 @@ mod tests {
             user_role: "admin",
             active_tab: "filtering",
             version: "1.2.1",
+            ha_replica: false,
+            ha_master_url: String::new(),
             lists: &[],
             custom_rules: "||ad.com^",
             bundled_lists: vec![
@@ -581,6 +583,8 @@ mod tests {
             user_role: "admin",
             active_tab: "rewrites",
             version: "1.2.1",
+            ha_replica: false,
+            ha_master_url: String::new(),
             rewrites: vec![RewriteViewItem {
                 id: "rw_test".to_string(),
                 domain: "nas.lan".to_string(),
@@ -597,6 +601,8 @@ mod tests {
             user_role: "admin",
             active_tab: "clients",
             version: "1.2.1",
+            ha_replica: false,
+            ha_master_url: String::new(),
             clients: vec![ClientViewItem {
                 name: "Work PC".to_string(),
                 ids: vec!["192.168.1.100".to_string()],
@@ -656,6 +662,8 @@ mod tests {
             user_role: "admin",
             active_tab: "upstreams",
             version: "1.2.1",
+            ha_replica: false,
+            ha_master_url: String::new(),
             max_upstream_weight: sito_core::config::MAX_UPSTREAM_WEIGHT,
             upstreams: vec![],
             per_domain: vec![],
@@ -781,6 +789,8 @@ mod tests {
             user_role: "admin",
             active_tab: "clients",
             version: "1.2.1",
+            ha_replica: false,
+            ha_master_url: String::new(),
             clients: vec![ClientViewItem {
                 name: "Work PC".to_string(),
                 ids: vec!["192.168.1.100".to_string()],
@@ -1118,6 +1128,8 @@ mod tests {
             user_role: "admin",
             active_tab: "filtering",
             version: "1.2.1",
+            ha_replica: false,
+            ha_master_url: String::new(),
             lists: &[],
             custom_rules: "",
             bundled_lists: Vec::new(),

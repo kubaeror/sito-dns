@@ -329,6 +329,11 @@ pub struct FilteringTemplate<'a> {
     pub user_role: &'a str,
     pub active_tab: &'a str,
     pub version: &'a str,
+    /// True on an HA replica: filtering policy is master-managed and the page
+    /// renders read-only.
+    pub ha_replica: bool,
+    /// Configured master URL, shown in the read-only explanation.
+    pub ha_master_url: String,
     pub lists: &'a [FilterListDto],
     pub custom_rules: &'a str,
     /// Metadata of the curated lists bundled into the binary plus runtime state.
@@ -350,6 +355,11 @@ pub struct RewritesTemplate<'a> {
     pub user_role: &'a str,
     pub active_tab: &'a str,
     pub version: &'a str,
+    /// True on an HA replica: rewrites are master-managed and the page renders
+    /// read-only.
+    pub ha_replica: bool,
+    /// Configured master URL, shown in the read-only explanation.
+    pub ha_master_url: String,
     pub rewrites: Vec<RewriteViewItem>,
 }
 
@@ -362,6 +372,11 @@ pub struct ClientsTemplate<'a> {
     pub user_role: &'a str,
     pub active_tab: &'a str,
     pub version: &'a str,
+    /// True on an HA replica: client policy is master-managed and the page
+    /// renders read-only.
+    pub ha_replica: bool,
+    /// Configured master URL, shown in the read-only explanation.
+    pub ha_master_url: String,
     pub clients: Vec<ClientViewItem>,
     /// Newest-first discovered clients; empty for roles below Operator.
     pub discovered: Vec<ClientDiscoveryViewItem>,
@@ -396,6 +411,11 @@ pub struct UpstreamsTemplate<'a> {
     pub user_role: &'a str,
     pub active_tab: &'a str,
     pub version: &'a str,
+    /// True on an HA replica: upstreams are master-managed and the page renders
+    /// read-only.
+    pub ha_replica: bool,
+    /// Configured master URL, shown in the read-only explanation.
+    pub ha_master_url: String,
     /// Schema upper bound, so the template never hardcodes a stale value.
     pub max_upstream_weight: u32,
     pub upstreams: Vec<UpstreamViewItem>,

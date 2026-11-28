@@ -4,13 +4,16 @@
 {% block page_title %}Upstream DNS Resolvers{% endblock %}
 
 {% block content %}
+{% include "partials/ha_read_only_notice.html" %}
 <div class="card" x-data="{ showModal: false, testResult: '' }">
   <div class="card-header">
     <div class="card-title">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
       Forwarding & Encrypted Upstream Resolvers
     </div>
-    {% if user_role != "viewer" %}
+    {% if ha_replica %}
+    <span class="badge badge-neutral" title="Managed by the HA master">Read-only</span>
+    {% else if user_role != "viewer" %}
     <button @click="showModal = true" class="btn btn-primary btn-sm">
       + Add Upstream
     </button>
@@ -41,7 +44,7 @@
             {% endif %}
           </td>
           <td>
-            {% if user_role != "viewer" %}
+            {% if user_role != "viewer" && !ha_replica %}
             <form action="/ui/upstreams/weight" method="POST" style="display: flex; gap: 6px; align-items: center;">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="index" value="{{ loop.index0 }}">
@@ -56,6 +59,9 @@
             {% endif %}
           </td>
           <td style="text-align: center;">
+            {% if ha_replica %}
+            <span style="color: var(--text-muted);">Read-only</span>
+            {% else %}
             <button class="btn btn-outline btn-sm"
                     hx-post="/ui/upstreams/test"
                     hx-vals='{"address": "{{ u.address }}"}'
@@ -63,6 +69,7 @@
                     hx-swap="innerHTML">
               Test Latency
             </button>
+            {% endif %}
           </td>
         </tr>
         {% else %}
@@ -83,7 +90,7 @@
   <div id="test-feedback" style="margin-top: 16px;"></div>
 
   <!-- Add Modal (operators and admins only) -->
-  {% if user_role != "viewer" %}
+  {% if user_role != "viewer" && !ha_replica %}
   <div class="modal-backdrop" x-show="showModal" style="display: none;">
     <div class="modal-dialog" @click.away="showModal = false">
       <div class="modal-header">
@@ -117,7 +124,9 @@
 <div class="card" style="margin-top: 24px;" x-data="{ showPerDomainModal: false }">
   <div class="card-header">
     <div class="card-title">Per-domain upstream rules</div>
-    {% if user_role != "viewer" %}
+    {% if ha_replica %}
+    <span class="badge badge-neutral" title="Managed by the HA master">Read-only</span>
+    {% else if user_role != "viewer" %}
     <button @click="showPerDomainModal = true" class="btn btn-primary btn-sm">
       + Add Rule
     </button>
@@ -137,7 +146,7 @@
       <tbody>
         {% for rule in per_domain %}
         <tr>
-          {% if user_role != "viewer" %}
+          {% if user_role != "viewer" && !ha_replica %}
           <td>
             <input type="text" name="domains" form="pd-edit-{{ rule.index }}" class="form-input mono" value="{{ rule.domains }}" required
                    aria-label="Domains for per-domain rule {{ rule.index }}" style="padding: 4px 8px;">
@@ -192,7 +201,7 @@
     <span class="mono">load_balance</span> strategy only.
   </div>
 
-  {% if user_role != "viewer" %}
+  {% if user_role != "viewer" && !ha_replica %}
   <div class="modal-backdrop" x-show="showPerDomainModal" style="display: none;">
     <div class="modal-dialog" @click.away="showPerDomainModal = false">
       <div class="modal-header">

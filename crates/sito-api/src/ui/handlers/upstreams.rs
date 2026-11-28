@@ -12,6 +12,7 @@ pub async fn upstreams_page(State(ctx): State<ServerContext>, headers: HeaderMap
         return Redirect::to("/login").into_response();
     };
     let csrf = get_csrf_token(&ctx, &headers);
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let upstreams = get_upstreams_list(&ctx).await;
     let per_domain = per_domain_view_items(&ctx.config.load());
@@ -23,6 +24,8 @@ pub async fn upstreams_page(State(ctx): State<ServerContext>, headers: HeaderMap
         user_role: &user.role.to_string(),
         active_tab: "upstreams",
         version: env!("CARGO_PKG_VERSION"),
+        ha_replica,
+        ha_master_url,
         max_upstream_weight: sito_core::config::MAX_UPSTREAM_WEIGHT,
         upstreams,
         per_domain,

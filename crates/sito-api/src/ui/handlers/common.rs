@@ -80,6 +80,23 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     (status, message.to_string()).into_response()
 }
 
+/// Shared read-only HA context for page templates.
+///
+/// Returns `(ha_replica, master_url)`, where `ha_replica` is true only on a
+/// configured replica slave that has not been promoted to effective master.
+/// Pages use this to render master-managed controls read-only; the slave
+/// middleware and the handlers' RBAC/CSRF checks remain defense in depth.
+pub(crate) fn ha_read_only_context(ctx: &ServerContext) -> (bool, String) {
+    let ha_replica =
+        ctx.config.load().server.role == "slave" && !ctx.ha_write_gate.is_effective_master();
+    let ha_master_url = if ha_replica {
+        ctx.resolve_master_url()
+    } else {
+        String::new()
+    };
+    (ha_replica, ha_master_url)
+}
+
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn get_status_response(ctx: &ServerContext) -> StatusResponse {

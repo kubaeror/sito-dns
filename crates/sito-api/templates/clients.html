@@ -4,15 +4,20 @@
 {% block page_title %}Client Identification & Per-Device Rules{% endblock %}
 
 {% block content %}
+{% include "partials/ha_read_only_notice.html" %}
 <div class="card" x-data="{ showModal: false }">
   <div class="card-header">
     <div class="card-title">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       Identified Clients & Device Policies
     </div>
+    {% if ha_replica %}
+    <span class="badge badge-neutral" title="Managed by the HA master">Read-only</span>
+    {% else %}
     <button @click="showModal = true" class="btn btn-primary btn-sm">
       + Add Client
     </button>
+    {% endif %}
   </div>
 
   <div class="table-container">
@@ -40,6 +45,9 @@
             <span class="badge badge-info">{{ c.group }}</span>
           </td>
           <td style="text-align: center;">
+            {% if ha_replica %}
+            <span style="color: var(--text-muted);">Read-only</span>
+            {% else %}
             <form action="/ui/clients/delete" method="POST" style="display:inline;"
                   data-confirm="Remove client {{ c.name }}?"
                   @submit="if (!confirm($el.dataset.confirm)) { $event.preventDefault(); }">
@@ -49,6 +57,7 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
               </button>
             </form>
+            {% endif %}
           </td>
         </tr>
         {% else %}
@@ -60,6 +69,7 @@
     </table>
   </div>
 
+  {% if !ha_replica %}
   <!-- Add Client Modal -->
   <div class="modal-backdrop" x-show="showModal" style="display: none;">
     <div class="modal-dialog" @click.away="showModal = false">
@@ -90,6 +100,7 @@
       </form>
     </div>
   </div>
+  {% endif %}
 </div>
 
 <div class="card" style="margin-top: 20px;" x-data="{
@@ -152,7 +163,9 @@
             </div>
           </td>
           <td style="text-align: center;">
-            {% if catalog_service_count > 0 && !catalog_service_groups.is_empty() %}
+            {% if ha_replica %}
+            <span style="color: var(--text-muted);">Read-only</span>
+            {% else if catalog_service_count > 0 && !catalog_service_groups.is_empty() %}
             <button type="button" class="btn btn-secondary btn-sm"
                     data-group="{{ group.name }}"
                     data-group-index="{{ loop.index }}"
@@ -176,7 +189,7 @@
     </table>
   </div>
 
-  {% if catalog_service_count > 0 && !catalog_service_groups.is_empty() %}
+  {% if !ha_replica && catalog_service_count > 0 && !catalog_service_groups.is_empty() %}
   <!-- One shared dialog; per-group state is applied from each Edit button. -->
   <div class="modal-backdrop" x-show="groupServicesOpen" style="display: none;"
        @keydown.escape.window="groupServicesOpen = false"

@@ -405,6 +405,7 @@ pub async fn filtering_page(State(ctx): State<ServerContext>, headers: HeaderMap
     };
     let csrf = get_csrf_token(&ctx, &headers);
     let can_view_urls = user.role >= Role::Operator;
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let cfg = ctx.config.load();
     let snapshot = ctx.filter.snapshot();
@@ -454,6 +455,8 @@ pub async fn filtering_page(State(ctx): State<ServerContext>, headers: HeaderMap
         user_role: &user.role.to_string(),
         active_tab: "filtering",
         version: env!("CARGO_PKG_VERSION"),
+        ha_replica,
+        ha_master_url,
         lists: &lists,
         custom_rules: &custom_rules,
         bundled_lists,

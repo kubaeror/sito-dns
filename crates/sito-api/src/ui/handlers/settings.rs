@@ -13,25 +13,19 @@ pub async fn settings_page(State(ctx): State<ServerContext>, headers: HeaderMap)
     };
     let csrf = get_csrf_token(&ctx, &headers);
 
-    let (cache_size_mb, min_ttl, dnssec_enabled, rate_limit, configured_role) = {
+    let (cache_size_mb, min_ttl, dnssec_enabled, rate_limit) = {
         let cfg = ctx.config.load();
         (
             cfg.dns.cache.size_mb,
             cfg.dns.cache.min_ttl,
             cfg.dns.dnssec.validate,
             cfg.dns.rate_limit_per_ip,
-            cfg.server.role.clone(),
         )
     };
     // On a replica slave every field on this page is shared, master-managed
     // policy. Render the form read-only instead of letting the POST bounce off
     // the slave middleware with a JSON 409.
-    let ha_replica = configured_role == "slave" && !ctx.ha_write_gate.is_effective_master();
-    let ha_master_url = if ha_replica {
-        ctx.resolve_master_url()
-    } else {
-        String::new()
-    };
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     HtmlTemplate(SettingsTemplate {
         csrf_token: &csrf,
