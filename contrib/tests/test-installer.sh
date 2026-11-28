@@ -767,6 +767,53 @@ grep -q 'sito config auto-migrate' "${SANDBOX}/logs/sito.log" ||
 sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
     fail "reinstall did not write config v2"
 
+# A fresh install with a preserved v1 config and an existing stats database
+# migrates the config but fails clearly on the database instead of starting a
+# server that refuses the old schema.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+write_test_config 1
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+if SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "fresh install started with a preserved stats database"
+fi
+grep -q 'fresh install found an existing stats database' "${INSTALLER_OUT}" ||
+    fail "fresh install did not explain the preserved database"
+grep -q 'db migrate --config' "${INSTALLER_OUT}" ||
+    fail "fresh-install database failure did not print the migration command"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "fresh install did not migrate the preserved config before the database error"
+if grep -q 'systemctl start sito\|systemctl restart sito' "${SANDBOX}/logs/events.log"; then
+    fail "fresh install started a service with an un-migrated preserved database"
+fi
+
+# A same-version reinstall that migrates v1->v2 and then fails the database step
+# must keep the migrated v2 config; restoring the v1 backup would pair the 2.0
+# binary with a document it cannot read.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+SITO_VERSION_FOR_TEST=2.0.0 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "reinstall-db-failure setup failed"
+write_test_config 1
+printf 'ORIGINAL DATABASE CONTENT\n' >"${SANDBOX}/var/lib/sito/stats.db"
+cp "${SANDBOX}/var/lib/sito/stats.db" "${TMP}/db.before-reinstall"
+: >"${SANDBOX}/logs/sito.log"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_DB_MIGRATE_PARTIAL=1 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "reinstall succeeded despite a database failure after config migration"
+fi
+grep -q 'Keeping the migrated config v2' "${INSTALLER_OUT}" ||
+    fail "reinstall rollback did not explain keeping config v2"
+sed -n '1p' "${SANDBOX}/etc/sito/config.toml" | grep -qx 'config_version = 2' ||
+    fail "reinstall database rollback restored a v1 config for the 2.0 binary"
+[ -f "${SANDBOX}/etc/sito/config.toml.v1.bak" ] ||
+    fail "reinstall database rollback lost the v1 config backup"
+cmp -s "${TMP}/db.before-reinstall" "${SANDBOX}/var/lib/sito/stats.db" ||
+    fail "reinstall database rollback did not restore the database"
+assert_eq "sito 2.0.0" "$(installed_version)" "reinstall database rollback restored the 2.0 binary"
+
 # Without systemd the config still migrates, but the opt-out must fail closed
 # instead of printing a success notice.
 reset_sandbox
@@ -950,6 +997,28 @@ grep -q 'Restoring matching v1 configuration from .*config.toml.v1.bak.1' "${INS
 cmp -s "${TMP}/config.v1.suffixed-rollback" "${SANDBOX}/etc/sito/config.toml" ||
     fail "suffixed-backup rollback did not restore the v1 config"
 assert_eq "sito 1.9.3" "$(installed_version)" "suffixed-backup rollback restored the previous binary"
+
+# An unversioned 1.9 config backup (no config_version key) is still config v1
+# and must be accepted for a pre-2.0 rollback.
+reset_sandbox
+write_fake_binary "${SANDBOX}/work/target/release/sito" "1.9.3"
+SITO_VERSION_FOR_TEST=1.9.3 run_installer >"${INSTALLER_OUT}" 2>&1 || fail "unversioned-rollback setup failed"
+write_test_config 2
+printf '[server]\ndata_dir = "%s"\n[dns]\nport = 0\n[web]\nenabled = false\n' \
+    "${SANDBOX}/var/lib/sito" >"${SANDBOX}/etc/sito/config.toml.v1.bak.1"
+cp "${SANDBOX}/etc/sito/config.toml.v1.bak.1" "${TMP}/config.unversioned-rollback"
+printf 'legacy database placeholder\n' >"${SANDBOX}/var/lib/sito/stats.db"
+write_fake_binary "${SANDBOX}/work/target/release/sito" "2.0.0"
+: >"${SANDBOX}/logs/events.log"
+if FAKE_SYSTEMCTL_ACTIVE=0 SITO_VERSION_FOR_TEST=2.0.0 \
+    run_installer >"${INSTALLER_OUT}" 2>&1; then
+    fail "installer succeeded despite a simulated failed health check with an unversioned v1 backup"
+fi
+grep -q 'Restoring matching v1 configuration from .*config.toml.v1.bak.1' "${INSTALLER_OUT}" ||
+    fail "rollback rejected or missed the unversioned v1 backup"
+cmp -s "${TMP}/config.unversioned-rollback" "${SANDBOX}/etc/sito/config.toml" ||
+    fail "unversioned-backup rollback did not restore the v1 config"
+assert_eq "sito 1.9.3" "$(installed_version)" "unversioned-backup rollback restored the previous binary"
 
 # A database failure after a successful config migration restores both the
 # database backup and the pre-migration v1 config (plus the previous binary).

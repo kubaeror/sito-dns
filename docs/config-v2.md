@@ -164,8 +164,8 @@ best-effort, matching the other atomic writers. A non-root writer that cannot
 preserve a different owner fails closed instead of transferring the file to
 itself.
 
-Rollback: restore the `.v1.bak` file **and** the previous binary; downgrade is
-not supported in place.
+Rollback: restore the actual (possibly suffixed) newest `.v1.bak*` file **and**
+the previous binary; downgrade is not supported in place.
 
 `--json` prints the machine-readable report:
 

@@ -40,6 +40,10 @@ use crate::config_auto_migrate::{NO_CONFIG_MIGRATE_ENV, migrate_config_if_needed
 /// Explicit opt-out from the image entrypoint's pre-start migration.
 pub const NO_MIGRATE_ENV: &str = "SITO_NO_MIGRATE";
 
+/// Deprecated alias kept for source compatibility with the first T4 cut.
+#[deprecated(note = "use NO_CONFIG_MIGRATE_ENV")]
+pub const CONFIG_NO_MIGRATE_ENV: &str = NO_CONFIG_MIGRATE_ENV;
+
 /// Parsed config-migration policy for the entrypoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoConfigMigrate {
@@ -289,6 +293,10 @@ mod tests {
     #[test]
     fn test_container_entrypoint_config_migration_flags_are_distinct() {
         assert_ne!(NO_CONFIG_MIGRATE_ENV, NO_MIGRATE_ENV);
+        #[allow(deprecated)]
+        {
+            assert_eq!(CONFIG_NO_MIGRATE_ENV, NO_CONFIG_MIGRATE_ENV);
+        }
         assert!(NoConfigMigrate::Enabled.is_enabled());
         assert!(!NoConfigMigrate::Disabled.is_enabled());
     }

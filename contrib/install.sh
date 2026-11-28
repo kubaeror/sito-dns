@@ -273,7 +273,7 @@ stop_service_for_install() {
 
 backup_config_if_present() {
     if [ -f "${CONFIG_FILE}" ]; then
-        if ! cp -a "${CONFIG_FILE}" "${CONFIG_BACKUP}"; then
+        if ! cp -aL "${CONFIG_FILE}" "${CONFIG_BACKUP}"; then
             echo "Error: failed to back up ${CONFIG_FILE} to ${CONFIG_BACKUP}." >&2
             return 1
         fi
@@ -349,7 +349,7 @@ restore_config_from() {
     local src="$1" dir tmp
     dir="$(dirname -- "${CONFIG_FILE}")"
     tmp="$(mktemp "${dir}/.sito-config-restore.XXXXXX")" || return 1
-    if ! cp -a "${src}" "${tmp}"; then
+    if ! cp -aL "${src}" "${tmp}"; then
         rm -f "${tmp}"
         return 1
     fi
@@ -406,7 +406,7 @@ is_2_0_or_newer_version() {
 # leave the new 2.0 binary installed and the service stopped with explicit
 # recovery instructions instead of starting a 1.9.x binary against a v2 file.
 rollback_install() {
-    local pre_two=0 restore_config="" backup_version="" binary_restored=0
+    local pre_two=0 restore_config="" backup_version="" binary_restored=0 keep_config=0
 
     if is_pre_2_0_version "${PREV_VERSION:-}"; then
         pre_two=1
@@ -427,10 +427,27 @@ rollback_install() {
                 echo "Error: restore a v1 configuration backup (or migrate the config and stay on 2.0), then start the service." >&2
                 return 1
             fi
-            if [ "$(read_config_version "${restore_config}")" != "1" ]; then
+            backup_version="$(read_config_version "${restore_config}")"
+            # An unversioned document is config v1 (1.9 did not write the key).
+            if [ -n "${backup_version}" ] && [ "${backup_version}" != "1" ]; then
                 echo "Error: refusing to restore '${restore_config}' for the pre-2.0 binary: it is not config v1." >&2
                 echo "Error: the 2.0 binary remains installed at ${INSTALL_BIN}; the service stays stopped." >&2
                 return 1
+            fi
+        fi
+    else
+        # The previous binary is 2.0+, so it needs config v2. A same-version
+        # reinstall can start with a preserved v1 config, migrate it to v2 and
+        # then fail the database/health check. Restoring the pre-migration v1
+        # backup here would pair a 2.0 binary with a document it cannot read, so
+        # keep the migrated v2 config instead.
+        if [ -f "${CONFIG_BACKUP}" ]; then
+            backup_version="$(read_config_version "${CONFIG_BACKUP}")"
+            if [ "${backup_version}" != "2" ]; then
+                keep_config=1
+                if [ "$(read_config_version "${CONFIG_FILE}")" = "2" ]; then
+                    echo "Keeping the migrated config v2 for the 2.0+ rollback (the pre-upgrade backup is not config v2)." >&2
+                fi
             fi
         fi
     fi
@@ -460,7 +477,7 @@ rollback_install() {
             echo "Error: failed to restore ${CONFIG_FILE} from ${restore_config}; the service stays stopped." >&2
             return 1
         fi
-    elif [ -f "${CONFIG_BACKUP}" ]; then
+    elif [ "${keep_config}" -ne 1 ] && [ -f "${CONFIG_BACKUP}" ]; then
         echo "Restoring previous configuration from ${CONFIG_BACKUP}..." >&2
         if ! restore_config_atomically; then
             echo "Error: failed to restore ${CONFIG_FILE} from ${CONFIG_BACKUP}; the service stays stopped." >&2
@@ -603,12 +620,11 @@ resolve_v1_config_backup() {
         printf '%s\n' "${CONFIG_V1_BACKUP}"
         return 0
     fi
-    if [ -f "${CONFIG_FILE}.v1.bak" ]; then
-        printf '%s\n' "${CONFIG_FILE}.v1.bak"
-        return 0
-    fi
+    # No recorded path (manual migration or a prior installer run): use the
+    # newest `.v1.bak*`, not the unsuffixed one, so a later unique-suffix backup
+    # is preferred over an older operator copy.
     file="$(
-        for file in "${CONFIG_FILE}.v1.bak".*; do
+        for file in "${CONFIG_FILE}.v1.bak"*; do
             [ -e "${file}" ] || continue
             printf '%s\n' "${file}"
         done | sort -V | tail -n 1
@@ -715,14 +731,31 @@ migrate_config_before_start() {
 # B2 backup plus the binary/config if the migration fails, so a half-migrated
 # server never starts.
 migrate_database_before_start() {
-    if [ "${IS_UPGRADE}" -ne 1 ]; then
-        return 0
-    fi
-
     # Only a 2.0+ target has `sito db migrate` and the schema-v2 policy. A 1.9.x
     # -> 1.9.x update must remain a plain binary/config upgrade.
     if ! is_2_0_or_newer_version "${SITO_VERSION}"; then
         echo "Target version ${SITO_VERSION} is pre-2.0; skipping the stats database migration."
+        return 0
+    fi
+
+    if [ "${IS_UPGRADE}" -ne 1 ]; then
+        # A fresh install normally has no database. If one was preserved (for
+        # example after --uninstall), 2.0 cannot start against an un-migrated
+        # schema, and there is no previous binary/service to sequence a
+        # rollback. Fail clearly instead of starting a server that refuses.
+        if [ -f "${CONFIG_FILE}" ]; then
+            local fresh_data_dir fresh_db_path
+            fresh_data_dir="$(read_config_data_dir "${CONFIG_FILE}")"
+            fresh_db_path="${fresh_data_dir%/}/stats.db"
+            if [ -f "${fresh_db_path}" ]; then
+                echo "Error: fresh install found an existing stats database at ${fresh_db_path}." >&2
+                echo "Error: there is no previous binary to sequence an upgrade, so the database was not migrated." >&2
+                echo "Error: migrate it explicitly, then re-run this installer:" >&2
+                echo "Error:   ${INSTALL_BIN} db migrate --config ${CONFIG_FILE}" >&2
+                echo "Error: the service stays stopped." >&2
+                exit 1
+            fi
+        fi
         return 0
     fi
 

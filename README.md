@@ -26,8 +26,9 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 > `config.toml` auto-migration, weighted upstream balancing, edit-time read-only
 > HA enforcement and the ADR-0011 default-deny ACL for fresh wizard installs
 > are delivered. Genuinely deferred: maintained external parental/service data,
-> per-domain upstream-weight UI/API, and per-client weight scoping. The current
-> evidence matrix is
+> per-domain upstream-weight UI/API, and per-client weight scoping. The tagged
+> release-profile image E2E remains H10 (a distroless runtime smoke passed).
+> The current evidence matrix is
 > [`docs/2.0-claim-matrix.md`](docs/2.0-claim-matrix.md), and the final
 > operator notes are [`docs/release-notes-2.0.0.md`](docs/release-notes-2.0.0.md).
 

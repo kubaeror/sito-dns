@@ -137,7 +137,8 @@ database-only. The tagged release-profile image remains H10; a distroless
 ## Rollback
 
 - Keep the previous binary/container tag and the pre-upgrade data/config backup.
-- A 2.0 config is not readable by 1.9.x; restore `config.toml.v1.bak`.
+- A 2.0 config is not readable by 1.9.x; restore the actual (possibly suffixed)
+  newest `config.toml.v1.bak*`.
 - Statistics schema v2 is additive and a 1.9.5 binary can still open a migrated
   data directory, but the migration itself is forward-only: for the exact
   pre-migration state, restore the `stats.db.v<found>.bak` snapshot before

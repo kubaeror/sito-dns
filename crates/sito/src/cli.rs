@@ -1335,11 +1335,18 @@ pub(crate) fn apply_file_identity(
 ) -> Result<(), anyhow::Error> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        let euid = unsafe { libc::geteuid() };
-        let egid = unsafe { libc::getegid() };
-        if identity.uid != euid || identity.gid != egid {
+        // Compare with the temp file itself, not the process ids: a setgid
+        // directory or a default ACL can give the temp a different group than
+        // the writer's egid even when the owner matches.
+        let temp = std::fs::metadata(path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to read metadata for temporary config '{}': {e}",
+                path.display()
+            )
+        })?;
+        if identity.uid != temp.uid() || identity.gid != temp.gid() {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
             let c_path = CString::new(path.as_os_str().as_bytes())
