@@ -47,8 +47,9 @@ remains **1.9.5** until that tag is published.
   /api/v2/config`, rewrites create/update/delete, client-group create/update),
   with a separate `0600` `idempotency.db`, TTL/count bounds, bounded periodic
   cleanup and a durable `unknown` marker for handler `5xx`/`429` or
-  completion-store failures. Filter-list, upstream-test, token/user and
-  authentication flows are excluded.
+  completion-store failures. A handler `5xx`/`429` is returned unchanged on the
+  first response; only a retry with the same key is `409 unknown`. Filter-list,
+  upstream-test, token/user and authentication flows are excluded.
 - OpenAPI security/tag/path coverage, fail-closed config apply, `no-store` API
   responses, WebSocket Origin checks, Viewer URL redaction and a hardened
   updater (systemd/Docker refusal, locking, rollback, signature policy).

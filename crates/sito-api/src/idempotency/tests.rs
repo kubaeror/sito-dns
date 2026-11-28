@@ -1040,8 +1040,21 @@ async fn test_completion_and_unknown_marker_failure_returns_503() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn handler_429(State(counter): State<Arc<AtomicUsize>>) -> Response {
+    counter.fetch_add(1, Ordering::SeqCst);
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        axum::Json(json!({"message": "handler rate limited after a side effect"})),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
+    response
+}
+
 #[tokio::test]
-async fn test_handler_500_after_side_effect_is_unknown_and_never_reexecutes() {
+async fn test_handler_500_returns_original_then_unknown_on_retry() {
     let (dir, ctx, admin) = setup_admin().await;
     let counter = Arc::new(AtomicUsize::new(0));
     let inner = Router::new()
@@ -1059,14 +1072,12 @@ async fn test_handler_500_after_side_effect_is_unknown_and_never_reexecutes() {
         Some(REWRITE_BODY),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(json(&body)["type"], "urn:sito:api:idempotency_unknown");
-    assert!(
-        json(&body)["detail"]
-            .as_str()
-            .is_some_and(|detail| detail.contains("500")),
-        "unknown conflict must carry the handler 5xx status: {body:?}"
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the first response must be the handler's real 5xx, not a rewritten 409: {body:?}"
     );
+    assert_eq!(json(&body)["message"], "handler failed after a side effect");
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 
     let row: (String, Option<i64>) =
@@ -1088,11 +1099,83 @@ async fn test_handler_500_after_side_effect_is_unknown_and_never_reexecutes() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(json(&body)["type"], "urn:sito:api:idempotency_unknown");
+    assert!(
+        json(&body)["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("500")),
+        "unknown conflict must carry the handler 5xx status: {body:?}"
+    );
     assert_eq!(
         counter.load(Ordering::SeqCst),
         1,
         "a handler 5xx must never be retried with the same key"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_handler_429_returns_original_then_unknown_on_retry() {
+    let (dir, ctx, admin) = setup_admin().await;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let inner = Router::new()
+        .route("/rewrites", post(handler_429))
+        .with_state(counter.clone());
+    let app = idempotent_test_router(&ctx, inner);
+    let key = "key-handler-429";
+
+    let (status, headers, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the first response must be the handler's real 429: {body:?}"
+    );
+    assert_eq!(
+        json(&body)["message"],
+        "handler rate limited after a side effect"
+    );
+    assert_eq!(
+        headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("7"),
+        "the original handler headers must be preserved"
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    let row: (String, Option<i64>) =
+        sqlx::query_as("SELECT state, status FROM idempotency_keys WHERE idem_key = ?")
+            .bind(key)
+            .fetch_one(&ctx.idempotency.inner.as_ref().unwrap().pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("unknown".to_string(), Some(429)));
+
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/api/v2/rewrites",
+        Some(&admin),
+        Some(key),
+        Some(REWRITE_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json(&body)["type"], "urn:sito:api:idempotency_unknown");
+    assert!(
+        json(&body)["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("429")),
+        "unknown conflict must carry the handler 429 status: {body:?}"
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1543,6 +1626,24 @@ fn test_openapi_documents_idempotency_only_on_the_allowlist() {
         assert!(
             operation["responses"]["409"]["headers"]["Retry-After"].is_object(),
             "{} {} must document Retry-After on every allowlisted 409",
+            entry.method,
+            entry.template
+        );
+        let description = operation["description"].as_str().unwrap_or_default();
+        assert!(
+            description.contains("handler 5xx/429")
+                && description.contains("returned unchanged on the first response")
+                && description.contains("retry with the same key returns 409"),
+            "{} {} must document that the first 5xx/429 is returned unchanged and only a retry is 409: {description}",
+            entry.method,
+            entry.template
+        );
+        let conflict_description = operation["responses"]["409"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            conflict_description.contains("unknown outcome on retry"),
+            "{} {} must document 409 unknown as a retry outcome",
             entry.method,
             entry.template
         );

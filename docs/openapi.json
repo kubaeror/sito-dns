@@ -1455,7 +1455,7 @@
         "tags": [
           "Clients"
         ],
-        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "add_client_group",
         "parameters": [
           {
@@ -1535,7 +1535,7 @@
             }
           },
           "409": {
-            "description": "Group already exists With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "description": "Group already exists With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -1673,7 +1673,7 @@
         "tags": [
           "Clients"
         ],
-        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_client_group",
         "parameters": [
           {
@@ -1762,7 +1762,7 @@
             }
           },
           "409": {
-            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -2316,7 +2316,7 @@
           "Config"
         ],
         "summary": "Update full configuration atomically after pre-commit validation.",
-        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_config",
         "parameters": [
           {
@@ -2396,7 +2396,7 @@
             }
           },
           "409": {
-            "description": "Configuration changes restart-only fields; nothing was persisted With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "description": "Configuration changes restart-only fields; nothing was persisted With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -4164,7 +4164,7 @@
         "tags": [
           "Rewrites"
         ],
-        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "add_rewrite",
         "parameters": [
           {
@@ -4244,7 +4244,7 @@
             }
           },
           "409": {
-            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -4315,7 +4315,7 @@
         "tags": [
           "Rewrites"
         ],
-        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_rewrite",
         "parameters": [
           {
@@ -4414,7 +4414,7 @@
             }
           },
           "409": {
-            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -4483,7 +4483,7 @@
         "tags": [
           "Rewrites"
         ],
-        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "delete_rewrite",
         "parameters": [
           {
@@ -4572,7 +4572,7 @@
             }
           },
           "409": {
-            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
             "headers": {
               "Retry-After": {
                 "schema": {

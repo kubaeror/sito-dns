@@ -946,13 +946,20 @@ async fn finish_new(
 
     // Everything returned by `next.run` is a handler result. A 5xx or 429 may
     // have applied part of the mutation, so it must never be treated as a
-    // retryable transport failure: record `unknown` and refuse a rerun.
+    // retryable transport failure: record `unknown` and return the handler's
+    // original response. ADR-0012 lifecycle step 4: the first response stays
+    // the real 5xx/429; only a retry with the same key gets 409 unknown.
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         tracing::warn!(
             status = status.as_u16(),
             "Idempotent handler returned an error; recording an unknown outcome"
         );
-        return record_unknown(ctx, scope, fingerprint, ttl_secs, Some(status.as_u16())).await;
+        if let Some(failure) =
+            mark_unknown_durably(ctx, scope, fingerprint, ttl_secs, Some(status.as_u16())).await
+        {
+            return failure;
+        }
+        return Response::from_parts(parts, Body::from(bytes));
     }
 
     let headers = safe_response_headers(&parts.headers, too_large);
@@ -965,10 +972,15 @@ async fn finish_new(
     };
     if let Err(error) = stored {
         tracing::warn!(error = %error, "Idempotency completion failed");
-        return record_unknown(ctx, scope, fingerprint, ttl_secs, Some(status.as_u16())).await;
+        if let Some(failure) =
+            mark_unknown_durably(ctx, scope, fingerprint, ttl_secs, Some(status.as_u16())).await
+        {
+            return failure;
+        }
+        error_response(unknown_problem(Some(status.as_u16())))
+    } else {
+        Response::from_parts(parts, Body::from(bytes))
     }
-
-    Response::from_parts(parts, Body::from(bytes))
 }
 
 fn unknown_problem(original_status: Option<u16>) -> ProblemDetails {
@@ -981,29 +993,29 @@ fn unknown_problem(original_status: Option<u16>) -> ProblemDetails {
     idempotency_problem(StatusCode::CONFLICT, "idempotency_unknown", detail)
 }
 
-/// Writes the durable `unknown` marker and returns the client-facing response.
-/// The handler already ran, so a marker write failure is the only case that
-/// escalates to `503`; a successful marker always returns `409 unknown`.
-async fn record_unknown(
+/// Writes the durable `unknown` marker. The handler already ran, so a marker
+/// write failure is the only case that escalates to `503`; success leaves the
+/// caller to return either the original handler response or `409 unknown`.
+async fn mark_unknown_durably(
     ctx: &ServerContext,
     scope: &Scope,
     fingerprint: &str,
     ttl_secs: i64,
     original_status: Option<u16>,
-) -> Response {
+) -> Option<Response> {
     if let Err(marker_error) = ctx
         .idempotency
         .mark_unknown(scope, fingerprint, ttl_secs, original_status)
         .await
     {
         tracing::warn!(error = %marker_error, "Idempotency unknown marker failed");
-        return error_response(idempotency_problem(
+        return Some(error_response(idempotency_problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "idempotency_store_unavailable",
             "The request was executed but neither its idempotent response nor an unknown marker could be stored. Re-read the resource before retrying.",
-        ));
+        )));
     }
-    error_response(unknown_problem(original_status))
+    None
 }
 
 fn replay_response(stored: StoredResponse) -> Response {
@@ -1130,7 +1142,7 @@ fn add_error_responses(operation: &mut Value) {
         .to_string();
     if !description.contains("urn:sito:api:idempotency_") {
         conflict["description"] = Value::String(format!(
-            "{description} With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable)."
+            "{description} With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable)."
         ));
     }
     let headers = conflict
@@ -1205,7 +1217,7 @@ fn append_description(operation: &mut Value) {
     let Some(object) = operation.as_object_mut() else {
         return;
     };
-    let note = "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed; handler 5xx/429 responses are recorded as urn:sito:api:idempotency_unknown and are never re-executed under the same key.";
+    let note = "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.";
     match object
         .get("description")
         .and_then(Value::as_str)
