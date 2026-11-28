@@ -444,7 +444,7 @@ IPv4-mapped IPv6 source is evaluated with the IPv4 rules.
 | `entries.ignore_stats` | boolean | `false` | Exclude this client from Prometheus counters. |
 | `entries.use_global_upstreams` | boolean | `true` | Resolve through `upstream.servers`. Set to `false` to use the per-client `upstreams` list only. |
 | `entries.upstreams` | array of strings | `None` | Per-client upstream targets. Mandatory and non-empty when `use_global_upstreams = false`; config validation rejects a missing/empty list instead of falling back to the global upstreams. Answers bypass the shared cache. The scope remains unweighted (round-robin) in 2.0 and never inherits `upstream.weights`; the optional `entries.upstream_weights` map is reserved and not read yet. |
-| `entries.upstream_weights` | table (upstream target → integer) | `None` | Reserved per-client upstream weights; no 2.0 behavior yet. Keys are upstream targets validated with the same rules as `entries.upstreams`; values must be `1`–`100`. An empty table is allowed and an absent table means no explicit per-client weights. The runtime still treats per-client upstream scopes as unweighted. |
+| `entries.upstream_weights` | table (upstream target → integer) | `None` | Reserved per-client upstream weights; no 2.0 behavior yet. Keys are upstream targets validated with the same target-syntax rules (`upstream_target_host`); values must be `1`–`100`. An empty table is allowed and an absent table means no explicit per-client weights. The runtime still treats per-client upstream scopes as unweighted. |
 | `entries.trusted` | boolean | `false` | Mark the client as trusted for policy decisions that distinguish trusted clients. |
 
 ### `[clients.groups.<name>]`

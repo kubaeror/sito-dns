@@ -200,8 +200,8 @@ impl WitnessClientConfig {
 /// Automatic promotion configuration `[ha.promotion]`.
 ///
 /// The feature is opt-in and inert unless [`Self::enabled`] is true. Bounds are
-/// only validated when enabled; `backend` is validated always so a typo cannot
-/// be ignored.
+/// only validated when enabled; `backend` and `state_distribution` are validated
+/// always so a typo cannot be ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromotionConfig {
     /// Master gate. When false, every other field is inert.
@@ -285,10 +285,10 @@ impl PromotionConfig {
 
     /// Validates the promotion section for the configured node role.
     ///
-    /// Only [`Self::backend`] is checked when `enabled = false`, so an existing
-    /// HA configuration loads unchanged and a disabled `candidate = true` on a
-    /// master remains inert (the operator-facing warning is emitted by the
-    /// runtime, not here).
+    /// Only [`Self::backend`] and [`Self::state_distribution`] are checked when
+    /// `enabled = false`, so an existing HA configuration loads unchanged and a
+    /// disabled `candidate = true` on a master remains inert (the
+    /// operator-facing warning is emitted by the runtime, not here).
     pub fn validate(&self, role: &str, ping_interval_secs: u64) -> Result<(), HaError> {
         if self.backend != "witness" {
             return Err(HaError::Validation {
