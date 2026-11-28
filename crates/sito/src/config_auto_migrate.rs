@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 use sito_core::config::{CONFIG_VERSION, CONFIG_VERSION_V1};
 
 use crate::cli::{
-    ConfigMigrateOptions, run_check_config, run_config_migrate, write_file_atomic_private,
+    ConfigMigrateOptions, capture_file_identity, run_check_config, run_config_migrate,
+    write_file_atomic_preserving,
 };
 
 /// Explicit opt-out from automatic `config.toml` migration (container).
@@ -147,6 +148,7 @@ pub fn migrate_config_if_needed(
             config_path.display()
         )
     })?;
+    let original_identity = capture_file_identity(config_path)?;
 
     let migrated = run_config_migrate(
         config_path,
@@ -173,7 +175,12 @@ pub fn migrate_config_if_needed(
     // material). If that catches anything, restore the exact original bytes so
     // a bad migration never leaves a half-usable config behind.
     if let Err(e) = run_check_config(config_path) {
-        let restore = write_file_atomic_private(config_path, original.as_bytes());
+        let restore = write_file_atomic_preserving(
+            config_path,
+            original.as_bytes(),
+            Some(&original_identity),
+            None,
+        );
         let suffix = match restore {
             Ok(()) => "The original v1 document was restored.".to_string(),
             Err(restore_error) => format!(
@@ -368,6 +375,48 @@ mod tests {
         );
         #[cfg(unix)]
         assert_mode_0600(&backup_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_auto_migrate_post_check_failure_restores_the_original_bytes() {
+        let dir = temp_dir("post_check_failure");
+        let path = dir.join("config.toml");
+        let source = "config_version = 1\n[server]\nrole = \"master\"\n\
+                      data_dir = \"/var/lib/sito\"\n[upstream]\nservers = [\"1.1.1.1\"]\n\
+                      [dns.tls]\ncert = \"/nonexistent/t4-cert.pem\"\n\
+                      key = \"/nonexistent/t4-key.pem\"\n";
+        std::fs::write(&path, source).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let error = migrate_config_if_needed(&path, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed validation"), "{error}");
+        assert!(
+            error.contains("original v1 document was restored"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "the restored config must keep its original mode"
+            );
+        }
+        // The private v1 backup from the attempted migration remains for
+        // rollback/recovery.
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.v1.bak", path.display())).unwrap(),
+            source
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -121,7 +121,8 @@ esac
 mkdir -p "${TMP}/etc" "${TMP}/data"
 # The distroless image runs as uid/gid 65532. Bind-mounted test directories must
 # be writable by that user; production installs use named volumes or a one-time
-# chown.
+# chown. The config itself is owned by the service uid so the migration must
+# preserve (not replace) that owner.
 chmod 0777 "${TMP}/etc" "${TMP}/data"
 
 cat >"${TMP}/etc/config.toml" <<'EOF'
@@ -167,6 +168,8 @@ domain = "localhost"
 type = "A"
 answer = "127.0.0.1"
 EOF
+
+as_root chown -R 65532:65532 "${TMP}/etc" "${TMP}/data"
 
 echo "==> seeding the v1 admin and starting ${OLD_IMAGE}"
 docker run --rm \
@@ -306,17 +309,26 @@ wait_for_dns "${NEW_NAME}" "${HOST_PORT}"
 if [ "${HAS_CONTAINER_ENTRYPOINT}" = "1" ]; then
     as_root grep -q '^config_version = 2' "${TMP}/etc/config.toml" ||
         fail "the candidate entrypoint did not migrate the v1 config to v2"
+    config_owner="$(as_root stat -c '%u:%g' "${TMP}/etc/config.toml")"
+    [ "${config_owner}" = "65532:65532" ] ||
+        fail "config.toml owner is ${config_owner}, expected 65532:65532"
     as_root test -f "${TMP}/etc/config.toml.v1.bak" ||
         fail "the candidate entrypoint did not write config.toml.v1.bak"
     config_backup_mode="$(as_root stat -c '%a' "${TMP}/etc/config.toml.v1.bak")"
     [ "${config_backup_mode}" = "600" ] ||
         fail "config.toml.v1.bak mode is ${config_backup_mode}, expected 600"
+    config_backup_owner="$(as_root stat -c '%u:%g' "${TMP}/etc/config.toml.v1.bak")"
+    [ "${config_backup_owner}" = "65532:65532" ] ||
+        fail "config.toml.v1.bak owner is ${config_backup_owner}, expected 65532:65532"
     as_root test -f "${TMP}/data/stats.db.v1.bak" ||
         fail "the candidate entrypoint did not write stats.db.v1.bak"
     db_backup_mode="$(as_root stat -c '%a' "${TMP}/data/stats.db.v1.bak")"
     [ "${db_backup_mode}" = "600" ] ||
         fail "stats.db.v1.bak mode is ${db_backup_mode}, expected 600"
-    echo "    candidate auto-migrated the config and stats DB with 0600 v1 backups"
+    db_backup_owner="$(as_root stat -c '%u:%g' "${TMP}/data/stats.db.v1.bak")"
+    [ "${db_backup_owner}" = "65532:65532" ] ||
+        fail "stats.db.v1.bak owner is ${db_backup_owner}, expected 65532:65532"
+    echo "    candidate auto-migrated config and stats DB; owners and 0600 backups preserved"
 fi
 
 health="unknown"

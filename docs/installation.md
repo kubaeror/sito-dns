@@ -215,15 +215,18 @@ and then the same `sito db migrate` command:
 
 - `contrib/install.sh` stops the old service, installs the new binary, and, for
   a **2.0-or-newer target**, first migrates an existing v1 `config.toml` with
-  the same `config auto-migrate` helper the container entrypoint uses. A v2
-  document is a no-op. A v1/unversioned document gets a `0600`
-  `<config>.v1.bak` (a unique `.1`, `.2`, … suffix when that backup already
-  exists), an atomically replaced v2 document, and a full `check-config`
-  validation. If any step fails, the installer restores the pre-upgrade config
-  and binary and leaves the service stopped. It then runs `sito db migrate
-  --config /etc/sito/config.toml` after the stop and before the new service
-  starts, but only when the configured `server.data_dir` already contains
-  `stats.db`. A 1.9.x → 1.9.x update invokes neither migration.
+  the same `config auto-migrate` helper the container entrypoint uses. This
+  runs on upgrades, reinstalls and fresh installs that preserved a config, with
+  or without `stats.db`, and also when systemd is unavailable. A v2 document is
+  a no-op. A v1/unversioned document gets a `0600` `<config>.v1.bak` (a unique
+  `.1`, `.2`, … suffix when that backup already exists) owned by the original
+  config owner, an atomically replaced v2 document that preserves the original
+  owner/mode/xattrs, and a full `check-config` validation. If any step fails,
+  the installer restores the pre-upgrade config and binary and leaves the
+  service stopped. It then runs `sito db migrate --config
+  /etc/sito/config.toml` after the stop and before the new service starts, but
+  only when the configured `server.data_dir` already contains `stats.db`. A
+  1.9.x → 1.9.x update invokes neither migration.
 - The config opt-out is separate from the database opt-out:
   `--no-config-migrate` (or `SITO_NO_CONFIG_MIGRATE=1`) fails closed on a v1
   document and prints the exact runnable recovery command
@@ -239,8 +242,9 @@ and then the same `sito db migrate` command:
   installed and the service stopped with recovery instructions instead of
   restarting a server against a database whose state is unknown.
 - On a pre-2.0 rollback, a 1.9.x binary is only paired with a matching v1
-  config: the installer restores `<config>.v1.bak` (written by the config
-  migration) when the target configuration is v2. If that file is missing, it
+  config: the installer restores the exact backup the config migration created,
+  including a suffixed `.v1.bak.1` when an older backup already existed, and
+  refuses a backup that is not config v1. If no matching v1 backup exists, it
   refuses to restore the 1.9.x binary and keeps the 2.0 binary installed with
   the service stopped.
 - `[clients] default_policy` and `[clients.acl]` are additive v2 keys with no
@@ -544,14 +548,16 @@ policy. `server.data_dir` must be an absolute path so the shared update lock
 cannot depend on each process's working directory.
 
 When the update crosses the 1.9.x → 2.0 line, the installer migrates an existing
-v1 `config.toml` automatically (see [§1.1](#11-the-20-line)): it writes a
-`0600` unique `.v1.bak`, validates the v2 result with `check-config`, and
-restores the original config plus binary if anything fails. For a 2.0 target,
-the installer then migrates the statistics database: after stopping the service
-and replacing the binary, it runs `sudo sito db migrate --config
+v1 `config.toml` automatically (see [§1.1](#11-the-20-line)), including on a
+reinstall or a fresh install that preserved a config: it writes a `0600` unique
+`.v1.bak` owned by the original config owner, validates the v2 result with
+`check-config`, preserves the original config owner/mode/xattrs, and restores
+the original config plus binary if anything fails. For a 2.0 target, the
+installer then migrates the statistics database: after stopping the service and
+replacing the binary, it runs `sudo sito db migrate --config
 /etc/sito/config.toml` (only when the configured data directory already has
 `stats.db`) and then starts the new service. A 1.9.x → 1.9.x update skips both.
-The `0600` backup is `<server.data_dir>/stats.db.v1.bak` (normally
+The `0600` database backup is `<server.data_dir>/stats.db.v1.bak` (normally
 `/var/lib/sito/stats.db.v1.bak`). On failure it restores that backup and the
 pre-upgrade config/binary; if no new backup exists it keeps the 2.0 binary
 installed and the service stopped with recovery instructions. For a controlled
@@ -562,8 +568,9 @@ config still migrates. To skip (and fail closed on) the config rewrite, use
 confirm the database plan and backup path.
 
 A health-check rollback after a *successful* migration restores the previous
-binary and config only when the previous binary is 2.0+, or when a matching
-`<config>.v1.bak` exists for a 1.9.x rollback. Otherwise the 2.0 binary stays
+binary and config only when the previous binary is 2.0+, or when the exact
+matching `<config>.v1.bak*` backup exists for a 1.9.x rollback. Otherwise the
+2.0 binary stays
 installed and the service stays stopped. A successful migration leaves the
 database at schema version 2; that is additive and 1.9.x can open it. To roll
 the database itself back, stop the service, remove `stats.db-wal`/`stats.db-shm`,
@@ -653,8 +660,10 @@ accepts the admin web interface while the API reports first-boot setup pending
 
 > **Config and stats database upgrade.** The image entrypoint first migrates an
 > existing v1 `config.toml`: a v2 document is a no-op, while a v1 document gets
-> a unique `0600` `config.toml.v1.bak`, a `check-config`-validated v2
-> replacement, and the original restored if anything fails. It then runs
+> a unique `0600` `config.toml.v1.bak` owned by the original config owner, a
+> `check-config`-validated v2 replacement that preserves the original
+> owner/mode/xattrs, and the original restored if anything fails. This config
+> step runs regardless of whether `stats.db` exists. It then runs
 > `sito db migrate` before the server when `/var/lib/sito/stats.db` already
 > exists. The database migration writes a consistent `0600` snapshot
 > (`stats.db.v1.bak` for a 1.9.x database), takes the service lease and
@@ -670,7 +679,8 @@ accepts the admin web interface while the API reports first-boot setup pending
 > serving. Example:
 >
 > ```bash
-> docker stop sito
+> set -e
+> docker stop sito || true
 > docker run --rm \
 >   -v sito-data:/var/lib/sito \
 >   -v sito-config:/etc/sito \

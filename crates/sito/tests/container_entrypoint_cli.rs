@@ -446,6 +446,35 @@ async fn test_container_entrypoint_migrates_v1_config_before_database() {
     legacy_db(&db_path).await;
     let original = std::fs::read_to_string(&config_path).unwrap();
 
+    // When this test runs as root, hand the config to the image's service uid
+    // to prove the entrypoint preserves a different owner instead of rewriting
+    // it as root (the production bug). Non-root runs just compare the backup
+    // with the live config owner.
+    #[cfg(unix)]
+    let expected_owner = if unsafe { libc::geteuid() } == 0 {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(config_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::chown(path.as_ptr(), 65_532, 65_532) },
+            0,
+            "could not hand the test config to uid 65532: {}",
+            std::io::Error::last_os_error()
+        );
+        Some((65_532u32, 65_532u32))
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let original_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+
     let mut child = entrypoint(&config_path)
         .stdout(Stdio::piped())
         .spawn()
@@ -465,6 +494,23 @@ async fn test_container_entrypoint_migrates_v1_config_before_database() {
     );
     assert_mode_0600(&config_backup);
     assert_same_owner(&config_path, &config_backup);
+    #[cfg(unix)]
+    if let Some((uid, gid)) = expected_owner {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(&config_path).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (uid, gid), "config owner changed");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            original_mode,
+            "config mode changed"
+        );
+        let backup = std::fs::metadata(&config_backup).unwrap();
+        assert_eq!(
+            (backup.uid(), backup.gid()),
+            (uid, gid),
+            "backup owner changed"
+        );
+    }
     assert_eq!(std::fs::read_to_string(&config_backup).unwrap(), original);
     // The database migration still runs after the config migration.
     assert!(backup_path(&db_path, 1).is_file());
@@ -526,6 +572,22 @@ async fn test_container_entrypoint_rejects_invalid_no_config_migrate_value() {
     assert!(
         text.contains("Invalid SITO_NO_CONFIG_MIGRATE value 'yes'"),
         "the error must name the variable and value: {text}"
+    );
+
+    // The value is validated even before a config exists (first boot).
+    let missing = dir.join("missing.toml");
+    let output = entrypoint(&missing)
+        .env("SITO_NO_CONFIG_MIGRATE", "on")
+        .output()
+        .unwrap();
+    let text = output_of(&output);
+    assert!(
+        !output.status.success(),
+        "an invalid opt-out without a config must still fail: {text}"
+    );
+    assert!(
+        text.contains("Invalid SITO_NO_CONFIG_MIGRATE value 'on'"),
+        "the first-boot error must name the variable and value: {text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

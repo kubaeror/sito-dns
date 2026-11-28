@@ -112,3 +112,117 @@ fn cli_config_auto_migrate_unknown_key_fails_without_touching_the_file() {
     assert!(!backup_path(&config).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Root-only regression for the installer/container ownership bug: a config
+/// owned by the unprivileged service uid must stay readable by that uid after
+/// migration, and the 0600 backup must keep the same owner.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_config_auto_migrate_preserves_a_nonroot_owner_when_run_as_root() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let service_uid = 65_532u32;
+    let service_gid = 65_532u32;
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!(
+            "SKIP: ownership-preservation regression needs root. Run:\n  sudo -E {} \
+             cli_config_auto_migrate_preserves_a_nonroot_owner_when_run_as_root -- --nocapture \
+             --test-threads=1",
+            std::env::current_exe().unwrap().display()
+        );
+        return;
+    }
+
+    let dir = temp_dir("root_owner");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, v1_document()).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    let c_path = CString::new(config.as_os_str().as_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::chown(c_path.as_ptr(), service_uid, service_gid) },
+        0,
+        "could not hand the config to uid {service_uid}: {}",
+        std::io::Error::last_os_error()
+    );
+
+    // A user xattr is a representative SELinux/custom-label stand-in. Some
+    // filesystems do not support them; the owner/mode assertions still run.
+    let xattr_name = CString::new("user.sito_t4_owner").unwrap();
+    let xattr_value = b"keep-me";
+    let xattr_supported = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            xattr_name.as_ptr(),
+            xattr_value.as_ptr().cast(),
+            xattr_value.len(),
+            0,
+        )
+    } == 0;
+
+    let output = auto_migrate(&config);
+    assert!(output.status.success(), "{}", text(&output));
+
+    let migrated = std::fs::metadata(&config).unwrap();
+    assert_eq!(
+        migrated.uid(),
+        service_uid,
+        "migration changed the config owner"
+    );
+    assert_eq!(
+        migrated.gid(),
+        service_gid,
+        "migration changed the config group"
+    );
+    assert_eq!(
+        migrated.permissions().mode() & 0o777,
+        0o640,
+        "migration changed the config mode"
+    );
+
+    let backup = backup_path(&config);
+    let backup_meta = std::fs::metadata(&backup).unwrap();
+    assert_eq!(backup_meta.uid(), service_uid, "backup owner changed");
+    assert_eq!(backup_meta.gid(), service_gid, "backup group changed");
+    assert_eq!(backup_meta.permissions().mode() & 0o777, 0o600);
+
+    if xattr_supported {
+        let mut buf = [0u8; 32];
+        let read = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                xattr_name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        assert_eq!(read, isize::try_from(xattr_value.len()).unwrap());
+        assert_eq!(&buf[..xattr_value.len()], xattr_value);
+    }
+
+    // Prove the unprivileged service uid can read both files. `setpriv` is
+    // part of util-linux on the distro/CI images; if it is absent, the owner
+    // assertions above still cover the reported bug.
+    for path in [&config, &backup] {
+        match std::process::Command::new("setpriv")
+            .args(["--reuid=65532", "--regid=65532", "--clear-groups", "cat"])
+            .arg(path)
+            .output()
+        {
+            Ok(output) => assert!(
+                output.status.success(),
+                "uid {service_uid} cannot read {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("notice: setpriv not available; skipped the non-root read check");
+                break;
+            }
+            Err(error) => panic!("failed to launch setpriv: {error}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

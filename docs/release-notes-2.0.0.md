@@ -123,13 +123,16 @@ SITO_IMAGE=ghcr.io/kubaeror/sito-dns:2.0.0 docker compose up -d
 ```
 
 The shipped `docker-compose.yml` remains pinned to `1.9.5` until the release
-manager's final-tag step. On an upgrade, both the installer and the container
-entrypoint migrate an existing v1 `config.toml` before the database
-migration/start: v2 is a no-op, v1 gets a unique 0600 `<config>.v1.bak` and a
-`check-config`-validated v2 replacement, and any failure restores the original
-config (the installer also restores the previous binary). `--no-config-migrate`
-and `SITO_NO_CONFIG_MIGRATE=1` fail closed on v1; the database
-`--no-migrate`/`SITO_NO_MIGRATE=1` remains database-only.
+manager's final-tag step. On an upgrade, reinstall or a fresh install that
+preserved a config, both the installer and the container entrypoint migrate an
+existing v1 `config.toml` before the database migration/start: v2 is a no-op,
+v1 gets a unique 0600 `<config>.v1.bak` that keeps the original owner and a
+`check-config`-validated v2 replacement that preserves owner/mode/xattrs, and
+any failure restores the original config (the installer also restores the
+previous binary). `--no-config-migrate` and `SITO_NO_CONFIG_MIGRATE=1` fail
+closed on v1; the database `--no-migrate`/`SITO_NO_MIGRATE=1` remains
+database-only. The tagged release-profile image remains H10; a distroless
+`cc-debian13` runtime E2E with the locally built candidate binary passed.
 
 ## Rollback
 

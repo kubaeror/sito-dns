@@ -3140,6 +3140,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "hickory-proto",
+ "libc",
  "mimalloc",
  "notify",
  "rand 0.10.3",

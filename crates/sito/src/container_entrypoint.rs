@@ -12,11 +12,12 @@
 //! database migration and the server need config v2 to resolve
 //! `server.data_dir`, the entrypoint first runs
 //! [`migrate_config_if_needed`](crate::config_auto_migrate::migrate_config_if_needed):
-//! v2 is a no-op, v1 gets a 0600 `<config>.v1.bak` and a validated v2 document,
-//! and any failure exits before the server binds a port. This is independent
-//! from the database opt-out:
+//! v2 is a no-op, v1 gets a 0600 `<config>.v1.bak` and a validated v2
+//! document (preserving the original owner/mode/xattrs), and any failure exits
+//! before the server binds a port. This is independent from the database
+//! opt-out:
 //!
-//! - [`CONFIG_NO_MIGRATE_ENV`] (`SITO_NO_CONFIG_MIGRATE=1`) fails closed on a v1
+//! - [`NO_CONFIG_MIGRATE_ENV`] (`SITO_NO_CONFIG_MIGRATE=1`) fails closed on a v1
 //!   document instead of migrating it;
 //! - [`NO_MIGRATE_ENV`] (`SITO_NO_MIGRATE=1`) still skips only the statistics
 //!   database migration.
@@ -39,12 +40,6 @@ use crate::config_auto_migrate::{NO_CONFIG_MIGRATE_ENV, migrate_config_if_needed
 /// Explicit opt-out from the image entrypoint's pre-start migration.
 pub const NO_MIGRATE_ENV: &str = "SITO_NO_MIGRATE";
 
-/// Explicit opt-out from the image entrypoint's `config.toml` auto-migration.
-///
-/// Distinct from [`NO_MIGRATE_ENV`], which only controls the statistics
-/// database migration.
-pub const CONFIG_NO_MIGRATE_ENV: &str = NO_CONFIG_MIGRATE_ENV;
-
 /// Parsed config-migration policy for the entrypoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoConfigMigrate {
@@ -65,21 +60,21 @@ impl NoConfigMigrate {
             None | Some("" | "0" | "false") => Ok(Self::Disabled),
             Some("1" | "true") => Ok(Self::Enabled),
             Some(other) => Err(anyhow::anyhow!(
-                "Invalid {CONFIG_NO_MIGRATE_ENV} value '{other}'. Set it to '1' or 'true' to fail \
+                "Invalid {NO_CONFIG_MIGRATE_ENV} value '{other}'. Set it to '1' or 'true' to fail \
                  closed on a config v1 document, or unset it (or set '0' or 'false') to let the \
                  container entrypoint migrate the configuration first."
             )),
         }
     }
 
-    /// Reads [`CONFIG_NO_MIGRATE_ENV`] once for this start.
+    /// Reads [`NO_CONFIG_MIGRATE_ENV`] once for this start.
     pub fn from_env() -> anyhow::Result<Self> {
-        match std::env::var_os(CONFIG_NO_MIGRATE_ENV) {
+        match std::env::var_os(NO_CONFIG_MIGRATE_ENV) {
             None => Ok(Self::Disabled),
             Some(value) => {
                 let value = value.to_str().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "{CONFIG_NO_MIGRATE_ENV} is not valid UTF-8. Set it to '1'/'true' to fail \
+                        "{NO_CONFIG_MIGRATE_ENV} is not valid UTF-8. Set it to '1'/'true' to fail \
                          closed on config v1, or unset it to migrate automatically."
                     )
                 })?;
@@ -153,8 +148,11 @@ pub async fn migrate_before_start(config_path: &Path) -> anyhow::Result<()> {
     // resolve `server.data_dir`, so a v1 document must become v2 before any
     // database work. This runs regardless of `SITO_NO_MIGRATE`, which is a
     // statistics-database opt-out only.
+    // Parse the config opt-out even when no config exists yet: a typo must be
+    // a startup error on every container boot, not only when a v1 file happens
+    // to be present.
+    let config_opt_out = NoConfigMigrate::from_env()?.is_enabled();
     if config_path.is_file() {
-        let config_opt_out = NoConfigMigrate::from_env()?.is_enabled();
         migrate_config_if_needed(config_path, true, config_opt_out).map_err(|e| {
             anyhow::anyhow!(
                 "Configuration migration failed before the database migration, so the container \
@@ -282,7 +280,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains(CONFIG_NO_MIGRATE_ENV) && error.contains(invalid),
+                error.contains(NO_CONFIG_MIGRATE_ENV) && error.contains(invalid),
                 "the error must name the variable and the invalid value: {error}"
             );
         }
@@ -290,7 +288,7 @@ mod tests {
 
     #[test]
     fn test_container_entrypoint_config_migration_flags_are_distinct() {
-        assert_ne!(CONFIG_NO_MIGRATE_ENV, NO_MIGRATE_ENV);
+        assert_ne!(NO_CONFIG_MIGRATE_ENV, NO_MIGRATE_ENV);
         assert!(NoConfigMigrate::Enabled.is_enabled());
         assert!(!NoConfigMigrate::Disabled.is_enabled());
     }
