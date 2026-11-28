@@ -103,6 +103,8 @@ pub struct MasterDistribution {
     pub node_id: String,
     /// Authorized candidate node id (exactly one recipient).
     pub candidate_node_id: String,
+    /// Authorized candidate client-certificate fingerprint (bare hex).
+    pub candidate_fingerprint: String,
     /// Public certificate bundle sent to a candidate.
     pub certificates: CertificateMaterial,
 }
@@ -146,6 +148,16 @@ impl MasterDistribution {
                     "candidate_node_id is required on a master for automatic state distribution"
                         .to_string(),
             })?;
+        let candidate_fingerprint = ha_config
+            .promotion
+            .candidate_fingerprint
+            .as_deref()
+            .ok_or_else(|| HaError::Validation {
+                field: "ha.promotion.candidate_fingerprint".to_string(),
+                reason: "candidate_fingerprint is required for automatic state distribution"
+                    .to_string(),
+            })
+            .and_then(manifest::normalize_fingerprint)?;
         let certificates = CertificateMaterial::read(
             ha_config.cert.as_deref(),
             ha_config.ca.as_deref(),
@@ -157,6 +169,7 @@ impl MasterDistribution {
             cluster_id,
             node_id,
             candidate_node_id,
+            candidate_fingerprint,
             certificates,
         }))
     }

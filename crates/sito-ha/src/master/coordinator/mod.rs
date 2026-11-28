@@ -340,6 +340,8 @@ pub struct MasterCoordinator {
     distribution: Arc<Mutex<Option<Arc<crate::distribution::MasterDistribution>>>>,
     /// Last distribution offer time per slave session (rate limit).
     distribution_last_sent: Arc<Mutex<HashMap<SessionKey, Instant>>>,
+    /// Authenticated TLS client-certificate fingerprint per session.
+    pub(crate) peer_certificate_fingerprints: Arc<Mutex<HashMap<SessionKey, String>>>,
 }
 
 mod distribution;

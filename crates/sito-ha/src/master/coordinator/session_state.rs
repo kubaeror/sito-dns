@@ -29,9 +29,11 @@ pub(super) struct SessionState {
     pub have_version: u64,
     pub have_term: u64,
     pub have_bundle_hash: Option<String>,
+    pub peer_certificate_fingerprint: Option<String>,
 }
 
 impl SessionState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         slave_instance: String,
         connection_id: u64,
@@ -40,6 +42,7 @@ impl SessionState {
         have_version: u64,
         have_term: u64,
         have_bundle_hash: Option<String>,
+        peer_certificate_fingerprint: Option<String>,
     ) -> Self {
         Self {
             slave_instance,
@@ -49,6 +52,7 @@ impl SessionState {
             have_version,
             have_term,
             have_bundle_hash,
+            peer_certificate_fingerprint,
         }
     }
 }
@@ -74,10 +78,20 @@ impl<'a> SessionMachine<'a> {
     /// operator-facing, actionable `protocol_mismatch: ...` explanation where
     /// applicable. A rejected peer is never registered and never affects the
     /// coordinator's own readiness; the listener keeps serving other slaves.
+    #[cfg(test)]
     pub(super) fn admit(
         coordinator: &'a MasterCoordinator,
         peer_addr: SocketAddr,
         hello: HelloFields,
+    ) -> Result<Self, String> {
+        Self::admit_with_peer_certificate(coordinator, peer_addr, hello, None)
+    }
+
+    pub(super) fn admit_with_peer_certificate(
+        coordinator: &'a MasterCoordinator,
+        peer_addr: SocketAddr,
+        hello: HelloFields,
+        peer_certificate_fingerprint: Option<String>,
     ) -> Result<Self, String> {
         if !coordinator.is_accepting_sessions() {
             return Err(format!(
@@ -250,6 +264,7 @@ impl<'a> SessionMachine<'a> {
             have_version,
             have_term,
             have_bundle_hash,
+            peer_certificate_fingerprint,
         );
         Ok(Self {
             coordinator,
@@ -303,6 +318,10 @@ impl<'a> SessionMachine<'a> {
             self.coordinator
                 .metrics
                 .set_ha_config_version(slave_instance, 0.0);
+            if let Some(fingerprint) = self.state.peer_certificate_fingerprint.clone() {
+                sito_core::sync::lock_or_recover(&self.coordinator.peer_certificate_fingerprints)
+                    .insert((slave_instance.clone(), connection_id), fingerprint);
+            }
         }
 
         // A node that is read-only/quiescing/fenced must not replicate, even if

@@ -68,7 +68,7 @@ pub(super) const CLEAN_CLOSE_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 /// its catch-up request. A pre-T10a master (or a master without the feature)
 /// never answers, so the candidate logs the capability-missing fallback and
 /// continues with the manual procedure.
-pub(super) const DISTRIBUTION_OFFER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DISTRIBUTION_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Spawns the slave replication worker loop.
 pub fn spawn_slave_worker(

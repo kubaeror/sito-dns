@@ -179,9 +179,7 @@ pub struct SlaveDistribution {
     node_id: String,
     data_dir: PathBuf,
     master_pubkey: [u8; 32],
-    configured_cert: Option<PathBuf>,
     configured_key: Option<PathBuf>,
-    configured_ca: Option<PathBuf>,
     witness_ca: Option<PathBuf>,
     server_name: Option<String>,
     phase: Mutex<InstallPhase>,
@@ -205,9 +203,7 @@ impl SlaveDistribution {
             node_id: config.node_id,
             data_dir: config.data_dir,
             master_pubkey: config.master_pubkey,
-            configured_cert: config.configured_cert,
             configured_key: config.configured_key,
-            configured_ca: config.configured_ca,
             witness_ca: config.witness_ca,
             server_name: config.server_name,
             phase: Mutex::new(InstallPhase::Idle),
@@ -227,8 +223,13 @@ impl SlaveDistribution {
                 Err(error) => {
                     tracing::warn!(
                         reason = %error,
-                        "Ignoring a corrupt pending state distribution; the candidate stays read-only"
+                        "Ignoring and removing a corrupt pending state distribution; the candidate stays read-only"
                     );
+                    if let Err(cleanup) = std::fs::remove_file(runtime.pending_path())
+                        && cleanup.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(error = %cleanup, "Failed to remove the corrupt pending distribution");
+                    }
                 }
             }
         }
@@ -236,7 +237,7 @@ impl SlaveDistribution {
     }
 
     fn install_artifact_paths(&self) -> Vec<PathBuf> {
-        let mut paths = vec![
+        let paths = vec![
             self.state_path(),
             self.metadata_path(),
             self.cert_dir().join("master_leaf.pem"),
@@ -244,8 +245,6 @@ impl SlaveDistribution {
             self.cert_dir().join("witness-ca.pem"),
             self.cert_dir().join("pinned-slave-fingerprints.json"),
         ];
-        paths.extend(self.configured_cert.clone());
-        paths.extend(self.configured_ca.clone());
         paths
     }
 
@@ -406,13 +405,52 @@ impl SlaveDistribution {
             }
             self.install_staged_inner(&staged)
         })();
-        // A rejected install leaves the node read-only and does not retry the
-        // same staged bytes forever.
-        if result.is_err() {
-            let _ = std::fs::remove_file(self.pending_path());
+
+        match result {
+            Ok(outcome) => {
+                // `AlreadyInstalled` and a successful install both consume the
+                // durable pending file.
+                if let Err(cleanup) = std::fs::remove_file(self.pending_path())
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(error = %cleanup, "Failed to remove the consumed pending distribution");
+                }
+                self.set_phase(InstallPhase::Idle);
+                Ok(Some(outcome))
+            }
+            Err(error)
+                if matches!(
+                    error.code(),
+                    "state_distribution_stale" | "state_distribution_expired"
+                ) =>
+            {
+                // The candidate has already applied newer content or the offer
+                // expired. Discard it and continue with the applied baseline
+                // instead of blocking every future acquisition until restart.
+                if let Err(cleanup) = std::fs::remove_file(self.pending_path())
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(error = %cleanup, "Failed to discard a stale pending distribution");
+                }
+                tracing::warn!(
+                    reason = %error,
+                    "ha.state_distribution.discarded: pending offer is stale or expired; continuing with the applied baseline"
+                );
+                self.set_phase(InstallPhase::Idle);
+                Ok(None)
+            }
+            Err(error) => {
+                // A rejected install leaves the node read-only and does not
+                // retry the same staged bytes forever.
+                if let Err(cleanup) = std::fs::remove_file(self.pending_path())
+                    && cleanup.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(error = %cleanup, "Failed to remove a rejected pending distribution");
+                }
+                self.set_phase(InstallPhase::Idle);
+                Err(error)
+            }
         }
-        self.set_phase(InstallPhase::Idle);
-        result.map(Some)
     }
 
     /// Verifies and durably stages an offer. The normal session path never
@@ -464,20 +502,32 @@ impl SlaveDistribution {
         let state_backup = backup_path(&state_path);
         let metadata_backup = backup_path(&metadata_path);
         let cert_backups = self.certificate_backups()?;
-
-        // Certificate files first: they are public and the state file is only
-        // switched after they are durable.
-        self.write_certificates(&payload)?;
-
         let had_state = state_path.exists();
-        if had_state {
-            copy_private(&state_path, &state_backup).map_err(Self::io)?;
-        }
-        if metadata_path.exists() {
-            copy_private(&metadata_path, &metadata_backup).map_err(Self::io)?;
+
+        // Take every backup before the first live write. A backup failure must
+        // not leave an already-written certificate behind.
+        let backup_result = (|| -> Result<(), DistributionError> {
+            if had_state {
+                copy_private(&state_path, &state_backup).map_err(Self::io)?;
+            }
+            if metadata_path.exists() {
+                copy_private(&metadata_path, &metadata_backup).map_err(Self::io)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = backup_result {
+            restore_backup(&state_path, &state_backup, had_state);
+            restore_backup(&metadata_path, &metadata_backup, metadata_backup.exists());
+            for (path, backup, existed) in &cert_backups {
+                restore_backup(path, backup, *existed);
+            }
+            return Err(error);
         }
 
         let result = (|| -> Result<(), DistributionError> {
+            // All writes (certificates, state, metadata) run inside one
+            // rollback guard; an early cert/copy failure restores every backup.
+            self.write_certificates(&payload)?;
             write_atomic_private(&state_path, payload.state_json.as_bytes()).map_err(Self::io)?;
             #[cfg(test)]
             if self
@@ -721,19 +771,22 @@ impl SlaveDistribution {
         }
 
         if manifest_fp != "none" {
-            let key_path = self.configured_key.as_ref().ok_or_else(|| {
-                DistributionError::new(
-                    "state_distribution_identity_mismatch",
-                    "no local TLS private key is configured; phase 1 distributes only the public certificate and keeps the TLS private key operator-provisioned",
+            // The distributed certificate is staged for the future server
+            // role; the live client TLS identity is not replaced. If the local
+            // key already pairs with the leaf, phase 1 can be used without a
+            // later copy; otherwise the operator must provision the master TLS
+            // private key before promotion.
+            if let Some(key_path) = self.configured_key.as_ref()
+                && let Err(error) = super::identity::verify_private_key_pairs_with_leaf(
+                    key_path,
+                    &bundle.master_leaf_pem,
                 )
-            })?;
-            super::identity::verify_private_key_pairs_with_leaf(key_path, &bundle.master_leaf_pem)
-                .map_err(|error| {
-                    DistributionError::new(
-                        "state_distribution_identity_mismatch",
-                        format!("local TLS key/certificate pairing failed: {error}"),
-                    )
-                })?;
+            {
+                tracing::warn!(
+                    error = %error,
+                    "Distributed master certificate is staged under ha_distribution; the local TLS key does not pair with it yet"
+                );
+            }
             super::identity::verify_leaf_chain_and_san(
                 &bundle.master_leaf_pem,
                 bundle.ca_pem.as_deref(),
@@ -1028,6 +1081,11 @@ impl SlaveDistribution {
             ),
         ];
         for (label, installed, incoming) in pairs {
+            if installed.trim().is_empty() {
+                // Metadata written before `published_hash` existed: unknown,
+                // not a conflict. The offer re-verifies everything else.
+                continue;
+            }
             if !fingerprints_equal(installed, incoming).map_err(Self::binding)? {
                 return Err(DistributionError::new(
                     "state_distribution_forked",
@@ -1072,7 +1130,7 @@ impl SlaveDistribution {
                 .map_err(Self::binding)?
             && fingerprints_equal(&metadata.payload_hash, &manifest.payload_hash)
                 .map_err(Self::binding)?
-            && fingerprints_equal(&metadata.published_hash, &manifest.published_hash)
+            && optional_fingerprint_matches(&metadata.published_hash, &manifest.published_hash)
                 .map_err(Self::binding)?
             && fingerprints_equal(&metadata.cert_fingerprint, &manifest.cert_fingerprint)
                 .map_err(Self::binding)?)
@@ -1091,18 +1149,9 @@ impl SlaveDistribution {
                 bundle.master_leaf_pem.as_bytes(),
             )
             .map_err(Self::io)?;
-            // Provision the live listener certificate too, so a candidate that
-            // already has the matching TLS private key does not need a manual
-            // certificate copy. The backup was taken before this write.
-            if let Some(path) = &self.configured_cert {
-                write_atomic_private(path, bundle.master_leaf_pem.as_bytes()).map_err(Self::io)?;
-            }
         }
         if let Some(ca) = &bundle.ca_pem {
             write_atomic_private(&dir.join("ca.pem"), ca.as_bytes()).map_err(Self::io)?;
-            if let Some(path) = &self.configured_ca {
-                write_atomic_private(path, ca.as_bytes()).map_err(Self::io)?;
-            }
         }
         if let Some(ca) = &bundle.witness_ca_pem {
             write_atomic_private(&dir.join("witness-ca.pem"), ca.as_bytes()).map_err(Self::io)?;
@@ -1120,14 +1169,12 @@ impl SlaveDistribution {
     }
 
     fn certificate_backups(&self) -> Result<Vec<(PathBuf, PathBuf, bool)>, DistributionError> {
-        let mut paths = vec![
+        let paths = vec![
             self.cert_dir().join("master_leaf.pem"),
             self.cert_dir().join("ca.pem"),
             self.cert_dir().join("witness-ca.pem"),
             self.cert_dir().join("pinned-slave-fingerprints.json"),
         ];
-        paths.extend(self.configured_cert.clone());
-        paths.extend(self.configured_ca.clone());
         let mut backups = Vec::with_capacity(paths.len());
         for path in paths {
             if !path.exists() {
@@ -1136,7 +1183,12 @@ impl SlaveDistribution {
                 continue;
             }
             let backup = backup_path(&path);
-            copy_private(&path, &backup).map_err(Self::io)?;
+            if let Err(error) = copy_private(&path, &backup) {
+                for (_, created, _) in &backups {
+                    cleanup_backup(created);
+                }
+                return Err(Self::io(error));
+            }
             backups.push((path, backup, true));
         }
         Ok(backups)
@@ -1210,6 +1262,17 @@ fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn fingerprints_equal(left: &str, right: &str) -> Result<bool, crate::error::HaError> {
     Ok(normalize_fingerprint(left)? == normalize_fingerprint(right)?)
+}
+
+/// Treats an empty legacy metadata hash as unknown instead of a mismatch.
+fn optional_fingerprint_matches(
+    installed: &str,
+    incoming: &str,
+) -> Result<bool, crate::error::HaError> {
+    if installed.trim().is_empty() {
+        return Ok(true);
+    }
+    fingerprints_equal(installed, incoming)
 }
 
 fn now_unix_ms() -> i64 {

@@ -1245,13 +1245,17 @@ witness lease, quiesces, reconciles and publishes as described in §2.
 enabled = true
 candidate = true          # on the designated candidate only
 candidate_node_id = "sito-node-b"  # every node must name the candidate
+candidate_fingerprint = "blake3:<candidate-client-cert-fingerprint>"
 cluster_id = "home-dns"
 node_id = "sito-node-b"
 state_distribution = "public_artifacts"
 ```
 
-Every node requires `[ha.promotion] candidate_node_id` when automatic
-distribution is enabled (on the candidate it must equal `node_id`). It is the
+Every node requires `[ha.promotion] candidate_node_id` and
+`candidate_fingerprint` when automatic distribution is enabled (on the
+candidate the id must equal `node_id`). The master matches the requested id to
+the BLAKE3 fingerprint of the candidate's authenticated mTLS client
+certificate, so a peer that merely claims the candidate id is refused. It is the
 only authorized recipient; any other
 authenticated peer that advertises the capability and requests state is refused
 (`state_distribution_unauthorized`) without a frame.
@@ -1272,10 +1276,15 @@ What the candidate verifies before installing:
 - the payload hash, state hash, bundle hash, signing-key fingerprint and the
   certificate-set contents;
 - the local `ha_signing.key` matches the distributed signing key;
-- the local TLS private key (`ha.key`) pairs with the distributed leaf, the
-  leaf chains to the distributed CA and its SAN covers the stable
+- the distributed leaf/SAN verifies against the distributed CA and the stable
   `ha.master_url` endpoint, and the distributed witness CA matches the local
-  `ha.promotion.witness.ca`;
+  `ha.promotion.witness.ca`. The leaf is **staged** under
+  `<data_dir>/ha_distribution/master_leaf.pem` for the future server role; the
+  live client `ha.cert`/`ha.key` identity is not replaced, so existing pins and
+  reconnects keep working. Before promotion the operator must provision the
+  master TLS private key (phase 1 does not distribute it) and point the
+  promoted listener at the staged certificate; a mismatch is reported and the
+  candidate stays read-only;
 - the public payload contains no private key, bearer token, cookie or client
   secret. The master itself accepts only `CERTIFICATE` PEM blocks and refuses a
   combined cert+key file before anything is queued.
@@ -1284,11 +1293,11 @@ A verified offer is durable `pending_install`, not an immediate overwrite. The
 candidate promotion supervisor installs it only at its pre-acquisition barrier
 (after master loss and before the lease request), and re-verifies it at that
 point so a cold-restarted pending file that became stale/expired/forked is
-rejected. The install is atomic: state, metadata, `ha.cert` and `ha.ca` are
-written `0600` through temp files and renamed after `0600` backups, and public
-certificate files are also kept under `<data_dir>/ha_distribution/`. Any
-failure restores state, metadata and the previous certificate set; the
-candidate then stays read-only. The staged offer is
+rejected. The install is atomic: state and metadata are written `0600` through temp files and renamed after
+`0600` backups, and public certificate files are kept under
+`<data_dir>/ha_distribution/`. Any failure restores state, metadata and the
+staged certificate set; the candidate then stays read-only. The live client
+certificate is never overwritten. The staged offer is
 `ha_distribution.pending.json`; backups use the `.distribution.bak` suffix and
 are removed after a successful install.
 

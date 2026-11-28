@@ -69,6 +69,7 @@ impl MasterCoordinator {
             latched_slaves: Arc::new(Mutex::new(HashSet::new())),
             distribution: Arc::new(Mutex::new(None)),
             distribution_last_sent: Arc::new(Mutex::new(HashMap::new())),
+            peer_certificate_fingerprints: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

@@ -92,6 +92,26 @@ impl MasterCoordinator {
                 .inc_ha_state_distribution_rejection("state_distribution_unauthorized");
             return true;
         }
+        let session_fingerprint =
+            sito_core::sync::lock_or_recover(&self.peer_certificate_fingerprints)
+                .get(&(instance.to_string(), connection_id))
+                .cloned();
+        let fingerprint_matches = session_fingerprint
+            .as_deref()
+            .map(crate::distribution::manifest::normalize_fingerprint)
+            .transpose()
+            .ok()
+            .flatten()
+            .is_some_and(|fingerprint| fingerprint == distribution.candidate_fingerprint);
+        if !fingerprint_matches {
+            warn!(
+                instance = %instance,
+                "state_distribution_unauthorized: the authenticated session certificate does not match the configured candidate fingerprint"
+            );
+            self.metrics
+                .inc_ha_state_distribution_rejection("state_distribution_unauthorized");
+            return true;
+        }
 
         {
             let mut last_sent = sito_core::sync::lock_or_recover(&self.distribution_last_sent);

@@ -1720,7 +1720,44 @@ mod integration_tests {
         promotion.witness.ca = Some(certs.ca_cert_path.clone());
         promotion.witness.token_file = Some(token_file.clone());
 
-        let baseline = format!("{:02x}", 0xab).repeat(32);
+        let signing = Ed25519SigningKey::generate().unwrap();
+        // A real master offer at the witness baseline (term 1, version 5).
+        let master = MasterCoordinator::new(
+            "node-a".to_string(),
+            0,
+            Arc::new(Ed25519SigningKey::from_pkcs8(signing.pkcs8_bytes()).unwrap()),
+            sito_stats::MetricsRegistry::new("2.0.0", "test"),
+        )
+        .with_term(1);
+        master
+            .update_bundle(sito_ha::ConfigBundle {
+                version: 5,
+                term: 1,
+                config_toml: "config_version = 2\n[server]\nrole = \"slave\"\n".to_string(),
+                timestamp: 1,
+                ..sito_ha::ConfigBundle::default()
+            })
+            .unwrap();
+        let baseline = master.active_payload_hash().unwrap();
+        master.set_promotion_bookkeeping(Some(sito_ha::PromotionBookkeeping::published(
+            sito_ha::PublicationBaseline {
+                version: 5,
+                hash: baseline.trim_start_matches("blake3:").to_string(),
+            },
+        )));
+        let mut master_ha = HaConfig::default();
+        master_ha.promotion.enabled = true;
+        master_ha.promotion.cluster_id = Some("home-dns".to_string());
+        master_ha.promotion.node_id = Some("node-a".to_string());
+        master_ha.promotion.candidate_node_id = Some("node-b".to_string());
+        master_ha.promotion.candidate_fingerprint = Some("ab".repeat(32));
+        master_ha.promotion.state_distribution = "public_artifacts".to_string();
+        let master = master.with_distribution(Some(Arc::new(
+            sito_ha::MasterDistribution::build(&master_ha)
+                .unwrap()
+                .unwrap(),
+        )));
+
         let client = WitnessClient::new(&promotion).unwrap();
         let seed = client
             .acquire(&sito_ha::witness::AcquireRequest {
@@ -1745,7 +1782,6 @@ mod integration_tests {
         let config_path = dir.join("config.toml");
         std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
 
-        let signing = Ed25519SigningKey::generate().unwrap();
         let signing_path = dir.join("ha_signing.key");
         write_secret(&signing_path, signing.pkcs8_bytes());
 
@@ -1756,6 +1792,105 @@ mod integration_tests {
         tracker
             .persist_watermark_with_config_digest(5, 1, &baseline, Some("digest"))
             .unwrap();
+        // Route a real WebSocket Hello -> request -> offer to the candidate
+        // tracker and stage it as pending_install. The supervisor below must
+        // consume it at its barrier before acquiring the lease.
+        let distribution = Arc::new(
+            sito_ha::SlaveDistribution::build(sito_ha::SlaveDistributionConfig {
+                mode: sito_ha::DistributionMode::PublicArtifacts,
+                cluster_id: "home-dns".to_string(),
+                node_id: "node-b".to_string(),
+                data_dir: dir.clone(),
+                master_pubkey: signing.public_key(),
+                configured_cert: None,
+                configured_key: None,
+                configured_ca: None,
+                witness_ca: None,
+                server_name: None,
+            })
+            .unwrap(),
+        );
+        let tracker = tracker.with_distribution(Arc::clone(&distribution));
+        let (manifest, payload_b64) = {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message as WsMessage;
+            use tokio_tungstenite::tungstenite::protocol::Role;
+            use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+            let (server_socket, client_socket) = tokio::io::duplex(256 * 1024);
+            let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                server_socket,
+                Role::Server,
+                Some(WebSocketConfig::default()),
+            )
+            .await;
+            let mut client_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                client_socket,
+                Role::Client,
+                Some(WebSocketConfig::default()),
+            )
+            .await;
+            let coordinator = master.clone();
+            let session = tokio::spawn(async move {
+                coordinator
+                    .handle_connection_with_peer_certificate(
+                        server_ws,
+                        "127.0.0.1:1000".parse().unwrap(),
+                        Some("ab".repeat(32)),
+                    )
+                    .await;
+            });
+            let hello = sito_ha::HaMessage::Hello {
+                instance: "candidate-b".to_string(),
+                have_version: 5,
+                have_term: 1,
+                capabilities: vec![sito_ha::CAPABILITY_STATE_DISTRIBUTION.to_string()],
+                token: None,
+                role: Some("slave".to_string()),
+                protocol_version: Some(sito_ha::PROTOCOL_VERSION),
+                have_bundle_hash: Some(baseline.trim_start_matches("blake3:").to_string()),
+            };
+            client_ws
+                .send(WsMessage::Text(hello.to_json().unwrap().into()))
+                .await
+                .unwrap();
+            client_ws
+                .send(WsMessage::Text(
+                    sito_ha::HaMessage::StateDistributionRequest {
+                        node_id: "node-b".to_string(),
+                        have_term: 1,
+                        have_version: 5,
+                        distribution_id: None,
+                    }
+                    .to_json()
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let offer = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let frame = client_ws.next().await.unwrap().unwrap();
+                    let Some(text) = sito_ha::session::frame_text(&frame) else {
+                        continue;
+                    };
+                    if let sito_ha::HaMessage::StateDistribution {
+                        manifest,
+                        payload_b64,
+                    } = sito_ha::HaMessage::from_json(text).unwrap()
+                    {
+                        return (manifest, payload_b64);
+                    }
+                }
+            })
+            .await
+            .expect("real distribution offer");
+            session.abort();
+            offer
+        };
+        distribution
+            .handle_offer(&manifest, &payload_b64, tracker.get_watermark().as_ref())
+            .unwrap();
+        assert!(distribution.has_pending());
 
         let mut ha_config = HaConfig {
             replication_port: reserve_port(),
@@ -1807,6 +1942,10 @@ mod integration_tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        assert!(
+            !distribution.has_pending(),
+            "the supervisor must consume the staged distribution before publishing"
+        );
         let coordinator = master_slot.lock().unwrap().clone().unwrap();
         assert_eq!(coordinator.get_current_term(), 2);
         assert_eq!(coordinator.get_current_version(), 6);

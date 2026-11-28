@@ -27,6 +27,22 @@ use crate::master::{ActiveSlave, MasterCoordinator};
 use crate::promotion::state::{PersistedMasterState, PromotionBookkeeping, PublicationBaseline};
 use crate::promotion::{HaStateStore, LoadedState};
 
+fn bind_candidate_fingerprint(
+    coordinator: &MasterCoordinator,
+    instance: &str,
+    connection_id: u64,
+    fingerprint: &str,
+) {
+    coordinator
+        .peer_certificate_fingerprints
+        .lock()
+        .unwrap()
+        .insert(
+            (instance.to_string(), connection_id),
+            fingerprint.to_string(),
+        );
+}
+
 struct Fixture {
     dir: std::path::PathBuf,
     key: Arc<Ed25519SigningKey>,
@@ -69,6 +85,7 @@ fn fixture(name: &str) -> Fixture {
             cluster_id: Some("home-dns".to_string()),
             node_id: Some("node-a".to_string()),
             candidate_node_id: Some("node-b".to_string()),
+            candidate_fingerprint: Some("ab".repeat(32)),
             state_distribution: "public_artifacts".to_string(),
             ..Default::default()
         },
@@ -498,6 +515,7 @@ fn master_sends_only_to_capable_serving_sessions() {
             cluster_id: Some("home-dns".to_string()),
             node_id: Some("node-a".to_string()),
             candidate_node_id: Some("node-b".to_string()),
+            candidate_fingerprint: Some("ab".repeat(32)),
             state_distribution: "public_artifacts".to_string(),
             ..Default::default()
         },
@@ -529,6 +547,7 @@ fn master_sends_only_to_capable_serving_sessions() {
         .lock()
         .unwrap()
         .insert(("node-b".to_string(), 1), 0);
+    bind_candidate_fingerprint(&coordinator, "node-b", 1, &"ab".repeat(32));
     coordinator.process_distribution_request("node-b", 1, "node-b", 0, 0);
     let message = rx.try_recv().expect("capable session gets an offer");
     assert!(matches!(
@@ -561,10 +580,44 @@ fn master_sends_only_to_capable_serving_sessions() {
         .lock()
         .unwrap()
         .insert(("evil".to_string(), 4), 0);
+    bind_candidate_fingerprint(&coordinator, "evil", 4, &"ab".repeat(32));
     coordinator.process_distribution_request("evil", 4, "node-c", 0, 0);
     assert!(
         evil_rx.try_recv().is_err(),
         "a non-candidate node must not receive public distribution"
+    );
+
+    // A peer that claims the candidate's node_id but authenticated with a
+    // different client certificate is an impersonation attempt and gets no
+    // frame.
+    let (imposter_tx, mut imposter_rx) = mpsc::channel(4);
+    coordinator.slaves.lock().unwrap().insert(
+        "imposter".to_string(),
+        ActiveSlave {
+            instance: "imposter".to_string(),
+            remote_addr: "127.0.0.1:1005".parse().unwrap(),
+            synced_version: 0,
+            last_ping: std::time::Instant::now(),
+            connected_at: Utc::now(),
+            last_stats: None,
+            sender: imposter_tx,
+            capabilities: vec![crate::distribution::CAPABILITY.to_string()],
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
+            connection_id: 6,
+        },
+    );
+    coordinator
+        .queued_bytes
+        .lock()
+        .unwrap()
+        .insert(("imposter".to_string(), 6), 0);
+    bind_candidate_fingerprint(&coordinator, "imposter", 6, &"cd".repeat(32));
+    coordinator.process_distribution_request("imposter", 6, "node-b", 0, 0);
+    assert!(
+        imposter_rx.try_recv().is_err(),
+        "a peer claiming the candidate node_id without the candidate certificate must be refused"
     );
 
     // Fenced/read-only master stops sending, even to a capable session.
@@ -574,7 +627,7 @@ fn master_sends_only_to_capable_serving_sessions() {
 }
 
 #[test]
-fn local_certificate_mismatch_is_an_identity_error() {
+fn local_slave_certificate_is_not_used_as_the_master_identity() {
     let fixture = fixture("localcert");
     // Point the candidate at the slave certificate instead of the distributed
     // master leaf: phase 1 verifies the pairing but keeps TLS provisioning
@@ -594,12 +647,13 @@ fn local_certificate_mismatch_is_an_identity_error() {
     })
     .unwrap();
     let (manifest, payload) = offer(&fixture, 6, 1, "config_version = 2\n", "d-localcert");
+    let before = std::fs::read_to_string(&fixture.candidate_cert).unwrap();
+    let outcome = slave.handle_offer(&manifest, &payload, None).unwrap();
+    assert!(outcome.is_pending());
     assert_eq!(
-        slave
-            .handle_offer(&manifest, &payload, None)
-            .unwrap_err()
-            .code(),
-        "state_distribution_identity_mismatch"
+        std::fs::read_to_string(&fixture.candidate_cert).unwrap(),
+        before,
+        "phase 1 stages the future master certificate without replacing the live client certificate"
     );
 }
 
@@ -670,6 +724,7 @@ fn incapable_or_full_sessions_never_block_normal_pushes() {
             cluster_id: Some("home-dns".to_string()),
             node_id: Some("node-a".to_string()),
             candidate_node_id: Some("node-b".to_string()),
+            candidate_fingerprint: Some("ab".repeat(32)),
             state_distribution: "public_artifacts".to_string(),
             ..Default::default()
         },
@@ -703,6 +758,7 @@ fn incapable_or_full_sessions_never_block_normal_pushes() {
         .lock()
         .unwrap()
         .insert(("legacy".to_string(), 2), 0);
+    bind_candidate_fingerprint(&coordinator, "legacy", 2, &"ab".repeat(32));
     coordinator.process_distribution_request("legacy", 2, "node-b", 0, 0);
     assert!(rx.try_recv().is_err(), "no capability, no distribution");
 
@@ -731,6 +787,7 @@ fn incapable_or_full_sessions_never_block_normal_pushes() {
         .lock()
         .unwrap()
         .insert(("full".to_string(), 3), 0);
+    bind_candidate_fingerprint(&coordinator, "full", 3, &"ab".repeat(32));
     // Fill the only slot, then ask for a distribution.
     {
         let slaves = coordinator.slaves.lock().unwrap();
@@ -915,16 +972,17 @@ fn failed_install_restores_state_metadata_and_certificates() {
 }
 
 #[test]
-fn standard_slave_certificate_is_replaced_by_the_distributed_master_leaf() {
+fn standard_slave_certificate_is_staged_without_breaking_the_live_client_identity() {
     let fixture = fixture("std-slave-cert");
     let certs = generate_ha_certs(&fixture.dir.join("slave-certs"), false, true).unwrap();
-    // The candidate starts as a normal slave: it has the slave certificate but
-    // the operator pre-provisioned the master TLS private key.
+    // The candidate starts as a normal slave: it has the slave certificate and
+    // a pin list that still contains that slave certificate.
     std::fs::copy(
         certs.slave_cert_path.as_ref().unwrap(),
         &fixture.candidate_cert,
     )
     .unwrap();
+    let live_before = std::fs::read_to_string(&fixture.candidate_cert).unwrap();
     let slave = SlaveDistribution::build(SlaveDistributionConfig {
         mode: DistributionMode::PublicArtifacts,
         cluster_id: "home-dns".to_string(),
@@ -941,9 +999,24 @@ fn standard_slave_certificate_is_replaced_by_the_distributed_master_leaf() {
     let (manifest, payload) = offer(&fixture, 3, 1, "config_version = 2\n", "d-std");
     slave.handle_offer(&manifest, &payload, None).unwrap();
     slave.install_pending(None).unwrap();
-    let installed = std::fs::read_to_string(&fixture.candidate_cert).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&fixture.candidate_cert).unwrap(),
+        live_before,
+        "phase 1 must not replace the live client TLS identity"
+    );
+    let staged = std::fs::read_to_string(
+        fixture
+            .dir
+            .join("candidate")
+            .join("ha_distribution")
+            .join("master_leaf.pem"),
+    )
+    .unwrap();
     let expected = std::fs::read_to_string(&fixture.master_cert).unwrap();
-    assert_eq!(installed, expected, "live ha.cert must be the master leaf");
+    assert_eq!(
+        staged, expected,
+        "the master leaf is staged for the future role"
+    );
 }
 
 #[test]
@@ -1040,6 +1113,7 @@ fn oversize_distribution_is_rejected_before_queueing() {
             cluster_id: Some("home-dns".to_string()),
             node_id: Some("node-a".to_string()),
             candidate_node_id: Some("node-b".to_string()),
+            candidate_fingerprint: Some("ab".repeat(32)),
             state_distribution: "public_artifacts".to_string(),
             ..Default::default()
         },
@@ -1071,6 +1145,7 @@ fn oversize_distribution_is_rejected_before_queueing() {
         .lock()
         .unwrap()
         .insert(("oversize-peer".to_string(), 5), 0);
+    bind_candidate_fingerprint(&coordinator, "oversize-peer", 5, &"ab".repeat(32));
     coordinator.process_distribution_request("oversize-peer", 5, "node-b", 0, 0);
     assert!(
         rx.try_recv().is_err(),
@@ -1089,6 +1164,7 @@ fn encrypted_key_mode_still_performs_phase_one() {
             cluster_id: Some("home-dns".to_string()),
             node_id: Some("node-a".to_string()),
             candidate_node_id: Some("node-b".to_string()),
+            candidate_fingerprint: Some("ab".repeat(32)),
             state_distribution: "encrypted_key".to_string(),
             ..Default::default()
         },
@@ -1142,6 +1218,7 @@ async fn websocket_hello_request_offer_and_ack_roundtrip() {
             cluster_id: Some("home-dns".to_string()),
             node_id: Some("node-a".to_string()),
             candidate_node_id: Some("node-b".to_string()),
+            candidate_fingerprint: Some("ab".repeat(32)),
             state_distribution: "public_artifacts".to_string(),
             ..Default::default()
         },
@@ -1166,7 +1243,11 @@ async fn websocket_hello_request_offer_and_ack_roundtrip() {
     .await;
     let session = tokio::spawn(async move {
         coordinator
-            .handle_connection(server_ws, "127.0.0.1:1000".parse().unwrap())
+            .handle_connection_with_peer_certificate(
+                server_ws,
+                "127.0.0.1:1000".parse().unwrap(),
+                Some("ab".repeat(32)),
+            )
             .await;
     });
 
@@ -1265,7 +1346,7 @@ fn cold_restart_restores_backups_from_a_crashed_install_before_retrying() {
         .join("master.crt.distribution.bak");
     std::fs::copy(&fixture.candidate_cert, &cert_backup).unwrap();
     std::fs::write(&state_path, "{\"partial\":true}").unwrap();
-    std::fs::write(&fixture.candidate_cert, "partial-cert").unwrap();
+    let live_cert_before = std::fs::read_to_string(&fixture.candidate_cert).unwrap();
 
     let restarted = SlaveDistribution::build(SlaveDistributionConfig {
         mode: DistributionMode::PublicArtifacts,
@@ -1288,15 +1369,139 @@ fn cold_restart_restores_backups_from_a_crashed_install_before_retrying() {
         std::fs::read_to_string(&state_path).unwrap(),
         "{\"partial\":true}"
     );
-    assert_ne!(
+    assert_eq!(
         std::fs::read_to_string(&fixture.candidate_cert).unwrap(),
-        "partial-cert"
+        live_cert_before,
+        "the live client certificate is never touched by the install"
     );
     let outcome = restarted.install_pending(None).unwrap().unwrap();
     assert!(matches!(
         outcome,
         InstallOutcome::Installed { version: 6, .. }
     ));
+}
+
+#[test]
+fn cert_write_failure_and_backup_failure_leave_live_files_untouched() {
+    let fixture = fixture("early-failure");
+    let (manifest, payload) = offer(&fixture, 4, 1, "config_version = 2\n", "d-early");
+    fixture
+        .slave
+        .handle_offer(&manifest, &payload, None)
+        .unwrap();
+    let state_path = fixture.dir.join("candidate").join("ha_state.toml");
+    let cert_path = fixture.dir.join("candidate").join("ha_distribution");
+    // Make the certificate directory path a file so create_dir_all fails.
+    std::fs::write(&cert_path, "not-a-directory").unwrap();
+    let error = fixture.slave.install_pending(None).unwrap_err();
+    assert_eq!(error.code(), "state_distribution_install_failed");
+    assert!(!state_path.exists());
+    assert_eq!(
+        fixture.slave.phase(),
+        crate::distribution::InstallPhase::Idle
+    );
+    std::fs::remove_file(&cert_path).unwrap();
+
+    // A backup-path failure must not touch the live state or cert directory.
+    let (manifest2, payload2) = offer(&fixture, 5, 1, "config_version = 2\n", "d-early2");
+    fixture
+        .slave
+        .handle_offer(&manifest2, &payload2, None)
+        .unwrap();
+    let backup = fixture
+        .dir
+        .join("candidate")
+        .join("ha_distribution")
+        .join("master_leaf.pem.distribution.bak");
+    std::fs::create_dir_all(fixture.dir.join("candidate").join("ha_distribution")).unwrap();
+    std::fs::write(
+        fixture
+            .dir
+            .join("candidate")
+            .join("ha_distribution")
+            .join("master_leaf.pem"),
+        "old",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&backup).unwrap();
+    let error = fixture.slave.install_pending(None).unwrap_err();
+    assert_eq!(error.code(), "state_distribution_install_failed");
+    assert!(!state_path.exists());
+    assert_eq!(
+        fixture.slave.phase(),
+        crate::distribution::InstallPhase::Idle
+    );
+    std::fs::remove_dir_all(&backup).unwrap();
+}
+
+#[test]
+fn stale_pending_is_discarded_and_acquisition_continues() {
+    let fixture = fixture("stale-pending");
+    let (manifest, payload) = offer(&fixture, 5, 1, "config_version = 2\n", "d-stale-pending");
+    fixture
+        .slave
+        .handle_offer(&manifest, &payload, None)
+        .unwrap();
+    assert!(fixture.slave.has_pending());
+    let watermark = sito_ha_types::bundle::AppliedWatermark {
+        protocol_version: 2,
+        version: 6,
+        term: 1,
+        payload_hash: "ab".repeat(32),
+        signing_key_fingerprint: None,
+        timestamp: 1,
+        forked: false,
+        forked_at_version: 0,
+        applied_config_digest: None,
+    };
+    assert!(
+        fixture
+            .slave
+            .install_pending(Some(&watermark))
+            .unwrap()
+            .is_none(),
+        "a stale pending offer must be discarded, not hard-block acquisition"
+    );
+    assert_eq!(
+        fixture.slave.phase(),
+        crate::distribution::InstallPhase::Idle
+    );
+    assert!(
+        !fixture
+            .dir
+            .join("candidate")
+            .join("ha_distribution.pending.json")
+            .exists()
+    );
+    assert!(!fixture.dir.join("candidate").join("ha_state.toml").exists());
+}
+
+#[test]
+fn legacy_metadata_without_published_hash_still_matches() {
+    let fixture = fixture("legacy-metadata");
+    let (manifest, payload) = offer(&fixture, 6, 2, "config_version = 2\n", "d-legacy");
+    fixture
+        .slave
+        .handle_offer(&manifest, &payload, None)
+        .unwrap();
+    fixture.slave.install_pending(None).unwrap();
+    let metadata_path = fixture
+        .dir
+        .join("candidate")
+        .join("ha_distribution.state.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+    metadata.as_object_mut().unwrap().remove("published_hash");
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let outcome = fixture
+        .slave
+        .handle_offer(&manifest, &payload, None)
+        .unwrap();
+    assert!(
+        matches!(outcome, InstallOutcome::AlreadyInstalled { .. }),
+        "legacy metadata must not reject the same offer"
+    );
 }
 
 #[test]

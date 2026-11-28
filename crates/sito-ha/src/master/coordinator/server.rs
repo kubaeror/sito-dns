@@ -176,6 +176,16 @@ pub fn spawn_master_server(
                                         .await
                                         .map_err(|_| "mTLS handshake timed out".to_string())?
                                         .map_err(|e| format!("mTLS handshake rejected: {e}"))?;
+                                        let peer_fingerprint = tls_stream
+                                            .get_ref()
+                                            .1
+                                            .peer_certificates()
+                                            .and_then(|certs| certs.first())
+                                            .map(|der| {
+                                                crate::crypto::compute_blake3_fingerprint(
+                                                    der.as_ref(),
+                                                )
+                                            });
                                         let ws_stream = timeout(
                                             MASTER_HANDSHAKE_TIMEOUT,
                                             tokio_tungstenite::accept_async_with_config(
@@ -186,7 +196,13 @@ pub fn spawn_master_server(
                                         .await
                                         .map_err(|_| "WebSocket upgrade timed out".to_string())?
                                         .map_err(|e| format!("WebSocket upgrade failed: {e}"))?;
-                                        coord.handle_connection(ws_stream, peer_addr).await;
+                                        coord
+                                            .handle_connection_with_peer_certificate(
+                                                ws_stream,
+                                                peer_addr,
+                                                peer_fingerprint,
+                                            )
+                                            .await;
                                     } else {
                                         let ws_stream = timeout(
                                             MASTER_HANDSHAKE_TIMEOUT,
