@@ -1690,6 +1690,11 @@ instance_name = "master-prod"
 servers = ["tls://dns.quad9.net", "1.1.1.1"]
 weights = [3, 1]
 
+[[upstream.per_domain]]
+domains = ["lan"]
+servers = ["192.168.1.1", "192.168.1.2"]
+weights = [4, 1]
+
 [clients.client_id_secrets]
 tablet = "client_shared_secret_9876"
 "#;
@@ -1716,6 +1721,14 @@ tablet = "client_shared_secret_9876"
         assert_eq!(
             parsed.upstream.servers,
             vec!["tls://dns.quad9.net", "1.1.1.1"]
+        );
+        assert_eq!(parsed.upstream.per_domain.len(), 1);
+        assert_eq!(parsed.upstream.per_domain[0].domains, vec!["lan"]);
+        assert_eq!(parsed.upstream.per_domain[0].weights, vec![4, 1]);
+        assert!(
+            bundle.config_toml.contains("per_domain"),
+            "shared per-domain rules must be in the bundle: {}",
+            bundle.config_toml
         );
     }
 

@@ -30,7 +30,8 @@ remains **1.9.5** until that tag is published.
   lifetimes and visible encrypted-listener bind failures.
 - Upstream bootstrap/probe SSRF checks, DoH path/proxy/ALPN correctness and
   per-attempt RTT/error metrics with stale-series pruning; optional weighted
-  `load_balance` selection (global and per-domain config weights).
+  `load_balance` selection (global and per-domain weights, exposed through
+  the REST DTO and the upstreams page).
 - Client-neutral response shaping, cache status/AD sanitization, TTL
   re-clamping and per-transport oversize truncation.
 - HA protocol v2 with signed config digest/signing-key fingerprint, explicit v1
@@ -182,8 +183,8 @@ before the remaining rows pass.
 - **Maintained external parental/service data** is deferred. The bundled
   `adult`/`gambling` and service lists are minimal fallbacks; use
   `[integrations.lists]` for broader coverage.
-- **Per-domain upstream weights** are config-file-only; the 2.0 UI/API edits
-  global weights only. Per-client scoped upstream lists remain unweighted.
+- **Per-client scoped upstream lists** remain unweighted. Global and
+  per-domain weights are editable through the REST DTO and the upstreams page.
 - **`stats_watermark` is diagnostic (B7).** Retention writes it for progress
   diagnostics/v1.9 compatibility, but no production path reads it to skip rows.
   Backdated rows re-aggregate on the next sweep.

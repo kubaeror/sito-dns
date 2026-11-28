@@ -113,4 +113,118 @@
   </div>
   {% endif %}
 </div>
+
+<div class="card" style="margin-top: 24px;" x-data="{ showPerDomainModal: false }">
+  <div class="card-header">
+    <div class="card-title">Per-domain upstream rules</div>
+    {% if user_role != "viewer" %}
+    <button @click="showPerDomainModal = true" class="btn btn-primary btn-sm">
+      + Add Rule
+    </button>
+    {% endif %}
+  </div>
+
+  <div class="table-container">
+    <table>
+      <thead>
+        <tr>
+          <th>Domains</th>
+          <th>Upstream Servers</th>
+          <th>Weights</th>
+          <th style="text-align: center;">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for rule in per_domain %}
+        <tr>
+          {% if user_role != "viewer" %}
+          <td>
+            <input type="text" name="domains" form="pd-edit-{{ rule.index }}" class="form-input mono" value="{{ rule.domains }}" required
+                   aria-label="Domains for per-domain rule {{ rule.index }}" style="padding: 4px 8px;">
+            <div class="form-help" style="margin: 2px 0 0;">Comma-separated suffixes.</div>
+          </td>
+          <td>
+            <input type="text" name="servers" form="pd-edit-{{ rule.index }}" class="form-input mono" value="{{ rule.servers }}" required
+                   aria-label="Upstream servers for per-domain rule {{ rule.index }}" style="padding: 4px 8px;">
+          </td>
+          <td>
+            <input type="text" name="weights" form="pd-edit-{{ rule.index }}" class="form-input mono" value="{{ rule.weights }}"
+                   aria-label="Weights for per-domain rule {{ rule.index }}" style="padding: 4px 8px; width: 120px;">
+          </td>
+          <td style="text-align: center; white-space: nowrap;">
+            <form id="pd-edit-{{ rule.index }}" action="/ui/upstreams/per-domain/update" method="POST" style="display: inline;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="index" value="{{ rule.index }}">
+              <input type="hidden" name="original_domains" value="{{ rule.domains }}">
+              <input type="hidden" name="original_servers" value="{{ rule.servers }}">
+              <input type="hidden" name="original_weights" value="{{ rule.weights }}">
+              <button type="submit" class="btn btn-outline btn-sm">Save</button>
+            </form>
+            <form action="/ui/upstreams/per-domain/delete" method="POST" style="display: inline;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="index" value="{{ rule.index }}">
+              <input type="hidden" name="original_domains" value="{{ rule.domains }}">
+              <input type="hidden" name="original_servers" value="{{ rule.servers }}">
+              <input type="hidden" name="original_weights" value="{{ rule.weights }}">
+              <button type="submit" class="btn btn-outline btn-sm">Delete</button>
+            </form>
+          </td>
+          {% else %}
+          <td class="mono">{{ rule.domains }}</td>
+          <td class="mono">{{ rule.servers }}</td>
+          <td class="mono">{{ rule.weights }}</td>
+          <td style="text-align: center; color: var(--text-muted);">Read-only</td>
+          {% endif %}
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="4" style="text-align: center; color: var(--text-muted); padding: 24px;">No per-domain rules configured</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="form-help" style="margin-top: 10px;">
+    Rules match domain suffixes and forward them to their own server list.
+    Weights are optional and index-aligned with that rule's servers (range
+    1-{{ max_upstream_weight }}, default 1); they apply to the
+    <span class="mono">load_balance</span> strategy only.
+  </div>
+
+  {% if user_role != "viewer" %}
+  <div class="modal-backdrop" x-show="showPerDomainModal" style="display: none;">
+    <div class="modal-dialog" @click.away="showPerDomainModal = false">
+      <div class="modal-header">
+        <h3>Add Per-domain Upstream Rule</h3>
+        <button class="btn-icon" @click="showPerDomainModal = false">&times;</button>
+      </div>
+      <form action="/ui/upstreams/per-domain/add" method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="modal-body">
+          <div class="form-group">
+            <label class="form-label" for="pd-domains">Domain Suffixes</label>
+            <input type="text" id="pd-domains" name="domains" class="form-input mono" required placeholder="lan, 168.192.in-addr.arpa">
+            <div class="form-help">Comma-separated. Values are normalized as domains.</div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="pd-servers">Upstream Servers</label>
+            <input type="text" id="pd-servers" name="servers" class="form-input mono" required placeholder="udp://192.168.1.1:53">
+            <div class="form-help">Comma-separated. Same syntax as the global server list.</div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="pd-weights">Weights (optional)</label>
+            <input type="text" id="pd-weights" name="weights" class="form-input mono" placeholder="3, 1">
+            <div class="form-help">Comma-separated, one per server, range 1-{{ max_upstream_weight }}. Leave blank for weight 1.</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="showPerDomainModal = false">Cancel</button>
+          <button type="submit" class="btn btn-primary">Add Rule</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  {% endif %}
+</div>
 {% endblock %}

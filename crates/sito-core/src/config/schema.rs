@@ -1325,11 +1325,17 @@ impl UpstreamConfig {
                     bootstrap_configured,
                 )?;
             }
-            if rule.domains.iter().all(|d| d.trim().is_empty()) {
+            if rule.domains.is_empty() {
                 return Err(ConfigError::validation(
                     format!("upstream.per_domain[{i}].domains"),
                     "per-domain rule must list at least one non-empty domain",
                 ));
+            }
+            for (domain_index, domain) in rule.domains.iter().enumerate() {
+                Self::validate_per_domain_suffix(
+                    domain,
+                    &format!("upstream.per_domain[{i}].domains[{domain_index}]"),
+                )?;
             }
             if rule.servers.iter().all(|s| s.trim().is_empty()) {
                 return Err(ConfigError::validation(
@@ -1338,6 +1344,37 @@ impl UpstreamConfig {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Validates one per-domain suffix using the same domain normalization as
+    /// the runtime router.
+    ///
+    /// The runtime lowercases, strips every leading wildcard/dot marker and
+    /// every trailing dot, then calls `NormalizedDomain::parse_idna`
+    /// (`crates/sito-upstream/src/manager.rs::clean_rule_domain`). This
+    /// validator mirrors that pipeline exactly so a suffix that loads and
+    /// matches at runtime is never rejected here, and vice versa. In
+    /// particular UTS46 dot equivalents (for example `。` and `．`) and
+    /// repeated/trailing dots remain valid. Internal wildcard labels, empty
+    /// labels, the root and invalid IDNA are rejected.
+    fn validate_per_domain_suffix(domain: &str, field: &str) -> Result<(), ConfigError> {
+        let lowered = domain.trim().to_lowercase();
+        let candidate = lowered
+            .trim_start_matches('*')
+            .trim_start_matches('.')
+            .trim_end_matches('.');
+        if candidate.is_empty() || candidate.contains('*') {
+            return Err(ConfigError::validation(
+                field,
+                format!(
+                    "invalid per-domain suffix '{domain}': expected a domain name or '*.suffix'"
+                ),
+            ));
+        }
+        NormalizedDomain::parse_idna(candidate).map_err(|e| {
+            ConfigError::validation(field, format!("invalid per-domain suffix '{domain}': {e}"))
+        })?;
         Ok(())
     }
 

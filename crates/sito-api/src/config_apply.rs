@@ -2738,6 +2738,7 @@ acme_enabled = false
                     probe_domain: "example.com".to_string(),
                     pool_size: 2,
                     weights: None,
+                    per_domain: None,
                 }),
             )
             .await

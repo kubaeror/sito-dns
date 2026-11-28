@@ -431,12 +431,15 @@ override health checks: a server marked down is skipped at any weight and is
 only used by the all-down emergency path. `0` is rejected instead of disabling
 a server silently.
 
-The upstream page and the REST `UpstreamConfigDto` expose only the **global**
-list. `per_domain.weights` is config-file-only (there is no per-domain editor
-in 2.0). Per-client `clients.entries[].upstreams` scopes have no weight field:
-they are always unweighted (round-robin) and never inherit `upstream.weights`,
-so a global weight change does not reweight them. The HA bundle carries the
-global weights; per-node client secrets remain local.
+The upstream page and the REST `UpstreamConfigDto` expose the **global** list
+and each `[[upstream.per_domain]]` rule, including that rule's own `weights`
+(editable with add/edit/delete; Viewers see them read-only). In the REST DTO
+an omitted `per_domain` field preserves the stored rules so older clients keep
+working, while `[]` clears them. Per-client `clients.entries[].upstreams`
+scopes have no weight field: they are always unweighted (round-robin) and
+never inherit `upstream.weights`, so a global weight change does not reweight
+them. The HA bundle carries both weight lists; per-node client secrets remain
+local.
 
 ### 2.5 Install Systemd Unit
 The canonical unit is [`contrib/systemd/sito.service`](../contrib/systemd/sito.service);

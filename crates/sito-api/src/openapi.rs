@@ -134,6 +134,7 @@ impl Modify for SecurityAddon {
             crate::models::UpdateClientGroupRequest,
             crate::models::RewriteDto,
             crate::models::AddRewriteRequest,
+            crate::models::PerDomainUpstreamDto,
             crate::models::UpstreamConfigDto,
             crate::models::UpstreamTestRequest,
             crate::models::UpstreamTestItem,
