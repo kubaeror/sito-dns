@@ -201,7 +201,10 @@ fn load_or_create_ca(
 }
 
 /// A generated witness (lease-server) certificate and its BLAKE3 fingerprint.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually: the struct carries `key_pem`, which must
+/// never appear in logs or panic messages.
+#[derive(Clone)]
 pub struct WitnessCert {
     pub ca_cert_path: PathBuf,
     pub ca_cert_pem: String,
@@ -211,6 +214,19 @@ pub struct WitnessCert {
     pub key_pem: String,
     pub fingerprint: String,
     pub sans: Vec<String>,
+}
+
+impl std::fmt::Debug for WitnessCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WitnessCert")
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("fingerprint", &self.fingerprint)
+            .field("sans", &self.sans)
+            .field("key_pem", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl WitnessCert {
@@ -717,6 +733,39 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "witness.key must be 0600");
         }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-18: `Debug` must never expose the witness private key.
+    #[test]
+    fn test_witness_cert_debug_redacts_private_key() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito_ha_witness_debug_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let witness =
+            generate_witness_cert(&temp_dir, &["witness.example".to_string()], None).unwrap();
+
+        let debug = format!("{witness:?}");
+        assert!(
+            !debug.contains("BEGIN"),
+            "Debug must not include PEM headers"
+        );
+        assert!(
+            !debug.contains("PRIVATE KEY"),
+            "Debug must not include a private key"
+        );
+        assert!(
+            !debug.contains(&witness.key_pem),
+            "Debug must not print key_pem"
+        );
+        assert!(
+            debug.contains("fingerprint"),
+            "non-secret metadata stays available"
+        );
+        assert!(debug.contains("<redacted>"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -25,6 +25,43 @@ pub mod updater;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+/// Test-only helper for asserting creation-time file modes.
+///
+/// The umask is process-global, so the lock serialises the few tests that make
+/// it permissive; the guard restores the previous value even on panic.
+#[cfg(all(test, unix))]
+pub(crate) mod test_umask {
+    use std::sync::{Mutex, MutexGuard};
+
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+    struct UmaskGuard(libc::mode_t);
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the process-global umask saved on entry.
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+
+    /// Runs `f` with the process umask set to `0o000`.
+    ///
+    /// Under this umask an ordinary create yields `0o666`, so a file that is
+    /// still `0o600` was opened with an explicit creation mode rather than
+    /// narrowed afterwards.
+    pub(crate) fn with_permissive_umask<T>(f: impl FnOnce() -> T) -> T {
+        let _lock: MutexGuard<'_, ()> = UMASK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: umask is process-global; the lock serialises these tests.
+        let previous = unsafe { libc::umask(0o000) };
+        let _guard = UmaskGuard(previous);
+        f()
+    }
+}
+
 #[cfg(feature = "embed-ui")]
 pub mod ui;
 

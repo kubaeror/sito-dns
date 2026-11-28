@@ -522,6 +522,23 @@ pub(crate) static SECRET_WRITE_START_SIGNALS: Mutex<
 #[cfg(test)]
 pub(crate) static SECRET_WRITE_FAIL_AFTER: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
 
+/// Creates the temporary sibling used by [`write_secret_file`].
+///
+/// The `0600` mode is applied by the kernel at open (Unix), so the inode is
+/// never group/world-readable even in the window before the first write, and a
+/// permissive process umask cannot widen it. The later post-rename
+/// `set_permissions` remains as a repair for an unexpectedly wider target.
+fn create_private_temp(tmp_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(tmp_path)
+}
+
 /// Atomically writes a secret file with owner-only permissions.
 fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
     #[cfg(test)]
@@ -579,14 +596,7 @@ fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
     let tmp_path = path.with_extension(format!("tmp.{}", rand::random::<u32>()));
     let write_res = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = file.metadata()?.permissions();
-            perms.set_mode(0o600);
-            file.set_permissions(perms)?;
-        }
+        let mut file = create_private_temp(&tmp_path)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);

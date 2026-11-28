@@ -3094,6 +3094,30 @@ async fn test_reset_admin_reports_users_write_failure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// R-14: the users/sessions/tokens temporary sibling is `0600` from the first
+/// open, so no local reader can catch the inode while content is written.
+///
+/// The process umask is `0o000`, which would make an ordinary create `0o666`;
+/// observing `0o600` before any content is written proves the creation-time
+/// mode rather than a later `set_permissions`.
+#[cfg(unix)]
+#[test]
+fn test_users_temp_file_is_0600_from_creation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = auth_temp_dir("users_temp_mode");
+    let tmp = dir.join("users.tmp.1");
+
+    let mode = crate::test_umask::with_permissive_umask(|| {
+        let file = super::create_private_temp(&tmp).expect("create users temp");
+        drop(file);
+        std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777
+    });
+
+    assert_eq!(mode, 0o600, "users.toml temp must be 0600 at creation");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 mod send_checks {
     use super::*;
 

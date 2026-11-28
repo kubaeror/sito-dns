@@ -221,12 +221,12 @@ on `119e98b`, attempt 1) are green as recorded in the release checklist.
   `config.toml` fields are not rejected at edit time; drift is detected after
   the write and requires a full apply (role/logging/legacy auth keys are
   excluded from the projection).
-* Config and `users.toml` atomic writers still create their temporary sibling
-  with the process umask and narrow it to `0600` before content is written. A
-  local user who opens the empty inode during that short window can retain a
-  read descriptor; content is never written while wider than `0600`. This
-  local-only race is accepted for 2.0.0; recommended hardening is
-  `OpenOptionsExt::mode(0o600)` at create (R-14).
+* Config and `users.toml` atomic writers create their temporary sibling `0600`
+  at open (`OpenOptionsExt::mode`) before any content is written, so a local
+  user cannot open the empty inode with a wider mode and retain a read
+  descriptor. This closes R-14; the tests run under umask `0o000`.
+* `sito_ha::WitnessCert` implements `Debug` manually and renders `key_pem` as
+  `<redacted>`, closing R-18; no formatting path can print the witness key.
 * Live query-log anonymization is forward-only. Enabling
   `privacy.anonymize_querylog` masks new rows; existing detailed rows are
   rewritten only by the explicit offline `sito db anonymize --all` command.
@@ -241,10 +241,9 @@ on `119e98b`, attempt 1) are green as recorded in the release checklist.
 * The release image scan ignores **unfixed** HIGH/CRITICAL findings by design
   and fails only on fixed findings. Scanner/database and runner identity are
   supply-chain dependencies.
-* The updater's `WitnessCert` type derives `Debug` while containing
-  `key_pem`; no current production path prints it, but a future caller that
-  logs the whole struct would expose a private key. Prefer a redacted `Debug`
-  in a hardening pass.
+* `sito_ha::WitnessCert` implements `Debug` manually and renders `key_pem` as
+  `<redacted>`, so logging the whole struct cannot expose the witness private
+  key (R-18 closed).
 * Self-update under systemd requires running `sito update` as root with the
   service stopped (the unit keeps `ProtectSystem=strict`). The updater writes a
   temporary executable next to the target, copies the existing mode and xattrs
