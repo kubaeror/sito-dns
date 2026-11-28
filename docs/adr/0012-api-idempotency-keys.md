@@ -47,7 +47,7 @@ for this purpose.
 
 ## Decision
 
-1. **Accept `Idempotency-Key` on an allowlist of non-secret mutating
+1. **Accept `Idempotency-Key` on an allowlist of non-secret mutating or test
    `/api/v2` endpoints.** The header is optional. A request without it behaves
    exactly as today.
 2. **Scope every key to `(principal, method, path)`.** A key from one account
@@ -148,8 +148,8 @@ mutation against a different resource.
 ## Allowlist
 
 The first implementation allowlist (WP-A / T2) contains only non-secret
-mutating endpoints whose success response is a small JSON document and whose
-retry is meaningful:
+mutating or test endpoints whose success response is a small JSON document and
+whose retry is meaningful:
 
 | Method | Path | Notes |
 |---|---|---|
@@ -159,16 +159,17 @@ retry is meaningful:
 | `DELETE` | `/api/v2/rewrites/{id}` | Delete a rewrite. |
 | `POST` | `/api/v2/clients/groups` | Create a client group. |
 | `PUT` | `/api/v2/clients/groups/{name}` | Replace a client group. |
-| `DELETE` | `/api/v2/filtering/lists/{id}` | Delete a filter list; the response is a generic message, not a list DTO. |
+| `POST` | `/api/v2/upstream/test` | Connectivity test; no persistent mutation and the response is a non-secret result. |
 
-`POST /api/v2/filtering/lists` and `PUT /api/v2/filtering/lists/{id}` are
-**excluded** from the first allowlist. Their response is a `FilterListDto`,
-which echoes the configured `url`; a filter-list URL can contain credentials or
-a private token in its userinfo or query string. Storing that body would put
-those values in `idempotency.db` and in every replay. A later revision may add
-these endpoints only with a redacted replay body (for example `url` replaced by
-its scheme/host or a hash), a test that proves no credential is persisted, and
-an explicit security review. For 2.0.0 they stay out.
+All `/api/v2/filtering/lists` operations are **excluded** from the first
+allowlist. Their response is a `FilterListDto`, which echoes the configured
+`url`; a filter-list URL can contain credentials or a private token in its
+userinfo or query string. Storing that body would put those values in
+`idempotency.db` and in every replay. A later revision may add them only with a
+redacted replay body (for example `url` replaced by its scheme/host or a hash),
+a test that proves no credential is persisted, and an explicit security review.
+For 2.0.0 they stay out, including delete: the first allowlist is intentionally
+limited to the routes above.
 
 The following are **not** in the first allowlist:
 
@@ -188,15 +189,15 @@ The following are **not** in the first allowlist:
   backup body can contain an entire configuration document, and a restore is
   destructive; they are a separate decision. They are safe methods or excluded
   from the first rollout.
-- `POST /api/v2/upstream/test`, `GET` endpoints, streaming endpoints, and any
-  endpoint whose response is not a bounded JSON document.
+- `GET` endpoints, streaming endpoints, and any endpoint whose response is not a
+  bounded JSON document.
 
-The first implementation deliberately stops at the small table above. Client
-entry create/update/delete, config reload, filter-list create/update (private
-URL response), filter refresh/rules, integration list refresh, query-log clear,
-upstream replacement and HA resync are useful future candidates, but each needs
-its own side-effect/replay review before it joins the allowlist. They are not
-part of WP-A.
+The first implementation deliberately stops at the table above. Client entry
+create/update/delete, config reload, all filtering-list endpoints, filter
+refresh/rules, integration list refresh, query-log clear, upstream
+replacement and HA resync are useful future candidates, but each needs its own
+side-effect/replay review before it joins the allowlist. They are not part of
+WP-A.
 
 The allowlist is a code constant, not a configuration key. Adding an endpoint
 requires this ADR to be amended (or a follow-up ADR) and the OpenAPI contract,
@@ -433,11 +434,10 @@ replacement.
   replay store from becoming a second copy of one-time tokens or session
   material and avoids replaying account-lifecycle changes before their audit
   semantics are defined.
-- **No private URLs.** Filter-list create/update are excluded because their
-  response echoes the configured list `url`, which can contain userinfo or a
-  private token. The allowlist only stores responses that are known not to
-  contain credentials or private endpoint URLs. Filter-list delete returns a
-  generic message and is safe.
+- **No private URLs.** All `/api/v2/filtering/lists` operations are excluded
+  because their response can echo the configured list `url`, which can contain
+  userinfo or a private token. The allowlist only stores responses that are
+  known not to contain credentials or private endpoint URLs.
 - **No side-channel replay.** A replay runs authentication/RBAC first, and an
   entry does not bypass current authorization. A response that was valid when
   stored is not returned to a principal that has since lost access.
@@ -525,9 +525,9 @@ store is repaired or the flag is disabled.
 - The public API diff and migration guide note that the header is additive and
   optional; a client that does not send it sees no behavior change.
 - The OpenAPI drift test must fail if an allowlisted operation lacks the
-  parameter, if an excluded credential/user/token operation gains it, or if
-  `POST /api/v2/filtering/lists` or `PUT /api/v2/filtering/lists/{id}` gains it
-  without the redacted-body design above.
+  parameter, if an excluded credential/user/token operation gains it, or if any
+  `/api/v2/filtering/lists` operation gains it without the redacted-body design
+  above.
 
 ## Tests
 
@@ -559,11 +559,10 @@ The implementation task must add:
 - **Handler failure:** a 5xx handler result becomes `unknown`; a retry returns
   `409 idempotency_unknown` and does not execute the handler again. A
   deterministic 4xx is stored and replayed.
-- **Allowlist safety:** `POST /api/v2/filtering/lists` and
-  `PUT /api/v2/filtering/lists/{id}` are absent; a direct request with
-  `Idempotency-Key` is passed through normally and stores no body. A
-  `FilterListDto` containing a URL with userinfo/query credentials is never
-  persisted by any allowlisted endpoint.
+- **Allowlist safety:** every `/api/v2/filtering/lists` operation is absent; a
+  direct request with `Idempotency-Key` is passed through normally and stores
+  no body. A `FilterListDto` containing a URL with userinfo/query credentials is
+  never persisted by any allowlisted endpoint.
 - **Handler side effects:** a replay must not call the mutation handler, must
   not write an audit event for the logical mutation twice, and must not create
   a second resource. Use a counter/handler spy, not only the response body.

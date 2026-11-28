@@ -1,9 +1,9 @@
-# ADR-0013: Sparse-Hour Retention Skip with Dirty/Reopen Hours
+# ADR-0013: Dirty/Reopen Hour Guard for Retention
 
 * **Status:** Accepted for 2.0.0, flag-gated (`stats.watermark_skip = false`);
-  design, not yet implemented
+  design, not yet implemented. **No performance benefit is claimed.**
 * **Date:** 2026-11-28
-* **Updated:** 2026-11-28 after design review
+* **Updated:** 2026-11-28 after second design review
 * **Deciders:** sito core team
 * **Consulted:** Stats/storage review, operations review, 2.0 release planning
 * **Informed:** All contributors
@@ -22,23 +22,25 @@ measured:
 
 That fixture is **dense**: it has 1,000,000 rows spread across all 2,160 hours
 of the 90-day window, including a 60,435-row heavy hour. Every hour has
-detailed rows, so there is no hour that a safe "already aggregated / nothing to
-do" predicate can skip. This ADR does **not** claim a speedup on that dense
-fixture. Dense aggregation cost is linear in rows and can only be addressed by
-capacity, chunking, a shorter detailed retention or a different rollup design.
+detailed rows. A safe skip predicate can only skip an hour with **no detailed
+rows**, so it cannot skip any hour in that fixture. Dense aggregation cost is
+linear in rows and is not addressed here.
 
-The opportunity is **sparse/idle-hour backlog**, which the dense fixture does
-not model:
+The existing retention loop discovers the next hour with `SELECT MIN(ts) FROM
+query_log` (or an equivalent oldest-row query). Every candidate it produces has
+at least one detailed row. Empty hours are never candidates, and rollup-only
+hours are not candidates either. That is important for honesty:
 
-- a homelab or small office resolves heavily for a few hours a day and not at
-  all overnight, on weekends or during holidays;
-- a restored or long-stopped instance has a startup catch-up with long idle
-  gaps between active periods;
-- old hours may have a durable `stats_hourly` rollup and no detailed rows left,
-  or may be completely empty.
+> Adding a probe for every empty/rollup-only hour would add work to a loop that
+> currently avoids those hours entirely. There is no measured evidence that the
+> old path pays a meaningful cost for empty hours, and no basis for a
+> wall-time-improvement claim.
 
-At 90 days that is still 2,160 hour buckets, but most of them contain no
-detailed rows. The current sweep cannot skip them.
+This ADR therefore does **not** add hour-range enumeration and does **not**
+claim a speedup. It adds the durable state needed to handle late/backdated rows
+correctly and a conservative skip guard that is safe if a row-free hour ever
+reaches the predicate. `stats.watermark_skip` remains `false` by default and is
+not presented as a performance feature.
 
 `stats_watermark` already exists. It is written on every aggregated chunk as
 `MAX(last_id)`/`MAX(last_ts)` and is deliberately **not** read to decide which
@@ -58,21 +60,6 @@ it, and the safe skip below does **not** use it as an input. The durable state
 that makes the skip safe is a per-hour dirty/reopen marker written by the
 query-log writer when a row arrives for an hour that is already in the past.
 
-### Why the obvious discovery is not enough
-
-The current retention loop discovers the next hour to process with
-`SELECT MIN(ts) FROM query_log` (or an equivalent oldest-row query). Every
-candidate produced that way has at least one detailed row. A predicate that
-requires "no detailed rows" is therefore always false for every candidate, and
-empty/rollup-only hours are never visited at all. The skip would be
-unreachable even though the table and writer marking exist.
-
-The feature therefore has two parts, not one:
-
-1. a safe per-hour skip predicate; and
-2. an enumeration change that makes empty and rollup-only closed hours
-   candidates in the first place.
-
 ## Problem
 
 The retention loop needs to answer, cheaply and safely:
@@ -81,21 +68,18 @@ The retention loop needs to answer, cheaply and safely:
 > anything?
 
 Today the only safe answer is "no": the sweep starts from the oldest row and
-must inspect every hour that has rows. It cannot reach an hour with no rows,
-and it cannot distinguish "already aggregated, nothing left" from "not visited
-yet" without a scan. The design therefore needs:
+must inspect every hour that has rows. The design therefore needs:
 
-1. an enumeration of closed hours in the expired retention window, including
-   hours with no detailed rows;
-2. a durable record that a late/backdated row **reopened** an hour after it was
+1. a durable record that a late/backdated row **reopened** an hour after it was
    aggregated;
-3. a skip predicate that never skips an hour containing an unaggregated row;
-4. a reopen path that re-aggregates and **replaces** the hour rollup without
+2. a skip guard that never skips an hour containing an unaggregated row;
+3. a reopen path that re-aggregates and **replaces** the hour rollup without
    double counting on a crash, retry or repeated sweep;
-5. preservation of the explicit `--keep-aggregates` clear, including its
+4. preservation of the explicit `--keep-aggregates` clear, including its
    deleted-rollup exception;
-6. no stats schema-version break, so a 1.9 database remains readable and a
-   downgrade does not need a migration.
+5. no stats schema-version break, so a 1.9 database remains readable and a
+   downgrade does not need a migration;
+6. no new enumeration that scans empty hours without a demonstrated benefit.
 
 ## Decision
 
@@ -111,20 +95,25 @@ yet" without a scan. The design therefore needs:
    row whose event hour has already ended, the writer upserts the hour into
    `stats_dirty_hours` in the **same transaction** as the detailed insert. The
    marker is idempotent and conservative: it may mark an hour that has not yet
-   been aggregated, which only disables the skip for that hour.
-3. **When the skip is enabled, retention enumerates closed candidate hours
-   explicitly.** Instead of `MIN(ts)` on `query_log`, it walks every closed hour
-   in the expired retention window (from the retention cutoff hour up to, but
-   not including, the current hour), plus any dirty hour outside that range.
-   At the default 90-day retention this is 2,160 bounded hour checks; each check
-   is an indexed `LIMIT 1` probe, not a row scan. Dirty hours are processed
-   first. When the flag is off, discovery and behavior remain the current
-   `MIN(ts)` sweep byte-for-byte.
+   been aggregated, which only disables the skip guard for that hour.
+3. **Do not change retention discovery.** Retention keeps the current
+   `MIN(ts)`-style oldest-row loop. Range enumeration over every closed hour in
+   the expired window was considered and rejected: it would add an existence
+   probe for hours the current loop already avoids, it has no measured benefit,
+   and a naive `cutoff_hour..current_hour` range is wrong because retention
+   processes the backlog **older** than the cutoff (`ts < cutoff`), not the
+   interval from the cutoff to now. A future enumeration proposal must start at
+   the oldest expired hour and end at the hour containing the cutoff (inclusive
+   of that boundary hour, while still applying the per-row `ts < cutoff`
+   deletion); it is not part of this ADR.
 4. **Retention skips a closed hour only when it is not dirty and has no
    detailed rows.** If either condition is unknown, do not skip. A rollup-only
    hour is skipped and its rollup is kept; a completely empty hour is skipped
-   because there is nothing to aggregate or keep. The `stats_watermark` is
-   **not** part of this predicate; it remains a diagnostic.
+   because there is nothing to aggregate. Because discovery starts from rows,
+   this guard is expected to fire only when rows disappear after discovery (for
+   example a concurrent clear) or through a future discovery path. It is a
+   conservative correctness/cleanup guard, not a speedup. The
+   `stats_watermark` is **not** part of this predicate; it remains a diagnostic.
 5. **A late row reopens the hour.** The writer marks it dirty; the next
    retention sweep processes that hour even when the watermark is above it. The
    sweep re-aggregates the remaining detailed rows for the hour, merges them
@@ -137,18 +126,20 @@ yet" without a scan. The design therefore needs:
    dirty marker are deleted in the same transaction, so a crash before commit
    leaves all three unchanged and a retry recomputes the same result; a crash
    after commit leaves none of them to process again.
-7. **Preserve `keep_aggregates` and the deleted-rollup exception.** The explicit
-   `--keep-aggregates` clear may use the same skip only for an hour that has no
-   detailed rows (rollup-only or empty); it always processes an hour that still
-   has detailed rows, and it continues to clear dirty markers for hours it
-   aggregates. Its documented exception is unchanged: if a rollup existed when
-   the clear reached the hour but rollup retention deleted it mid-run, the clear
-   deletes the detailed rows without resurrecting that rollup.
-8. **Gate the skip with `stats.watermark_skip`, default `false`.** The table and
-   writer marking are additive and always present; the flag controls whether
-   retention uses the hour-range enumeration and skip predicate. With the flag
-   off, behavior is the current full sweep. Do not flip the default until the
-   **sparse** fixture evidence in this ADR is green.
+7. **`keep_aggregates` does not use the skip.** The explicit
+   `--keep-aggregates` clear keeps its current `MIN(ts)` discovery and processes
+   every remaining detailed row in the requested range. It does not enumerate
+   empty/rollup-only hours and it does not claim a speedup. It clears dirty
+   markers for hours it aggregates, and its documented deleted-rollup exception
+   is unchanged: if a rollup existed when the clear reached the hour but rollup
+   retention deleted it mid-run, the clear deletes the detailed rows without
+   resurrecting that rollup.
+8. **Gate the skip guard with `stats.watermark_skip`, default `false`.** The
+   table and writer marking are additive and always present; the flag controls
+   whether retention applies the no-rows/not-dirty guard. With the flag off,
+   behavior is the current full sweep. The flag is not a performance feature;
+   leaving it `false` is the supported default and enabling it is not
+   recommended for speed.
 9. **Fail closed on an unknown schema.** A missing/unexpected
    `stats_dirty_hours` shape, a failed existence probe or a
    newer-than-supported stats schema disables the skip for the sweep, logs a
@@ -189,10 +180,7 @@ CREATE TABLE IF NOT EXISTS stats_dirty_hours (
 - **Privacy/permissions:** the database file keeps its existing `0600`
   discipline. The table is small (at most one row per dirty hour), so it does
   not need retention of its own; a marker is deleted when its hour is
-  re-aggregated. A marker for an hour that no longer has detailed rows and no
-  rollup is also deleted by the sweep (nothing to aggregate). That marker
-  cleanup runs regardless of `stats.watermark_skip`, so disabling the skip does
-  not leave unreferenced rows behind.
+  re-aggregated.
 
 ### Writer rule
 
@@ -226,48 +214,44 @@ is safe.
 The marker write is independent of `stats.watermark_skip`. It is part of the
 normal writer so that enabling the flag later does not need a special
 backfill or a "first sweep" mode. With the flag off, the rows are written but
-never read by retention; they are cleared by the normal sweep and by the
-explicit clear.
+never read by retention; they are cleaned by the explicit cleanup below and by
+the normal sweep for hours it processes.
 
-## Hour enumeration
+### Marker cleanup
 
-With `stats.watermark_skip = true`, the sweep does not use
-`SELECT MIN(ts) FROM query_log` as its only iterator. It builds an ordered set
-of closed hour starts:
+The flag-off full sweep only visits hours that have rows. A dirty marker for an
+hour with no detailed rows would therefore never be visited. Cleanup is an
+explicit, bounded query that runs at startup and after each retention/clear
+sweep **regardless of `stats.watermark_skip`**:
 
-```text
-cutoff_hour = floor((now - retention_days * 86_400_000) / 3_600_000) * 3_600_000
-current_hour = floor(now / 3_600_000) * 3_600_000
-
-candidates = { cutoff_hour, cutoff_hour + 1h, ..., current_hour - 1h }
-           ∪ { hour_ts in stats_dirty_hours }          -- process dirty first
+```sql
+DELETE FROM stats_dirty_hours
+WHERE hour_ts IN (
+    SELECT d.hour_ts
+    FROM stats_dirty_hours d
+    WHERE NOT EXISTS (
+        SELECT 1 FROM query_log q
+        WHERE q.ts >= d.hour_ts
+          AND q.ts <  d.hour_ts + 3600000
+    )
+    LIMIT 1000
+);
+-- repeat in bounded batches until no rows are deleted
 ```
 
-- **Why a bounded range.** It is the only enumeration that reaches an hour with
-  no detailed rows and no rollup, which is the common idle-hour case. The range
-  is bounded by the configured detailed retention (90 days = 2,160 hours by
-  default). Each hour costs at most one indexed `LIMIT 1` existence probe plus
-  one dirty-marker probe; it does not read row content. The boundary hour is
-  still processed with the existing per-row cutoff deletion; the range is a
-  discovery aid, not permission to delete a non-expired row.
-- **Dirty markers outside the range.** A dirty marker older than the cutoff can
-  exist after a long outage or a backdated restore. It is added to the
-  candidate set and processed first, so its late rows are aggregated and then
-  deleted rather than left behind. Only closed dirty hours are added; an
-  open-hour marker is malformed and is ignored with a warning until the hour
-  closes, so it cannot cause a live hour to be aggregated early.
-- **Rollup-only hours.** A `stats_hourly` row without detailed rows is still
-  found by the range and skipped, keeping the aggregate. No separate
-  `stats_hourly` enumeration is required, but the implementation may use
-  `stats_hourly` to order or prioritize hours without changing the set.
-- **No duplicate work.** Candidates are deduplicated and ordered ascending;
-  dirty hours are moved to the front. An hour is visited once per sweep.
-- **Flag off.** Discovery remains the current `MIN(ts)` loop. The flag is a
-  behavior switch, not only a predicate switch.
+- The query deletes a marker only when its hour has no detailed rows; there is
+  nothing to aggregate. A rollup may or may not exist; either way the marker is
+  stale.
+- It is bounded and repeated so it cannot hold the writer lock for a long time.
+- It is a separate statement from the retention candidate loop, so it does not
+  rely on the loop visiting an empty hour.
+- A late row that arrives after cleanup re-marks the hour in the same writer
+  transaction; the next sweep processes it.
 
 ## Skip predicate
 
-For each candidate closed hour, before opening a write transaction:
+For each hour candidate produced by the current discovery loop, before opening a
+write transaction:
 
 ```text
 hour_start, hour_end = hour bucket and bucket end (UTC, 3,600,000 ms)
@@ -287,8 +271,7 @@ skip = closed && !dirty && !has_rows
   keeps it. If it has no rollup, skipping is safe because there are no detailed
   rows to fold. The predicate does not need to probe `stats_hourly`; a rollup
   probe is optional observability/ordering, not correctness.
-- **Open hours are never skipped.** The candidate set already ends at
-  `current_hour - 1h`, and the predicate rechecks `closed`.
+- **Open hours are never skipped.** The predicate rechecks `closed`.
 - **Dirty hours are processed.** A dirty hour is never skipped, even when it has
   no detailed rows at the instant of the check; the sweep re-reads the hour
   inside its transaction and clears the marker if there is genuinely nothing to
@@ -303,15 +286,19 @@ row for the next sweep; it cannot be deleted because the skipped hour performs
 no delete. A concurrent insert that lands before the check is either visible as
 `has_rows` or marked dirty, so it is processed.
 
-### Dense vs sparse behavior
+### What the skip can and cannot do
 
 - **Dense hour:** has detailed rows → `has_rows = true` → never skipped. The
-  1M dense fixture has rows in every hour, so the skip count is zero. The dense
-  benchmark is a no-regression test, not a skip-benefit test.
-- **Rollup-only hour:** no detailed rows, rollup exists → skipped; the rollup is
-  kept. This is the common result after a previous retention pass.
-- **Empty hour:** no detailed rows, no rollup → skipped; there is nothing to do.
-- **Dirty hour:** processed regardless of the other checks.
+  1M dense fixture has rows in every hour, so the skip count is zero.
+- **Row-free candidate:** if a clear or a concurrent transaction removes the
+  rows after discovery, the guard can skip the now-empty hour safely. This is
+  rare and is not a performance feature.
+- **Empty/rollup-only hours that discovery never visits:** not visited, so the
+  guard does not fire for them. The explicit marker cleanup handles markers
+  without adding an hour-range scan.
+- **No speedup claim:** the current loop already avoids empty hours. Do not
+  describe this feature, the flag, or the 35–53 s dense numbers as a performance
+  improvement.
 
 ## Reopen and replace
 
@@ -368,8 +355,9 @@ that forces a retry and asserts exact totals.
 The explicit `--keep-aggregates` clear is a destructive, operator-initiated
 operation, not a background retention sweep. It keeps its current semantics:
 
-- It processes every remaining detailed row in the requested range; it may use
-  the skip only for an hour that has no detailed rows (rollup-only or empty).
+- It uses its current `MIN(ts)` discovery and processes every remaining detailed
+  row in the requested range. It does **not** use the skip guard and does not
+  enumerate empty/rollup-only hours.
 - It reads the current rollup inside each chunk, merges the pre-clear snapshot
   plus the run's cumulative temp counts, and adds any positive-only top-list
   delta from another writer.
@@ -389,52 +377,45 @@ operation, not a background retention sweep. It keeps its current semantics:
   rollup from that row; a full clear intentionally removed the old aggregate, so
   this is a new aggregate, not a resurrection of the deleted one.
 
-The skip predicate does not change any of these branches. A test must run the
-clear against an hour with a dirty marker and against the mid-run rollup
-deletion case, and assert the same totals and no resurrected rollup.
+The skip guard does not change any of these branches. The clear's behavior and
+cost are unchanged; no clear speedup is claimed.
 
 ## Feature flag and rollout
 
 ```toml
 [stats]
-# With true, retention enumerates closed hours in the expired window and skips
-# an hour only when it is not dirty and has no detailed rows. Dense hours are
-# still processed. Default false in 2.0.0.
+# Applies the conservative no-rows/not-dirty skip guard when a row-free hour
+# reaches the retention loop. It does not add hour-range enumeration and it is
+# not a performance feature. Default false in 2.0.0.
 watermark_skip = false
 ```
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `stats.watermark_skip` | boolean | `false` | When `true`, retention uses the hour-range enumeration and skips a closed hour only when it is not dirty and has no detailed rows. When `false`, retention runs the current full sweep and discovery; `stats_dirty_hours` is still written but not consulted. |
+| `stats.watermark_skip` | boolean | `false` | When `true`, retention may skip a closed hour only when it is not dirty and has no detailed rows. It does not change discovery and does not enumerate empty hours. When `false`, behavior is the current full sweep; `stats_dirty_hours` is still written and cleaned but not consulted. |
 
-- **Default false.** The flag is a kill switch and an evidence gate, not a
-  permanent compatibility default. 2.0.0 ships the table, writer marking and
-  skip code, but does not enable the skip in normal deployments. The typed
-  `stats.watermark_skip` field already exists in the 2.0 config foundation; this
-  ADR binds its runtime semantics.
-- **Enabling is hot-applied** for the next retention sweep. The table already
-  contains markers from closed-hour inserts, so no backfill or bootstrap sweep
-  is required. A sweep that starts with the flag off completes with the old
-  path; the next sweep uses the new enumeration and predicate.
+- **Default false.** The flag is a conservative guard and a kill switch, not a
+  performance feature. 2.0.0 ships the table, writer marking, marker cleanup and
+  skip guard; it does not enable the guard in normal deployments.
+- **No performance claim.** Do not enable the flag expecting a faster sweep.
+  The current loop already avoids empty hours; the guard can only fire when a
+  candidate becomes row-free after discovery.
+- **Enabling is hot-applied** for the next retention sweep. No backfill or
+  bootstrap sweep is required; the table already contains markers from
+  closed-hour inserts.
 - **Disabling is immediate** for the next sweep. Existing markers and rollups
   remain; the full sweep ignores them. No data migration is needed.
-- **Evidence gate before changing the default:** use a **sparse 90-day fixture**
-  (2,160 hours, most empty or rollup-only, a bounded number with rows) and at
-  least 1,000 backdated rows inserted into already-aggregated hours. Assert:
-  - exact rollup totals (no lost or doubled rows);
-  - the backdated rows are aggregated exactly once;
+- **Acceptance is correctness, not speed:**
+  - exact rollup totals after a late/backdated row (no lost or doubled rows);
   - no hour with remaining detailed rows is skipped;
-  - empty and rollup-only hours are actually visited and skipped (a test that
-    would pass with the old `MIN(ts)` discovery is not sufficient);
-  - normal retention and `keep_aggregates` clear show a meaningful wall-time
-    improvement on the sparse fixture, recorded in
-    [`docs/2.0-migration.md`](../2.0-migration.md#101-backendstats-residual-b7)
-    as observations, not SLA bounds;
-  - the process peak RSS stays bounded by one hour of distinct values.
-- **Dense 1M is a no-regression test, not the benefit gate.** Run the existing
-  1M/90-day fixture with the flag on and assert exact totals, no skipped
-  row-bearing hour, bounded RSS and no material slowdown. Do not require a
-  speedup: all 2,160 hours have rows, so the safe predicate cannot skip any.
+  - a row-free candidate is skipped safely when the flag is on;
+  - dense 1M/90-day flag-on is a no-regression test: exact totals, no skipped
+    row-bearing hour, bounded RSS and no material slowdown;
+  - flag-off behavior is identical to the current sweep (including `MIN(ts)`
+    discovery).
+- **No sparse wall-time gate.** A sparse fixture may be used to assert
+  correctness and that empty hours are not newly scanned, but it is not
+  evidence of a speedup and must not be presented as one.
 - **Fail-closed on unknown schema:** if the table is absent, has an unexpected
   shape or the stats schema is newer than this build understands, the sweep
   logs `stats.retention.skip_unavailable`, disables the skip for that sweep and
@@ -448,31 +429,32 @@ watermark_skip = false
 
 ```text
 sito_stats_retention_hours_total{result="processed"|"skipped"|"dirty"}
-sito_stats_retention_skipped_hours_total{reason="empty"|"rollup_only"}
-sito_stats_retention_hours_considered_total
+sito_stats_retention_skipped_hours_total{reason="row_free"}
 sito_stats_retention_dirty_hours
 sito_stats_retention_reopened_hours_total
+sito_stats_retention_markers_cleaned_total
 sito_stats_retention_skip_errors_total{reason="table_missing"|"schema_unknown"|"probe_failed"}
 sito_stats_retention_duration_seconds{phase="discover"|"aggregate"|"delete"|"vacuum"}
 sito_stats_retention_rows_deleted_total
 sito_stats_retention_watermark_lag_seconds
 ```
 
-- `sito_stats_retention_hours_considered_total` is the size of the enumerated
-  candidate set; on a 90-day window it is about 2,160, not the row count.
 - `sito_stats_retention_dirty_hours` is a gauge of the current table count; a
   steadily growing value means late writes are outrunning retention.
 - `sito_stats_retention_reopened_hours_total` counts hours processed because of
   a dirty marker. It is the audit signal that the skip is not hiding late rows.
-- `sito_stats_retention_skipped_hours_total{reason}` separates "empty" from
-  "rollup-only"; both are safe, but they answer different operational questions.
+- `sito_stats_retention_markers_cleaned_total` counts markers removed by the
+  explicit no-row cleanup; a growing value after a backfill is normal.
+- `sito_stats_retention_skipped_hours_total{reason="row_free"}` should be near
+  zero in normal operation because discovery starts from rows. A large value is
+  a clue that a concurrent clear is racing the sweep, not a performance win.
 - `sito_stats_retention_skip_errors_total` must be zero in normal operation; a
   non-zero value means the sweep fell back to the full path.
 - `sito_stats_retention_watermark_lag_seconds` is `now - watermark.last_ts`. It
   is diagnostic only; it is not a skip input and does not suppress a row probe.
 - Audit/log events: `stats.retention.hour_reopened` (hour start only, no client
   data), `stats.retention.skip_unavailable` (reason), and the existing sweep
-  summary (hours considered, hours skipped, rows, chunks, duration, vacuum).
+  summary (hours, rows, chunks, duration, vacuum).
 - No metric label contains a client IP, name, domain, qtype or upstream.
 
 ## Tests
@@ -482,23 +464,22 @@ The implementation task must add:
 - **Schema/upgrade:** opening a 1.9 fixture creates `stats_dirty_hours` without
   changing the existing schema version; opening an **existing v2 database whose
   schema version already equals `SCHEMA_VERSION`** also creates the table on
-  open (this is the regression test for the migration early return); a second
-  open is idempotent; the 1.9 and v2 schemas remain readable; an
-  old-binary-shaped read ignores the extra table.
+  open (the regression test for the migration early return); a second open is
+  idempotent; the 1.9 and v2 schemas remain readable; an old-binary-shaped read
+  ignores the extra table.
 - **Writer:** a current-hour insert does not mark; a closed-hour insert marks
   in the same transaction; two late rows in one hour produce one marker with a
   stable `first_seen` and a later `last_seen`; a batch with two closed hours
   produces two markers; a rolled-back batch leaves no marker; a marker write
   failure rolls back the detailed insert (or is retried) rather than creating an
   unmarked late row.
-- **Enumeration:** with the flag on, a sparse fixture containing empty and
-  rollup-only closed hours visits them and skips them; a test using only
-  `MIN(ts)` discovery would not reach them and must fail; dirty hours outside
-  the cutoff are included and processed first; the candidate set is bounded by
-  the retention window and deduplicated.
-- **Skip predicate:** skip a clean closed hour with a rollup and no detailed
-  rows; skip an empty hour; do not skip an open hour; do not skip an hour with
-  detailed rows; do not skip a dirty hour; do not skip when the table is
+- **No enumeration change:** flag-on retention still uses the current `MIN(ts)`
+  discovery; empty and rollup-only hours are not newly scanned; adding the flag
+  does not change the candidate set; a sparse fixture is used only to assert
+  correctness, not speed.
+- **Skip guard:** skip a row-free candidate (for example after a concurrent
+  clear) when it is not dirty; do not skip an open hour; do not skip an hour
+  with detailed rows; do not skip a dirty hour; do not skip when the table is
   missing or has an unknown shape. The watermark is not read, so there is no
   "watermark unreadable" skip test.
 - **Stale watermark:** a deliberately too-high `last_ts`/`last_id` plus a
@@ -510,18 +491,19 @@ The implementation task must add:
   is replaced with exact totals; a second late row adds once; repeated sweep
   does not double count; a forced failure/retry between merge and commit leaves
   no double count; top-N is preserved across the merge.
-- **Clear:** `keep_aggregates` with a dirty marker aggregates and clears the
-  marker; the mid-run deleted-rollup case still does not resurrect the rollup;
-  a full clear followed by a late row creates a new rollup from that row.
+- **Clear:** `keep_aggregates` uses `MIN(ts)` and does not skip empty hours; a
+  dirty marker is aggregated and cleared; the mid-run deleted-rollup case still
+  does not resurrect the rollup; a full clear followed by a late row creates a
+  new rollup from that row.
+- **Marker cleanup:** the explicit cleanup deletes a no-row marker with the flag
+  both on and off; it does not delete a marker whose hour still has detailed
+  rows; it is bounded/repeated; a late row after cleanup re-marks the hour.
 - **Concurrency:** an insert during the skip decision is not lost; an insert
   during the sweep is either merged or left for the next sweep, never deleted
   unaggregated; the retention/clear maintenance lock is still respected.
-- **Sparse scale:** the sparse 90-day fixture runs with the flag on and off and
-  demonstrates a meaningful improvement in both normal retention and
-  `keep_aggregates` clear, with exact totals and bounded RSS.
 - **Dense 1M no-regression:** the existing 1M/90-day fixture runs with the flag
   on and off and asserts exact totals, no skipped row-bearing hour, bounded RSS
-  and no material slowdown. It is not a benefit test; the skip count is zero.
+  and no material slowdown. The skip count is zero; this is not a benefit test.
 - **Flag:** off is behavior-identical to the current sweep (including `MIN(ts)`
   discovery); on is hot-applied for the next sweep; off after on returns to the
   full path without migration.
@@ -550,15 +532,19 @@ The implementation task must add:
 - **Why rejected:** It makes backdated inserts unsafe, which is the opposite of
   the required reopen semantics.
 
-### Alternative 3: Keep `MIN(ts)` discovery and only add the predicate
+### Alternative 3: Enumerate every closed hour in the expired window
 
-- **Pros:** Smallest code change.
-- **Cons:** Unreachable optimization. `MIN(ts)` only returns hours with rows;
-  `!has_rows` is always false; empty and rollup-only hours are never candidates.
-  The sparse benefit gate cannot pass.
-- **Why rejected:** The enumeration change is required for the feature to do
-  anything. It is specified separately from the predicate so it can be tested
-  independently.
+- **Pros:** Reaches empty and rollup-only hours; could skip them cheaply in
+  principle.
+- **Cons:** The current loop already avoids row-free hours, so added probes are
+  new work with no measured benefit. A range must be bounded by the expired
+  backlog (oldest expired hour to the cutoff), not `cutoff..now`; getting that
+  wrong skips or scans the wrong interval. The 1M dense fixture has rows in every
+  hour and cannot benefit at all.
+- **Why rejected for 2.0.0:** No benchmark shows the old path pays for empty
+  hours. This is a correctness/cleanup ADR, not a performance feature. A future
+  proposal needs its own ADR, a correctly bounded range and sparse-fixture
+  measurements.
 
 ### Alternative 4: Per-hour watermark only, without a dirty table
 
@@ -573,12 +559,12 @@ The implementation task must add:
 ### Alternative 5: Keep the current full sweep (status quo)
 
 - **Pros:** Already correct and tested; no new table, writer rule or flag.
-- **Cons:** Every sweep pays the per-hour cost; startup catch-up repeats it;
-  empty hours are never skipped because discovery starts from rows.
-- **Why not chosen as the permanent design:** The safe skip is additive and can
-  be introduced without changing rollup semantics. The status quo remains the
-  default until the flag is enabled by sparse-fixture evidence, so this is a
-  deliberate migration path rather than a rejection.
+- **Cons:** Late/backdated rows have no durable reopen marker, so the rollout
+  cannot prove the reopen path; there is no safe guard if a row-free candidate
+  reaches retention.
+- **Why not chosen as the permanent design:** The dirty/reopen state is useful
+  independent of any speed claim. The flag remains off by default, so the
+  behavioral risk is bounded.
 
 ### Alternative 6: Recompute every hour from detailed rows on every sweep
 
@@ -592,34 +578,31 @@ The implementation task must add:
 
 ### Positive
 
-- Sparse/idle-hour backlogs and startup catch-up can skip empty and
-  rollup-only closed hours once the flag is enabled. Long idle periods are the
-  target; dense active hours are not.
-- Backdated rows have a durable reopen path and are aggregated exactly once;
-  the rollup is replaced, not blindly incremented.
+- Late/backdated rows have a durable reopen marker and are aggregated exactly
+  once; the rollup is replaced, not blindly incremented.
 - The table is created on 1.9, existing v2 and fresh databases; no schema
   version bump and no in-place migration command.
-- The skip is fail-closed: missing table, failed probe or unknown schema falls
-  back to the full sweep. The watermark is not used as a skip input, so a stale
-  or too-high watermark cannot hide a row.
+- The marker cleanup query removes stale no-row markers even when the flag is
+  off, so disabling the feature does not leak rows.
+- The skip guard is fail-closed: missing table, failed probe or unknown schema
+  falls back to the full sweep. The watermark is not used as a skip input, so a
+  stale or too-high watermark cannot hide a row.
 - `keep_aggregates` and the deleted-rollup exception are preserved and tested.
 
 ### Negative
 
-- Dense 1M aggregation is not improved. Every hour has rows, the skip count is
-  zero, and the 35–53 s class of sweep remains a capacity/chunking/retention
-  decision. This ADR must not be cited as a dense-1M speedup.
-- The enabled path enumerates up to one bucket per hour in the retention window
-  (2,160 at 90 days). That is cheap compared with scanning rows but is a new
-  fixed cost; a very large detailed retention grows it linearly and is a reason
-  to keep the flag off by default.
+- **No performance benefit is claimed or expected.** The current loop already
+  avoids empty hours; the guard can only fire when rows disappear after
+  discovery. Dense 1M aggregation is unchanged. Do not cite this ADR as a
+  speedup.
 - One more table and one write-path rule. A late row costs one upsert; a busy
-  backfill marks many hours dirty and disables the skip for them, which is the
+  backfill marks many hours dirty and disables the guard for them, which is the
   correct conservative behavior.
-- The flag is another configuration key and another state combination to test.
+- The flag is another configuration key and another state combination to test,
+  with little operational value while it stays off.
 - A dirty marker can be left behind if a process crashes between the detailed
-  insert and the sweep; it is harmless (it forces a reprocess) and is cleared on
-  the next sweep.
+  insert and cleanup; it is harmless (it forces a reprocess) and is cleaned on
+  the next explicit cleanup or sweep.
 
 ### Neutral / operational
 
@@ -629,8 +612,8 @@ The implementation task must add:
 - Monitoring should alert on a growing dirty-hour gauge, a non-zero skip-error
   counter and any `stats.retention.hour_reopened` burst after a backfill.
 - The feature retains the `stats.watermark_skip` name for compatibility, but
-  the safe predicate is dirty/no-rows based; `stats_watermark` remains
-  diagnostic and is never used to skip a row.
+  the safe guard is dirty/no-rows based; `stats_watermark` remains diagnostic
+  and is never used to skip a row.
 
 ## References
 
