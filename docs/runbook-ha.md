@@ -1357,8 +1357,10 @@ chmod 0600 /etc/sito/ha_age_identity
 # age-keygen prints the public recipient: age1...
 ```
 
-Keep the identity file on the candidate; never copy the private identity to the
-master. The master never needs it.
+`age-keygen` writes `# created:`/`# public key:` header comments; the candidate
+skips comment and blank lines, so the file works unmodified. Keep the identity
+file on the candidate; never copy the private identity to the master. The
+master never needs it.
 
 On the **master**, add the candidate's public recipient and keep phase 1
 settings:
@@ -1451,17 +1453,27 @@ Revocation:
 
 An install is transactional: before any live write the candidate backs up
 `ha_state.toml`, `ha_signing.key`, the distribution metadata and the staged
-certificate set with the `.distribution.bak` suffix. If any write fails, all
-backups are restored, the pending offer is consumed, and the candidate stays
-read-only. A cold restart also restores `.distribution.bak` files before
-re-verifying a surviving pending offer.
+certificate set with the `.distribution.bak` suffix. Each backup is written to a
+`0600` same-directory temporary and atomically renamed, so a failed copy never
+truncates a live key or leaves a partial backup. If any write fails, only
+completed backups are restored, the pending offer is consumed, and the candidate
+stays read-only. A cold restart also restores complete `.distribution.bak` files
+before re-verifying a surviving pending offer.
 
-Rollback after a **successful** rotation is an operator action: restore the
-pre-rotation `ha_state.toml`/`ha_signing.key`/certificate backup and use the
+After a **successful** install the complete backups are moved to
+`<data_dir>/ha_distribution.previous/<timestamp>-<nonce>/` (directory mode
+`0700`, files `0600`). That timestamped directory is the supported rollback
+source for the previous state, signing key and certificate set; it is never
+loaded automatically. Keep it on local durable storage and protect it as
+sensitive material.
+
+Rollback after a successful rotation is an operator action: stop the candidate,
+restore the desired files from the timestamped directory, and use the
 witness/term decision from §2 (or `sito ha lease-admin set` in §8). Do not
 hand-edit a term or drive the witness below the current published baseline; a
 candidate that fails unwrap or identity verification stays read-only rather
-than publishing with a stale key.
+than publishing with a stale key. Inspect the result through
+`GET /api/v2/ha/status` and the `sito_ha_state_distribution_*` metrics.
 
 ### 10.5 Security caveats
 

@@ -5,6 +5,7 @@ use base64::prelude::BASE64_STANDARD;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use std::path::Path;
 use tracing::warn;
+use zeroize::Zeroize as _;
 
 use crate::error::HaError;
 
@@ -14,6 +15,12 @@ pub use sito_ha_types::parse_public_key;
 pub struct Ed25519SigningKey {
     key_pair: Ed25519KeyPair,
     pkcs8_bytes: Vec<u8>,
+}
+
+impl Drop for Ed25519SigningKey {
+    fn drop(&mut self) {
+        self.pkcs8_bytes.zeroize();
+    }
 }
 
 impl Ed25519SigningKey {

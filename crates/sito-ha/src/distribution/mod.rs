@@ -187,16 +187,14 @@ impl MasterDistribution {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let distribution_recipient = if mode == DistributionMode::EncryptedKey {
-            let recipient = ha_config
-                .promotion
-                .distribution_recipient
-                .as_deref()
-                .ok_or_else(|| HaError::Validation {
-                    field: "ha.promotion.distribution_recipient".to_string(),
-                    reason:
-                        "distribution_recipient is required for state_distribution = \"encrypted_key\""
-                            .to_string(),
-                })?;
+            // A promoted candidate may not be configured as a future master
+            // distributor. Master-role startup validation still requires the
+            // recipient when this node is a master; here a missing recipient
+            // simply means "this node cannot distribute", not a promotion
+            // failure.
+            let Some(recipient) = ha_config.promotion.distribution_recipient.as_deref() else {
+                return Ok(None);
+            };
             let recipient =
                 envelope::normalize_recipient(recipient).map_err(|error| HaError::Validation {
                     field: "ha.promotion.distribution_recipient".to_string(),

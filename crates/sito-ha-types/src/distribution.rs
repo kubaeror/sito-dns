@@ -122,6 +122,8 @@ pub struct EncryptedKeyEnvelope {
     pub term: u64,
     /// Active configuration version of the distributed state.
     pub version: u64,
+    /// Signed-payload hash of the distributed bundle.
+    pub bundle_hash: String,
     /// BLAKE3 fingerprint of the signing key inside the ciphertext.
     pub key_fingerprint: String,
     /// The age/X25519 recipient the ciphertext is addressed to.

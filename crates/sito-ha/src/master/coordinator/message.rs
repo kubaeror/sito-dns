@@ -105,14 +105,14 @@ impl MasterCoordinator {
                         instance = %slave_instance,
                         distribution_id = %distribution_id,
                         pending,
-                        "ha.state_distribution.acknowledged: candidate verified the public distribution"
+                        "ha.state_distribution.acknowledged: candidate verified the signed distribution"
                     );
                 } else {
                     warn!(
                         instance = %slave_instance,
                         distribution_id = %distribution_id,
                         reason = ?reason,
-                        "ha.state_distribution.rejected: candidate refused the public distribution"
+                        "ha.state_distribution.rejected: candidate refused the signed distribution"
                     );
                 }
                 true

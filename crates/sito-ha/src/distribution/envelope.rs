@@ -103,15 +103,30 @@ pub fn is_valid_recipient(value: &str) -> bool {
     Recipient::from_str(value.trim()).is_ok()
 }
 
-/// Returns the recipient derived from an age identity string.
-pub fn recipient_for_identity(identity: &str) -> Result<String, DistributionError> {
-    let identity = Identity::from_str(identity.trim()).map_err(|_| {
+/// Parses an age identity file body, skipping `age-keygen` header comments and
+/// blank lines. Returns the first identity.
+fn parse_identity_text(text: &str) -> Result<Identity, DistributionError> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .ok_or_else(|| {
+            DistributionError::new(
+                "state_distribution_key_unavailable",
+                "distribution identity file contains no identity",
+            )
+        })?;
+    Identity::from_str(line).map_err(|_| {
         DistributionError::new(
             "state_distribution_key_unavailable",
-            "distribution identity is not a valid age/X25519 identity",
+            "distribution identity file does not contain a valid age/X25519 identity",
         )
-    })?;
-    Ok(identity.to_public().to_string())
+    })
+}
+
+/// Returns the recipient derived from an age identity string.
+pub fn recipient_for_identity(identity: &str) -> Result<String, DistributionError> {
+    Ok(parse_identity_text(identity)?.to_public().to_string())
 }
 
 /// Reads a candidate identity file, enforcing an owner-only mode on Unix.
@@ -240,6 +255,7 @@ pub fn seal_signing_key(
         node_id: binding.node_id.to_string(),
         term: binding.term,
         version: binding.version,
+        bundle_hash: binding.bundle_hash.to_string(),
         key_fingerprint: binding.key_fingerprint.to_string(),
         recipient: recipient.to_string(),
         ciphertext_b64: BASE64_STANDARD.encode(ciphertext),
@@ -281,12 +297,7 @@ pub fn unwrap_signing_key(
     }
 
     let identity = read_identity_file(identity_file)?;
-    let identity = Identity::from_str(identity.trim()).map_err(|_| {
-        DistributionError::new(
-            "state_distribution_key_unavailable",
-            "distribution identity file does not contain a valid age/X25519 identity",
-        )
-    })?;
+    let identity = parse_identity_text(identity.trim())?;
     let own_recipient = identity.to_public().to_string();
     if revoked_recipients
         .iter()
@@ -297,7 +308,8 @@ pub fn unwrap_signing_key(
             "this candidate's distribution recipient is revoked; provision a new key pair",
         ));
     }
-    if envelope.recipient != own_recipient {
+    let envelope_recipient = normalize_recipient(&envelope.recipient)?;
+    if envelope_recipient != own_recipient {
         return Err(DistributionError::new(
             "state_distribution_key_recipient_mismatch",
             "the envelope is addressed to a different recipient than this candidate's identity",
@@ -347,6 +359,7 @@ pub fn unwrap_signing_key(
         || contents.node_id != envelope.node_id
         || contents.term != envelope.term
         || contents.version != envelope.version
+        || !fingerprints_equal(&contents.bundle_hash, &envelope.bundle_hash)?
         || !fingerprints_equal(&contents.key_fingerprint, &envelope.key_fingerprint)?
     {
         return Err(DistributionError::new(
@@ -407,6 +420,23 @@ fn fingerprints_equal(left: &str, right: &str) -> Result<bool, DistributionError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn age_keygen_header_comments_are_ignored() {
+        use age::secrecy::ExposeSecret as _;
+
+        let identity = Identity::generate();
+        let text = format!(
+            "# created: 2026-11-28T12:00:00Z\n# public key: {}\n{}\n",
+            identity.to_public(),
+            identity.to_string().expose_secret()
+        );
+        let parsed = parse_identity_text(&text).unwrap();
+        assert_eq!(
+            parsed.to_public().to_string(),
+            identity.to_public().to_string()
+        );
+    }
 
     #[test]
     fn seal_and_unwrap_roundtrip_never_exposes_the_key() {

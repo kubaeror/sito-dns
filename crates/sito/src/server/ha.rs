@@ -128,7 +128,8 @@ pub(super) fn init_ha(
             Some(distribution) => {
                 info!(
                     mode = distribution_mode.as_str(),
-                    "Automatic public state/certificate distribution is enabled on this master"
+                    phase = distribution.phase(),
+                    "Automatic signed state distribution is enabled on this master"
                 );
                 coordinator.with_distribution(Some(Arc::new(distribution)))
             }
@@ -362,7 +363,8 @@ pub(super) fn init_ha(
                     })?;
                 info!(
                     mode = distribution_mode.as_str(),
-                    "Automatic public state/certificate distribution is enabled on this candidate"
+                    phase = distribution_mode.phase(),
+                    "Automatic signed state distribution is enabled on this candidate"
                 );
                 tracker.with_distribution(Arc::new(distribution))
             } else {

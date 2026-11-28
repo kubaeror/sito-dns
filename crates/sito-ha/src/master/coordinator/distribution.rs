@@ -167,7 +167,8 @@ impl MasterCoordinator {
                 );
                 info!(
                     instance = %instance,
-                    "ha.state_distribution.sent: queued public state/certificate distribution (no private material)"
+                    phase = distribution.phase(),
+                    "ha.state_distribution.sent: queued a signed distribution (no plaintext private material)"
                 );
             }
             Err(error) => {

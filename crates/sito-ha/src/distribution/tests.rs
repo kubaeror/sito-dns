@@ -1573,8 +1573,17 @@ fn write_age_identity(path: &std::path::Path, identity: &age::x25519::Identity) 
         .mode(0o600)
         .open(path)
         .unwrap();
-    file.write_all(identity.to_string().expose_secret().as_bytes())
-        .unwrap();
+    // Match the real `age-keygen -o` output: two header comments then the
+    // secret key line. The parser must skip the comments.
+    file.write_all(
+        format!(
+            "# created: 2026-11-28T12:00:00Z\n# public key: {}\n{}\n",
+            identity.to_public(),
+            identity.to_string().expose_secret()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
 }
 
 fn phase2_slave(
@@ -1904,7 +1913,7 @@ fn missing_wrong_and_revoked_recipient_keys_fail_closed() {
         fixture.candidate_dir.clone(),
         &fixture.key,
         Some(fixture.identity_path.clone()),
-        vec![fixture.identity.to_public().to_string()],
+        vec![format!(" {} ", fixture.identity.to_public())],
         &fixture.candidate_cert,
         &fixture.candidate_key,
         &fixture.candidate_ca,
@@ -2404,4 +2413,337 @@ async fn master_offer_over_websocket_delivers_the_key_and_the_candidate_can_prom
         .expect("a bundle signed by the installed key verifies against the pinned master pubkey");
     assert_eq!(verified.version, 2);
     assert_eq!(verified.term, 2);
+}
+
+#[test]
+fn identity_file_wider_than_0600_is_refused() {
+    let fixture = phase2_fixture("identity-mode");
+    let (manifest, payload, envelope) = phase2_offer(
+        &fixture,
+        2,
+        1,
+        "d-p2-mode",
+        &fixture.key,
+        &fixture.identity.to_public().to_string(),
+        "e-mode",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &fixture.identity_path,
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    let error = fixture
+        .slave
+        .handle_offer_with_envelope(&manifest, &payload, Some(&envelope), None)
+        .unwrap_err();
+    assert_eq!(error.code(), "state_distribution_key_unavailable");
+    assert!(
+        !fixture
+            .candidate_dir
+            .join("ha_distribution.pending.json")
+            .exists()
+    );
+}
+
+#[test]
+fn expired_envelope_is_rejected() {
+    let fixture = phase2_fixture("expiry");
+    let (manifest, payload, mut envelope) = phase2_offer(
+        &fixture,
+        2,
+        1,
+        "d-p2-expiry",
+        &fixture.key,
+        &fixture.identity.to_public().to_string(),
+        "e-expiry",
+    );
+    envelope.expires_unix_ms = Utc::now().timestamp_millis() - 1;
+    let mut manifest = manifest;
+    manifest.envelope_hash = Some(blake3_prefixed(&envelope.canonical_bytes().unwrap()));
+    sign_manifest(&mut manifest, &fixture.key).unwrap();
+    let error = fixture
+        .slave
+        .handle_offer_with_envelope(&manifest, &payload, Some(&envelope), None)
+        .unwrap_err();
+    assert_eq!(error.code(), "state_distribution_expired");
+}
+
+#[test]
+fn key_backup_copy_failure_never_touches_the_live_key() {
+    let fixture = phase2_fixture("backup-failure");
+    let recipient = fixture.identity.to_public().to_string();
+    let (first, payload, envelope) = phase2_offer(
+        &fixture,
+        3,
+        1,
+        "d-p2-bf-1",
+        &fixture.key,
+        &recipient,
+        "e-bf-1",
+    );
+    install_envelope(&fixture, &first, &payload, &envelope);
+    let key_path = fixture.candidate_dir.join("ha_signing.key");
+    let live_before = std::fs::read(&key_path).unwrap();
+
+    let next_key = Ed25519SigningKey::generate().unwrap();
+    let (second, payload2, envelope2) =
+        phase2_offer(&fixture, 4, 2, "d-p2-bf-2", &next_key, &recipient, "e-bf-2");
+    fixture
+        .slave
+        .handle_offer_with_envelope(&second, &payload2, Some(&envelope2), None)
+        .unwrap();
+    // A directory at the backup name makes the atomic copy's rename fail.
+    let backup = fixture
+        .candidate_dir
+        .join("ha_signing.key.distribution.bak");
+    std::fs::create_dir(&backup).unwrap();
+    let error = fixture.slave.install_pending(None).unwrap_err();
+    assert_eq!(error.code(), "state_distribution_install_failed");
+    assert_eq!(
+        std::fs::read(&key_path).unwrap(),
+        live_before,
+        "a failed key backup must never truncate or replace the live key"
+    );
+    assert!(
+        !fixture
+            .candidate_dir
+            .join("ha_signing.key.distribution.bak.tmp")
+            .exists(),
+        "a failed atomic backup must remove its partial temp file"
+    );
+    assert_eq!(
+        fixture.slave.phase(),
+        crate::distribution::InstallPhase::Idle
+    );
+}
+
+#[test]
+fn cold_restart_restores_the_key_backup_before_retrying_pending_install() {
+    let fixture = phase2_fixture("key-restart");
+    let recipient = fixture.identity.to_public().to_string();
+    let (first, payload, envelope) = phase2_offer(
+        &fixture,
+        3,
+        1,
+        "d-p2-kr-1",
+        &fixture.key,
+        &recipient,
+        "e-kr-1",
+    );
+    install_envelope(&fixture, &first, &payload, &envelope);
+    let key_path = fixture.candidate_dir.join("ha_signing.key");
+    let first_key = std::fs::read(&key_path).unwrap();
+
+    let next_key = Ed25519SigningKey::generate().unwrap();
+    let (second, payload2, envelope2) =
+        phase2_offer(&fixture, 4, 2, "d-p2-kr-2", &next_key, &recipient, "e-kr-2");
+    fixture
+        .slave
+        .handle_offer_with_envelope(&second, &payload2, Some(&envelope2), None)
+        .unwrap();
+    // Simulate a process kill after the key backup and key write but before
+    // metadata/cleanup.
+    std::fs::copy(
+        &key_path,
+        fixture
+            .candidate_dir
+            .join("ha_signing.key.distribution.bak"),
+    )
+    .unwrap();
+    std::fs::write(&key_path, next_key.pkcs8_bytes()).unwrap();
+
+    let restarted = phase2_slave(
+        fixture.candidate_dir.clone(),
+        &fixture.key,
+        Some(fixture.identity_path.clone()),
+        Vec::new(),
+        &fixture.candidate_cert,
+        &fixture.candidate_key,
+        &fixture.candidate_ca,
+    );
+    assert_eq!(
+        std::fs::read(&key_path).unwrap(),
+        first_key,
+        "startup must restore the complete key backup before re-verifying"
+    );
+    assert_eq!(
+        restarted.phase(),
+        crate::distribution::InstallPhase::Pending
+    );
+    restarted.install_pending(None).unwrap().unwrap();
+    assert_eq!(std::fs::read(&key_path).unwrap(), next_key.pkcs8_bytes());
+}
+
+#[test]
+fn successful_install_retains_timestamped_previous_backups() {
+    let fixture = phase2_fixture("retain");
+    let recipient = fixture.identity.to_public().to_string();
+    let (first, payload, envelope) = phase2_offer(
+        &fixture,
+        3,
+        1,
+        "d-p2-retain-1",
+        &fixture.key,
+        &recipient,
+        "e-retain-1",
+    );
+    install_envelope(&fixture, &first, &payload, &envelope);
+    let first_key = std::fs::read(fixture.candidate_dir.join("ha_signing.key")).unwrap();
+
+    let next_key = Ed25519SigningKey::generate().unwrap();
+    let (second, payload2, envelope2) = phase2_offer(
+        &fixture,
+        4,
+        2,
+        "d-p2-retain-2",
+        &next_key,
+        &recipient,
+        "e-retain-2",
+    );
+    install_envelope(&fixture, &second, &payload2, &envelope2);
+
+    let previous_root = fixture.candidate_dir.join("ha_distribution.previous");
+    let mut dirs = std::fs::read_dir(&previous_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    dirs.sort();
+    assert_eq!(
+        dirs.len(),
+        1,
+        "one timestamped backup per successful install"
+    );
+    let backed_up = std::fs::read(dirs[0].join("ha_signing.key.distribution.bak")).unwrap();
+    assert_eq!(
+        backed_up, first_key,
+        "the retained backup must hold the previous signing key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&dirs[0]).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(dirs[0].join("ha_signing.key.distribution.bak"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn phase2_to_phase1_same_version_downgrade_is_rejected() {
+    let fixture = phase2_fixture("downgrade");
+    let recipient = fixture.identity.to_public().to_string();
+    let (phase2, payload, envelope) = phase2_offer(
+        &fixture,
+        5,
+        2,
+        "d-p2-down",
+        &fixture.key,
+        &recipient,
+        "e-down",
+    );
+    install_envelope(&fixture, &phase2, &payload, &envelope);
+
+    let (phase1, payload1) = phase1_offer_for(&fixture, 5, 2, "d-p1-down", &fixture.key);
+    let error = fixture
+        .slave
+        .handle_offer_with_envelope(&phase1, &payload1, None, None)
+        .unwrap_err();
+    assert_eq!(error.code(), "state_distribution_forked");
+
+    // A strictly higher version is an explicit trust decision.
+    let (upgraded, payload2) = phase1_offer_for(&fixture, 6, 2, "d-p1-down-2", &fixture.key);
+    fixture
+        .slave
+        .handle_offer_with_envelope(&upgraded, &payload2, None, None)
+        .unwrap();
+    fixture.slave.install_pending(None).unwrap();
+}
+
+#[test]
+fn key_and_identity_never_appear_in_captured_logs() {
+    use age::secrecy::ExposeSecret as _;
+    use std::sync::{Mutex as StdMutex, Once, OnceLock};
+
+    #[derive(Clone)]
+    struct SharedWriter(Arc<StdMutex<Vec<u8>>>);
+    impl std::io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    static LOGS: OnceLock<Arc<StdMutex<Vec<u8>>>> = OnceLock::new();
+    static INIT: Once = Once::new();
+    let buffer = LOGS
+        .get_or_init(|| Arc::new(StdMutex::new(Vec::new())))
+        .clone();
+    INIT.call_once(|| {
+        let buffer = Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || SharedWriter(Arc::clone(&buffer)))
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+    });
+    buffer.lock().unwrap().clear();
+
+    let fixture = phase2_fixture("logs");
+    let (manifest, payload, envelope) = phase2_offer(
+        &fixture,
+        2,
+        1,
+        "d-p2-logs",
+        &fixture.key,
+        &fixture.identity.to_public().to_string(),
+        "e-logs",
+    );
+
+    fixture
+        .slave
+        .handle_offer_with_envelope(&manifest, &payload, Some(&envelope), None)
+        .unwrap();
+    fixture.slave.install_pending(None).unwrap();
+
+    // Force a key-related rejection on a second candidate.
+    let other = age::x25519::Identity::generate();
+    write_age_identity(&fixture.identity_path, &other);
+    let _ = fixture
+        .slave
+        .handle_offer_with_envelope(&manifest, &payload, Some(&envelope), None);
+
+    let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    assert!(!logs.is_empty(), "test tracing capture is not active");
+    let key_b64 = BASE64_STANDARD.encode(fixture.key.pkcs8_bytes());
+    let identity = fixture.identity.to_string().expose_secret().to_string();
+    for forbidden in [
+        key_b64.as_str(),
+        identity.as_str(),
+        "AGE-SECRET-KEY",
+        "PRIVATE KEY",
+    ] {
+        assert!(!logs.contains(forbidden), "logs leaked {forbidden}: {logs}");
+    }
+    assert!(
+        logs.contains("ha.state_distribution.key_unwrapped")
+            || logs.contains("ha.state_distribution.verified"),
+        "the expected audit event was not captured: {logs}"
+    );
 }

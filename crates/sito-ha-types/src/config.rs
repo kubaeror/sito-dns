@@ -460,23 +460,30 @@ impl PromotionConfig {
 
         if self.state_distribution == "encrypted_key" {
             if role == "master" {
-                let recipient =
-                    self.distribution_recipient
-                        .as_deref()
-                        .ok_or_else(|| HaError::Validation {
+                // A promoted candidate can be validated transiently as a
+                // master while its own node_id is still the designated
+                // candidate. It has no distinct recipient to distribute to,
+                // so the recipient is required only for a real master with a
+                // different candidate node.
+                let distinct_candidate = self.candidate_node_id.as_deref() != Some(node_id);
+                if distinct_candidate {
+                    let recipient = self.distribution_recipient.as_deref().ok_or_else(|| {
+                        HaError::Validation {
                             field: "ha.promotion.distribution_recipient".to_string(),
-                            reason: "distribution_recipient is required on a master when state_distribution = \"encrypted_key\"; provision an age/X25519 candidate recipient".to_string(),
-                        })?;
-                validate_age_recipient("ha.promotion.distribution_recipient", recipient)?;
-                if self
-                    .revoked_distribution_recipients
-                    .iter()
-                    .any(|revoked| revoked.trim() == recipient.trim())
-                {
-                    return Err(HaError::Validation {
-                        field: "ha.promotion.distribution_recipient".to_string(),
-                        reason: "the configured candidate distribution_recipient is listed as revoked; rotate the candidate key before enabling encrypted_key".to_string(),
-                    });
+                            reason: "distribution_recipient is required on a master when state_distribution = \"encrypted_key\" and candidate_node_id names a different node; provision an age/X25519 candidate recipient".to_string(),
+                        }
+                    })?;
+                    validate_age_recipient("ha.promotion.distribution_recipient", recipient)?;
+                    if self
+                        .revoked_distribution_recipients
+                        .iter()
+                        .any(|revoked| revoked.trim() == recipient.trim())
+                    {
+                        return Err(HaError::Validation {
+                            field: "ha.promotion.distribution_recipient".to_string(),
+                            reason: "the configured candidate distribution_recipient is listed as revoked; rotate the candidate key before enabling encrypted_key".to_string(),
+                        });
+                    }
                 }
             } else if role == "slave" && self.candidate {
                 let identity = self.distribution_identity_file.as_deref().ok_or_else(|| {

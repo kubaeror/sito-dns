@@ -365,12 +365,12 @@ distribution payload inside an encrypted envelope:
   signing key itself may also be rotated by a normal master-key rotation; the
   distribution manifest must carry the new public key/fingerprint and a higher
   term/version, never a same-version replacement.
-- **Rollback.** Keep the previous encrypted envelope and the previous
-  `ha_state.toml`/certificate set as a `0600` backup with a timestamp. A
-  rollback restores the backup only together with a state/term decision from
-  the witness; it never restores key material below the current published
-  baseline. The runbook documents the restore order and the
-  `sito ha distribution status` check.
+- **Rollback.** Keep the previous state, signing key and certificate set as a
+  timestamped `0600`/`0700` backup under
+  `<data_dir>/ha_distribution.previous/`. A rollback restores the backup only
+  together with a state/term decision from the witness; it never restores key
+  material below the current published baseline. The runbook documents the
+  restore order and the `GET /api/v2/ha/status` check.
 
 ### Threat model
 

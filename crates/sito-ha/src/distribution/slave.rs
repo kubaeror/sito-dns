@@ -1,6 +1,5 @@
 //! Candidate-side verification and atomic install of a public distribution.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -215,6 +214,14 @@ impl SlaveDistribution {
                 "manual distribution has no runtime",
             ));
         }
+        let revoked_recipients = config
+            .revoked_recipients
+            .iter()
+            .map(|recipient| {
+                super::envelope::normalize_recipient(recipient)
+                    .map_err(|error| DistributionError::new(error.code(), error.detail()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let runtime = Self {
             mode: config.mode,
             cluster_id: config.cluster_id,
@@ -224,7 +231,7 @@ impl SlaveDistribution {
             configured_key: config.configured_key,
             witness_ca: config.witness_ca,
             distribution_identity_file: config.distribution_identity_file,
-            revoked_recipients: config.revoked_recipients,
+            revoked_recipients,
             server_name: config.server_name,
             phase: Mutex::new(InstallPhase::Idle),
             install_lock: Mutex::new(()),
@@ -564,35 +571,23 @@ impl SlaveDistribution {
         let state_path = self.state_path();
         let metadata_path = self.metadata_path();
         let key_path = self.signing_key_path();
-        let state_backup = backup_path(&state_path);
-        let metadata_backup = backup_path(&metadata_path);
-        let key_backup = backup_path(&key_path);
-        let cert_backups = self.certificate_backups()?;
-        let had_state = state_path.exists();
-        let had_key = key_path.exists();
 
         // Take every backup before the first live write. A backup failure must
-        // not leave an already-written certificate behind.
-        let backup_result = (|| -> Result<(), DistributionError> {
-            if had_state {
-                copy_private(&state_path, &state_backup).map_err(Self::io)?;
+        // not leave an already-written certificate behind. `copy_private` is
+        // atomic, so a partial backup is never published as a restore source.
+        let mut backups = vec![
+            BackupEntry::new(state_path.clone()),
+            BackupEntry::new(metadata_path.clone()),
+            BackupEntry::new(key_path.clone()),
+        ];
+        for path in self.certificate_paths() {
+            backups.push(BackupEntry::new(path));
+        }
+        for entry in &mut backups {
+            if let Err(error) = entry.capture() {
+                rollback_backups(&backups);
+                return Err(Self::io(error));
             }
-            if metadata_path.exists() {
-                copy_private(&metadata_path, &metadata_backup).map_err(Self::io)?;
-            }
-            if had_key {
-                copy_private(&key_path, &key_backup).map_err(Self::io)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = backup_result {
-            restore_backup(&state_path, &state_backup, had_state);
-            restore_backup(&metadata_path, &metadata_backup, metadata_backup.exists());
-            restore_backup(&key_path, &key_backup, had_key);
-            for (path, backup, existed) in &cert_backups {
-                restore_backup(path, backup, *existed);
-            }
-            return Err(error);
         }
 
         let result = (|| -> Result<(), DistributionError> {
@@ -658,12 +653,7 @@ impl SlaveDistribution {
             // Restore the previous state, metadata and certificate set; a
             // partial install must never leave the candidate claiming a
             // baseline or a certificate it did not fully verify and write.
-            restore_backup(&state_path, &state_backup, had_state);
-            restore_backup(&metadata_path, &metadata_backup, metadata_backup.exists());
-            restore_backup(&key_path, &key_backup, had_key);
-            for (path, backup, existed) in &cert_backups {
-                restore_backup(path, backup, *existed);
-            }
+            rollback_backups(&backups);
             if let Err(cleanup) = std::fs::remove_file(self.pending_path())
                 && cleanup.kind() != std::io::ErrorKind::NotFound
             {
@@ -672,12 +662,7 @@ impl SlaveDistribution {
             return Err(error);
         }
 
-        cleanup_backup(&state_backup);
-        cleanup_backup(&metadata_backup);
-        cleanup_backup(&key_backup);
-        for (_, backup, _) in &cert_backups {
-            cleanup_backup(backup);
-        }
+        self.retain_previous_backups(&backups);
         if let Err(cleanup) = std::fs::remove_file(self.pending_path())
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
@@ -913,6 +898,8 @@ impl SlaveDistribution {
             || envelope.node_id != manifest.node_id
             || envelope.term != manifest.term
             || envelope.version != manifest.version
+            || !fingerprints_equal(&envelope.bundle_hash, &manifest.bundle_hash)
+                .map_err(Self::binding)?
         {
             return Err(DistributionError::new(
                 "state_distribution_envelope_binding_mismatch",
@@ -1352,6 +1339,17 @@ impl SlaveDistribution {
                 ),
             ));
         }
+        if manifest.phase == sito_ha_types::distribution::DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS
+            && metadata.phase == sito_ha_types::distribution::DISTRIBUTION_PHASE_ENCRYPTED_KEY
+        {
+            return Err(DistributionError::new(
+                "state_distribution_forked",
+                format!(
+                    "same term/version ({}, {}) downgrades from an encrypted key to public artifacts: a trust change requires a strictly higher term/version",
+                    manifest.term, manifest.version
+                ),
+            ));
+        }
         let pairs = [
             ("state hash", &metadata.state_hash, &manifest.state_hash),
             (
@@ -1464,30 +1462,64 @@ impl SlaveDistribution {
         Ok(())
     }
 
-    fn certificate_backups(&self) -> Result<Vec<(PathBuf, PathBuf, bool)>, DistributionError> {
-        let paths = vec![
+    fn certificate_paths(&self) -> Vec<PathBuf> {
+        vec![
             self.cert_dir().join("master_leaf.pem"),
             self.cert_dir().join("ca.pem"),
             self.cert_dir().join("witness-ca.pem"),
             self.cert_dir().join("pinned-slave-fingerprints.json"),
-        ];
-        let mut backups = Vec::with_capacity(paths.len());
-        for path in paths {
-            if !path.exists() {
-                let backup = backup_path(&path);
-                backups.push((path, backup, false));
-                continue;
-            }
-            let backup = backup_path(&path);
-            if let Err(error) = copy_private(&path, &backup) {
-                for (_, created, _) in &backups {
-                    cleanup_backup(created);
-                }
-                return Err(Self::io(error));
-            }
-            backups.push((path, backup, true));
+        ]
+    }
+
+    fn previous_dir(&self) -> PathBuf {
+        self.data_dir.join("ha_distribution.previous")
+    }
+
+    /// Retains complete post-success backups under a timestamped `0700`
+    /// directory. The live files are already installed; the previous state, key
+    /// and certificate set stay available for the documented operator rollback.
+    fn retain_previous_backups(&self, backups: &[BackupEntry]) {
+        if !backups.iter().any(|backup| backup.created) {
+            return;
         }
-        Ok(backups)
+        let dir =
+            self.previous_dir()
+                .join(format!("{}-{:08x}", now_unix_ms(), rand::random::<u32>()));
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %error,
+                "Failed to create the timestamped distribution backup directory; complete backups were left in place"
+            );
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(error) =
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!(
+                    path = %dir.display(),
+                    error = %error,
+                    "Failed to restrict the distribution backup directory to 0700"
+                );
+            }
+        }
+        for backup in backups.iter().filter(|backup| backup.created) {
+            let Some(name) = backup.backup.file_name() else {
+                continue;
+            };
+            let target = dir.join(name);
+            if let Err(error) = std::fs::rename(&backup.backup, &target) {
+                tracing::warn!(
+                    from = %backup.backup.display(),
+                    to = %target.display(),
+                    error = %error,
+                    "Failed to move a complete backup into the timestamped distribution backup directory"
+                );
+            }
+        }
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -1504,24 +1536,66 @@ struct Verified {
     unwrapped: Option<UnwrappedSigningKey>,
 }
 
-fn restore_backup(path: &Path, backup: &Path, existed: bool) {
-    if existed && backup.exists() {
-        if let Err(error) = std::fs::rename(backup, path) {
-            tracing::warn!(path = %path.display(), error = %error, "Failed to restore a distribution backup");
+/// One live artifact and its complete, atomically created backup.
+struct BackupEntry {
+    path: PathBuf,
+    backup: PathBuf,
+    existed: bool,
+    created: bool,
+}
+
+impl BackupEntry {
+    fn new(path: PathBuf) -> Self {
+        let existed = path.exists();
+        let backup = backup_path(&path);
+        Self {
+            path,
+            backup,
+            existed,
+            created: false,
         }
-    } else if !existed
-        && let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = %error, "Failed to remove a partial distribution file");
+    }
+
+    /// Copies the live file to its backup atomically. A failure never exposes a
+    /// partial `.bak` as a restore source.
+    fn capture(&mut self) -> std::io::Result<()> {
+        if !self.existed {
+            return Ok(());
+        }
+        copy_private(&self.path, &self.backup)?;
+        self.created = true;
+        Ok(())
+    }
+
+    /// Restores a completed backup, or removes a newly written file that had no
+    /// previous version. A live file whose backup failed is left untouched.
+    fn restore(&self) {
+        if self.created {
+            if self.backup.exists()
+                && let Err(error) = std::fs::rename(&self.backup, &self.path)
+            {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "Failed to restore a distribution backup"
+                );
+            }
+        } else if !self.existed
+            && let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %error,
+                "Failed to remove a partial distribution file"
+            );
+        }
     }
 }
 
-fn cleanup_backup(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), error = %error, "Failed to remove a distribution backup");
+fn rollback_backups(backups: &[BackupEntry]) {
+    for entry in backups {
+        entry.restore();
     }
 }
 
@@ -1545,19 +1619,35 @@ fn write_signing_key_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         use std::os::unix::fs::PermissionsExt as _;
+        // Reject a symlink and tighten an existing file *before* truncating or
+        // writing: the key is never observable with wider permissions.
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to write the signing key through a symlink",
+                ));
+            }
+            if metadata.is_file() {
+                let mut permissions = metadata.permissions();
+                if permissions.mode() & 0o777 != 0o600 {
+                    permissions.set_mode(0o600);
+                    std::fs::set_permissions(path, permissions)?;
+                }
+            }
+        }
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        // `mode` only applies to a newly created file; an existing key that was
-        // wider must be tightened before it is used.
-        let mut permissions = std::fs::metadata(path)?.permissions();
+        let mut permissions = file.metadata()?.permissions();
         permissions.set_mode(0o600);
-        std::fs::set_permissions(path, permissions)?;
+        file.set_permissions(permissions)?;
     }
     #[cfg(not(unix))]
     {
@@ -1566,30 +1656,48 @@ fn write_signing_key_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copies `from` to `to` through a same-directory `0600` temporary and an
+/// atomic rename. A partial copy never becomes a restore source and a failed
+/// copy never truncates an existing complete backup.
 fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
     let bytes = std::fs::read(from)?;
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(to)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+    let tmp = sibling_temp_path(to);
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, to)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    #[cfg(not(unix))]
-    {
-        let mut file = std::fs::File::create(to)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    Ok(())
+    write_result
+}
+
+fn sibling_temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
 }
 
 fn fingerprints_equal(left: &str, right: &str) -> Result<bool, crate::error::HaError> {
