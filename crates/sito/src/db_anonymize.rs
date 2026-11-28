@@ -102,7 +102,7 @@ async fn run_anonymize_dry_run(db_path: &Path) -> Result<DbAnonymizeOutcome, any
          and client_name is set to NULL. stats_hourly rollups are not touched."
     );
     println!(
-        "Dry run: the live database, its WAL/SHM sidecars and stats-salt were not created or modified."
+        "Dry run: the live database, its WAL/SHM sidecars, stats-salt and querylog_cursor.key were not created or modified."
     );
 
     let db_size_bytes = std::fs::metadata(db_path).map_or(0, |m| m.len());

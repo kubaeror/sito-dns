@@ -515,6 +515,116 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 
+    /// R-20: the API reports a tampered cursor and the retired unkeyed v1
+    /// format as `400 Problem Details`, never as an accepted position.
+    #[tokio::test]
+    async fn test_querylog_rejects_tampered_and_legacy_cursor() {
+        use crate::auth::token::Role;
+        use crate::auth::{AuthUser, MaybeConnectInfo, RequireViewer};
+        use base64::Engine as _;
+        use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+
+        let temp_dir = crate::test_support::temp_dir("sito_querylog_tamper");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let entries: Vec<_> = (0..2)
+            .map(|i| {
+                sito_stats::QueryLogEntry::new(
+                    now + i,
+                    "192.0.2.61",
+                    None,
+                    format!("tamper-{i}.example"),
+                    1,
+                    Some(0),
+                    "allowed",
+                    "udp",
+                )
+            })
+            .collect();
+        ctx.stats_db.insert_batch(&entries).await.unwrap();
+
+        let viewer = || {
+            RequireViewer(AuthUser {
+                username: "viewer".to_string(),
+                role: Role::Viewer,
+                token_id: None,
+                owner: None,
+            })
+        };
+        let peer = std::net::SocketAddr::from(([198, 51, 100, 252], 12_345));
+
+        let first = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("first page");
+        let cursor = first.0.next_cursor.expect("another page exists");
+
+        let assert_400 = |error: QueryLogHandlerError, needle: &'static str| async move {
+            let response = error.into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains(needle),
+                "the 400 should mention '{needle}': {body}"
+            );
+        };
+
+        // Flip a MAC-covered position byte without re-signing.
+        let mut raw = BASE64_URL_SAFE_NO_PAD.decode(&cursor).unwrap();
+        raw[1] ^= 0x01;
+        let tampered = BASE64_URL_SAFE_NO_PAD.encode(raw);
+        let Err(error) = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(1),
+                cursor: Some(tampered),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("a tampered cursor must be rejected");
+        };
+        assert_400(error, "signature").await;
+
+        // A well-formed unkeyed v1 cursor must not be accepted either.
+        let mut legacy = [0u8; 25];
+        legacy[0] = 1;
+        let legacy = BASE64_URL_SAFE_NO_PAD.encode(legacy);
+        let Err(error) = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(1),
+                cursor: Some(legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("a v1 cursor must be rejected");
+        };
+        assert_400(error, "version 1").await;
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
     #[tokio::test]
     async fn test_querylog_default_limit_is_fifty() {
         assert_eq!(DEFAULT_QUERYLOG_LIMIT, 50);

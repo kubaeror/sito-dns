@@ -2684,6 +2684,145 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 
+    /// R-20: the cursor HMAC key is created 0600, persists across restarts and
+    /// keeps legitimate cursors valid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cursor_key_persists_and_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito-stats-cursor-key-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+        let key_path = temp_dir.join("querylog_cursor.key");
+
+        let cursor = {
+            let db = StatsDb::open(&db_path).await.unwrap();
+            db.insert_batch(&[
+                retention_entry(1_700_000_000_000, "a.example", "allowed", None),
+                retention_entry(1_700_000_001_000, "b.example", "allowed", None),
+            ])
+            .await
+            .unwrap();
+            db.query_logs(&QueryLogFilter {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .next_cursor
+            .expect("two rows and limit=1 produce a cursor")
+        };
+
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "cursor key must be created 0600");
+        assert_eq!(std::fs::metadata(&key_path).unwrap().len(), 32);
+
+        // A reopened database loads the same key, so the cursor still verifies.
+        let db = StatsDb::open(&db_path).await.unwrap();
+        let page = db
+            .query_logs(&QueryLogFilter {
+                limit: Some(1),
+                cursor: Some(cursor),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1, "persisted key accepts the cursor");
+
+        // A loose mode on an existing key is repaired on open.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        db.repair_permissions().unwrap();
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "loose cursor-key mode must be repaired");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-20: a corrupt or wrong-length cursor key fails closed instead of being
+    /// silently regenerated.
+    #[tokio::test]
+    async fn test_corrupt_cursor_key_fails_closed() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-cursor-corrupt-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+        let key_path = temp_dir.join("querylog_cursor.key");
+
+        drop(StatsDb::open(&db_path).await.unwrap());
+        std::fs::write(&key_path, [0u8; 31]).unwrap();
+
+        let err = StatsDb::open(&db_path)
+            .await
+            .err()
+            .expect("short key rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("query-log cursor key") && message.contains("32 bytes"),
+            "error must name the key and expected length: {message}"
+        );
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().len(),
+            31,
+            "a corrupt key must not be silently regenerated"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-20: replacing the key is a rotation; old cursors fail closed and the
+    /// client restarts from the first page.
+    #[tokio::test]
+    async fn test_cursor_key_rotation_invalidates_cursors() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-cursor-rotate-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+        let key_path = temp_dir.join("querylog_cursor.key");
+        let filter = QueryLogFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+
+        let cursor = {
+            let db = StatsDb::open(&db_path).await.unwrap();
+            db.insert_batch(&[
+                retention_entry(1_700_000_000_000, "a.example", "allowed", None),
+                retention_entry(1_700_000_001_000, "b.example", "allowed", None),
+            ])
+            .await
+            .unwrap();
+            db.query_logs(&filter)
+                .await
+                .unwrap()
+                .next_cursor
+                .expect("cursor")
+        };
+
+        std::fs::write(&key_path, [0xAAu8; 32]).unwrap();
+        let db = StatsDb::open(&db_path).await.unwrap();
+        let err = db
+            .query_logs(&QueryLogFilter {
+                cursor: Some(cursor),
+                ..filter
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StatsError::InvalidCursor(ref m) if m.contains("signature")),
+            "a rotated key must reject the old cursor: {err}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// P1-19: default clear vacuums a large deletion and keeps
     /// `secure_delete=ON`.
     #[tokio::test]

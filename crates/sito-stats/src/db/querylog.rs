@@ -155,7 +155,7 @@ impl StatsDb {
         let cursor = filter
             .cursor
             .as_deref()
-            .map(|raw| cursor::decode_cursor(filter, raw))
+            .map(|raw| cursor::decode_cursor(&self.cursor_key, filter, raw))
             .transpose()?;
 
         let mut builder = query_log_page_builder(filter, cursor, fetch_limit);
@@ -203,7 +203,7 @@ impl StatsDb {
             items.last().and_then(|entry| {
                 entry
                     .id
-                    .map(|id| cursor::encode_cursor(filter, entry.ts, id))
+                    .map(|id| cursor::encode_cursor(&self.cursor_key, filter, entry.ts, id))
             })
         } else {
             None

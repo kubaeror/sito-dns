@@ -588,6 +588,7 @@ async fn cli_db_migrate_restores_ownership_of_created_files() {
         db_path.clone(),
         backup_path(&db_path, 1),
         dir.join("stats-salt"),
+        dir.join("querylog_cursor.key"),
     ];
     candidates.push(dir.join("stats.db-wal"));
     candidates.push(dir.join("stats.db-shm"));

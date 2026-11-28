@@ -330,9 +330,12 @@ async fn cli_db_anonymize_dry_run_reports_without_writing() {
         ],
     )
     .await;
-    // `--dry-run` must never recreate a missing salt on the live path.
+    // `--dry-run` must never recreate a missing salt or cursor key on the live
+    // path.
     let salt = dir.join("stats-salt");
     std::fs::remove_file(&salt).unwrap();
+    let cursor_key = dir.join("querylog_cursor.key");
+    std::fs::remove_file(&cursor_key).unwrap();
     let before = std::fs::read(&db_path).unwrap();
 
     let output = anonymize(&config_path, &["--all", "--dry-run"]);
@@ -361,6 +364,10 @@ async fn cli_db_anonymize_dry_run_reports_without_writing() {
         "dry run must not touch the database bytes"
     );
     assert!(!salt.exists(), "dry run must not create stats-salt");
+    assert!(
+        !cursor_key.exists(),
+        "dry run must not create querylog_cursor.key"
+    );
     assert_no_sidecars_or_staging(&dir);
 
     // The real run then applies exactly the rows the dry run counted.
