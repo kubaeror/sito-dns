@@ -2535,6 +2535,226 @@ async fn test_ui_probe_requires_operator() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+/// Renders the four shared-policy pages for the read-only HA UI checks.
+async fn render_ha_pages(ctx: &ServerContext, headers: &HeaderMap) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "filtering",
+            response_body(filtering_page(State(ctx.clone()), headers.clone()).await).await,
+        ),
+        (
+            "clients",
+            response_body(
+                clients_page(
+                    State(ctx.clone()),
+                    headers.clone(),
+                    Query(ClientsPageQuery::default()),
+                )
+                .await,
+            )
+            .await,
+        ),
+        (
+            "rewrites",
+            response_body(rewrites_page(State(ctx.clone()), headers.clone()).await).await,
+        ),
+        (
+            "upstreams",
+            response_body(upstreams_page(State(ctx.clone()), headers.clone()).await).await,
+        ),
+    ]
+}
+
+fn assert_pages_contain(pages: &[(&str, String)], needle: &str, context: &str) {
+    for (name, html) in pages {
+        assert!(
+            html.contains(needle),
+            "{context}: {name} page missing {needle}"
+        );
+    }
+}
+
+fn assert_pages_exclude(pages: &[(&str, String)], needle: &str, context: &str) {
+    for (name, html) in pages {
+        assert!(
+            !html.contains(needle),
+            "{context}: {name} page unexpectedly contains {needle}"
+        );
+    }
+}
+
+/// R-6: filtering/clients/rewrites/upstreams render read-only on a replica
+/// slave with the master explanation and no mutation form (or its CSRF token),
+/// while a master and a promoted effective master keep their editable controls.
+#[tokio::test]
+async fn test_shared_pages_are_read_only_on_a_replica_slave() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("sito_ui_slave_pages_{}", rand::random::<u64>()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let ctx = mock_context(&temp_dir).await;
+
+    let login_res = ctx.auth_mgr.login("admin", "adminadmin", "127.0.0.1").await;
+    let crate::auth::LoginResult::Success(session) = login_res else {
+        panic!("admin login failed");
+    };
+    let headers = session_headers(&session);
+
+    // Master: no read-only notice and the mutation forms stay available.
+    let master_pages = render_ha_pages(&ctx, &headers).await;
+    assert_pages_exclude(&master_pages, "Managed by the master", "master");
+    let master_context = [
+        ("filtering", "action=\"/ui/filtering/update-all\""),
+        ("clients", "action=\"/ui/clients/add\""),
+        ("rewrites", "action=\"/ui/rewrites/add\""),
+        ("upstreams", "action=\"/ui/upstreams/add\""),
+    ];
+    for ((name, html), (_, needle)) in master_pages.iter().zip(master_context.iter()) {
+        assert!(
+            html.contains(*needle),
+            "master {name} page must keep its mutation form: {needle}"
+        );
+    }
+
+    let mut config = (*ctx.config.load_full()).clone();
+    config.server.role = "slave".to_string();
+    config.ha = Some(
+        toml::from_str("master_url = \"https://master.sito.lan:3000\"").expect("valid ha table"),
+    );
+    // Seed one row on each page so the read-only row controls are exercised.
+    config.filtering.lists.push(FilterListConfig {
+        name: "ads".to_string(),
+        url: "https://lists.example/ads.txt".to_string(),
+        enabled: true,
+        refresh_hours: None,
+    });
+    config.clients = Some(
+        toml::from_str::<toml::Value>(
+            "[[entries]]\nname = \"Work PC\"\nids = [\"192.168.1.100\"]\ngroup = \"default\"\n",
+        )
+        .expect("valid clients table"),
+    );
+    config.rewrites = Some(
+        toml::Value::try_from(sito_rewrites::RewritesConfig {
+            entries: vec![sito_rewrites::RewriteEntryConfig {
+                domain: "nas.lan".to_string(),
+                r#type: "A".to_string(),
+                answer: "192.168.1.50".to_string(),
+                exception_clients: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .expect("serializable rewrites"),
+    );
+    config.upstream.servers.push("1.1.1.1:53".to_string());
+    config
+        .upstream
+        .per_domain
+        .push(sito_core::config::PerDomainUpstream {
+            domains: vec!["lan".to_string()],
+            servers: vec!["192.168.1.1:53".to_string()],
+            weights: Vec::new(),
+        });
+    ctx.config.store(Arc::new(config));
+
+    let slave_pages = render_ha_pages(&ctx, &headers).await;
+    assert_pages_contain(&slave_pages, "Managed by the master", "slave");
+    assert_pages_contain(&slave_pages, "https://master.sito.lan:3000", "slave");
+    assert_pages_contain(&slave_pages, "Read-only", "slave");
+    for (name, html) in &slave_pages {
+        assert_eq!(
+            html.matches("name=\"csrf_token\"").count(),
+            1,
+            "{name} page must not render mutation-form CSRF tokens on a replica"
+        );
+    }
+
+    let slave_context = [
+        ("filtering", "/ui/filtering/update-all"),
+        ("filtering", "action=\"/ui/filtering/add\""),
+        ("filtering", "/ui/filtering/add-catalog"),
+        ("filtering", "/ui/filtering/custom-rules"),
+        ("clients", "/ui/clients/add"),
+        ("clients", "/ui/clients/delete"),
+        ("clients", "/ui/clients/group-services"),
+        ("rewrites", "/ui/rewrites/add"),
+        ("rewrites", "/ui/rewrites/delete"),
+        ("upstreams", "/ui/upstreams/add"),
+        ("upstreams", "/ui/upstreams/weight"),
+        ("upstreams", "/ui/upstreams/per-domain/add"),
+    ];
+    for (name, needle) in slave_context {
+        let html = &slave_pages
+            .iter()
+            .find(|(page, _)| *page == name)
+            .expect("page rendered")
+            .1;
+        assert!(
+            !html.contains(needle),
+            "replica {name} page must not expose {needle}"
+        );
+    }
+
+    // Row-level controls are replaced by truthful read-only data, not hidden
+    // behind the middleware 409.
+    let page = |name: &str| {
+        slave_pages
+            .iter()
+            .find(|(page, _)| *page == name)
+            .expect("page rendered")
+            .1
+            .as_str()
+    };
+    assert!(
+        page("filtering").contains("ads")
+            && page("filtering").contains("Enabled")
+            && !page("filtering").contains("/ui/filtering/toggle/ads")
+            && !page("filtering").contains("/ui/filtering/delete/ads")
+    );
+    assert!(page("clients").contains("Work PC") && !page("clients").contains("/ui/clients/delete"));
+    assert!(
+        page("rewrites").contains("nas.lan") && !page("rewrites").contains("/ui/rewrites/delete")
+    );
+    assert!(
+        page("upstreams").contains("1.1.1.1:53")
+            && page("upstreams").contains("192.168.1.1:53")
+            && !page("upstreams").contains("/ui/upstreams/weight")
+    );
+
+    // A Viewer stays read-only on a replica as well.
+    ctx.auth_mgr
+        .create_user("view_user", "ViewerPass1", Role::Viewer)
+        .await;
+    let LoginResult::Success(viewer_session) = ctx
+        .auth_mgr
+        .login("view_user", "ViewerPass1", "127.0.0.1")
+        .await
+    else {
+        panic!("viewer login failed");
+    };
+    let viewer_pages = render_ha_pages(&ctx, &session_headers(&viewer_session)).await;
+    assert_pages_contain(&viewer_pages, "Managed by the master", "slave viewer");
+    for (name, html) in &viewer_pages {
+        assert_eq!(
+            html.matches("name=\"csrf_token\"").count(),
+            1,
+            "{name} viewer page must not render mutation-form CSRF tokens"
+        );
+    }
+
+    // A promoted effective master is writable again even with role = "slave".
+    ctx.ha_write_gate.mark_effective_master();
+    let promoted_pages = render_ha_pages(&ctx, &headers).await;
+    assert_pages_exclude(&promoted_pages, "Managed by the master", "effective master");
+    for ((name, html), (_, needle)) in promoted_pages.iter().zip(master_context.iter()) {
+        assert!(
+            html.contains(*needle),
+            "effective master {name} page must restore its mutation form: {needle}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 fn session_headers(session: &crate::auth::session::Session) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(COOKIE, session.to_cookie_header().parse().unwrap());

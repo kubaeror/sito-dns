@@ -12,6 +12,7 @@ pub async fn rewrites_page(State(ctx): State<ServerContext>, headers: HeaderMap)
         return Redirect::to("/login").into_response();
     };
     let csrf = get_csrf_token(&ctx, &headers);
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let store = crate::handlers::rewrites::load_rewrite_store(&ctx);
     let rewrites: Vec<RewriteViewItem> = store
@@ -33,6 +34,8 @@ pub async fn rewrites_page(State(ctx): State<ServerContext>, headers: HeaderMap)
         user_role: &user.role.to_string(),
         active_tab: "rewrites",
         version: env!("CARGO_PKG_VERSION"),
+        ha_replica,
+        ha_master_url,
         rewrites,
     })
     .into_response()

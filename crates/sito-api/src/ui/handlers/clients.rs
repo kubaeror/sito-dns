@@ -19,6 +19,7 @@ pub async fn clients_page(
         return Redirect::to("/login").into_response();
     };
     let csrf = get_csrf_token(&ctx, &headers);
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let clients_cfg = load_clients_config(&ctx);
     // Blocked-service picker data. A corrupt embedded catalog or registry is
@@ -72,6 +73,8 @@ pub async fn clients_page(
         user_role: &user.role.to_string(),
         active_tab: "clients",
         version: env!("CARGO_PKG_VERSION"),
+        ha_replica,
+        ha_master_url,
         clients,
         discovered,
         discovered_total,

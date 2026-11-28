@@ -1060,10 +1060,12 @@ written by an older build (whose projection included logging) may be seen as
 drifted **once** after the upgrade and force a full apply; this is safe and
 self-heals on the next push/restart.
 
-The Settings and System UI pages render shared controls read-only on a replica
-with a “Managed by the master” explanation and the configured master URL; the
-filtering, clients, rewrites and upstreams pages still rely on the middleware
-409 (UI row-level residual, tracked in the 2.0 claim matrix).
+The Settings, System, filtering, clients, rewrites and upstreams UI pages
+render shared controls read-only on a replica with a “Managed by the master”
+explanation and the configured master URL. Their mutation forms (add, edit,
+delete, apply and refresh) are hidden rather than left to fail with the
+middleware 409; the 409 and the handlers' RBAC/CSRF checks remain defense in
+depth. Read-only data and status stay visible.
 
 ---
 

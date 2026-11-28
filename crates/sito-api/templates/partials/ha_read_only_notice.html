@@ -1,0 +1,7 @@
+{% if ha_replica %}
+<div class="ha-readonly-notice" style="margin-bottom: 20px; padding: 12px 16px; background: rgba(245, 158, 11, 0.1); border-left: 4px solid var(--warning, #f59e0b); border-radius: 4px; font-size: 0.875rem;">
+  <strong>Managed by the master.</strong> This node is an HA replica slave, so this page is
+  read-only here and its configuration is pushed by replication.
+  {% if !ha_master_url.is_empty() %}Edit it on the master at <span class="mono">{{ ha_master_url }}</span> and let replication push the change to this node.{% else %}Edit it on the master and let replication push the change to this node.{% endif %}
+</div>
+{% endif %}
