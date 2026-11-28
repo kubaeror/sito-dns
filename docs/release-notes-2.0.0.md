@@ -41,8 +41,8 @@ remains **1.9.5** until that tag is published.
 - HA pushes merge the live node-local configuration under the shared apply lock,
   so a concurrent node-local edit is never silently overwritten; the slave
   DNS/ACL gate is covered by a real `DnsListenerManager`/UDP-socket test
-  (unprovisioned and invalid-ACL states stay closed, first watermark opens it,
-  restart restores it).
+  (unprovisioned/invalid-ACL states bind no listener and stay closed on an
+  unbound port; the first watermark opens the gate; restart restores it).
 - Opt-in HA automatic promotion (ADR-0010, default `false`): witness lease,
   pre-publish quiesce, hello-only reconciliation, durable self-fencing,
   `promotion` status, bounded-label metrics/audit events and the local
@@ -195,7 +195,7 @@ The frozen-tree hand-off is recorded in
 | E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** — local Gate 11 lane is green; the hosted run is required on the final commit (H10) |
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** — produced only by the tagged `docker-build-push` job (H10) |
 | OpenAPI snapshot | Committed `docs/openapi.json` reports `info.version = 2.0.0` and matches the router; `SITO_UPDATE_OPENAPI=1 cargo test -p sito-api --features ha test_export_openapi_json` produced the version update and a normal rerun produced no diff |
-| Docs truth checks | Internal link check, config reference (188 keys), 12 BC IDs, 821 test-matrix names and the catalog check pass |
+| Docs truth checks | Internal link check, config reference (188 keys), 12 BC IDs, 823 test-matrix names and the catalog check pass |
 
 A crash or timeout in H2, a red H10 release workflow, a missing E4/E5 hosted
 run or image signature/live smoke, or any stale claim above is a release

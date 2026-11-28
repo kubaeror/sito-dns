@@ -22,7 +22,7 @@ point-in-time audits remain historical and are not rewritten.
 |---|---|
 | Open P0 | **None.** P0-1 (ACME bootstrap) and P0-2 (DNSSEC delegation denial) remain closed and have named regression tests. |
 | Open P1 | **R-1 DNAME only.** It is fail-closed in `validate`/`strict` mode and is accepted for 2.0.0 as an availability/compatibility limitation (§4). P1-2 through P1-27 remain closed and mapped to named tests. |
-| Test matrix integrity | Every backticked test/script name in `docs/audit6-test-matrix.md` resolves (`python3 scripts/check_test_matrix.py`, **821** unique tokens on this tree). |
+| Test matrix integrity | Every backticked test/script name in `docs/audit6-test-matrix.md` resolves (`python3 scripts/check_test_matrix.py`, **823** unique tokens on this tree). |
 | API surface | `/api/v2` is the only mounted administrative API; `/api/v1` is `404` with no alias, redirect or facade. Auth/RBAC, CSRF, re-auth, account rate limits, cursor binding and WebSocket credentials reviewed. |
 | DNS client ACL | ADR-0011 deny-by-default for fresh wizard installs that keep the checked default, compatibility `allow` for upgrades/headless/opt-out, typed default, HA capability and provisioning gate, bundle sanitization, hot reload and data-plane ordering reviewed. |
 | Client identity | `clients.trust_arp` is default false and MAC-only; identity is registry/provenance based; ARP snapshot changes invalidate positive and negative caches. |
@@ -39,7 +39,7 @@ validate/strict path fails closed; the other P1 findings remain closed.
 Every P0 (`P0-1`..`P0-2`) and P1 (`P1-1`..`P1-27`) row in
 [`docs/audit6-test-matrix.md`](audit6-test-matrix.md) maps to at least one
 backticked named test or script. `python3 scripts/check_test_matrix.py`
-resolves all 821 unique backticked tokens against this tree.
+resolves all 823 unique backticked tokens against this tree.
 
 ## 2. Method and evidence
 
@@ -165,7 +165,8 @@ headless installs or hand-written configuration; those keep `allow` until the
 operator opts in. `dns.bind` still defaults to wildcard, so a host firewall
 and/or a non-wildcard bind remains defense in depth. The HA DNS gate is
 exercised over a real `DnsListenerManager` and UDP socket: an
-ACL-unprovisioned/setup-pending slave answers nothing, the first durable
+ACL-unprovisioned/setup-pending slave binds no listener, so an unbound-port UDP
+query gets no answer (the fail-closed observation); the first durable
 watermark opens the gate and a local rewrite answers, a restart restores the
 gate from the watermark, and a rejected invalid ACL bundle keeps it closed
 (`test_r16_ha_dns_gate_over_real_listener_socket`,
@@ -416,6 +417,7 @@ state or publishes a bundle.
 `lease_admin_term_only_raises_the_term_on_an_equal_version_and_hash`,
 `test_fresh_slave_is_acl_unprovisioned_until_first_bundle`,
 `test_ha_push_merge_holds_apply_lock_and_preserves_concurrent_local_edit`,
+`test_ha_push_does_not_use_a_snapshot_read_before_apply_lock`,
 `test_mixed_version_acl_capability_is_required_only_for_deny`.
 Focused reruns: `corrupt_v1_and_foreign_state_fail_closed`,
 `test_state_persists_and_restores_across_restart`,
@@ -968,8 +970,8 @@ Focused H4/H5 reruns:
 | `cargo test -p sito-stats --all-features --lib test_anonymize_query_log_chunk_boundary_and_resume` | 1 passed |
 | `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` (expected `advisory-not-detected` warning for basic-toml) |
 | `python3 scripts/generate-catalog.py --check` | `catalog check passed` |
-| `python3 scripts/check_test_matrix.py` | 821 unique named tests/checks resolve |
-| `python3 scripts/check_markdown_links.py` | Internal Markdown links OK (82 files) |
+| `python3 scripts/check_test_matrix.py` | 823 unique named tests/checks resolve |
+| `python3 scripts/check_markdown_links.py` | Internal Markdown links OK (84 files) |
 | `python3 scripts/check_migration_guide.py` | 12 breaking-change IDs each map to a migration step and affected doc/test |
 | `git diff --check` | Pass |
 
@@ -992,7 +994,7 @@ Focused H4/H5 reruns:
 | R-13 | macOS `pktinfo`/`getifaddrs` paths are compile-gated but not CI-covered | Platform coverage | Accepted; owner platform maintainer; Linux is the tested platform |
 | R-14 | Config/`users.toml` temp files are created `0600` at open (`OpenOptionsExt::mode`) with `create_new`; existing wider temp files are refused, and an owner-bit umask is repaired before content is written | Local-only low | **Closed for 2.0.0**; `test_config_temp_file_is_0600_from_creation`, `test_config_temp_mode_repairs_owner_bit_umask`, `test_config_write_path_final_file_is_0600`, `test_users_temp_file_is_0600_from_creation`, `test_secret_file_write_path_is_0600_under_permissive_umask`, `test_existing_wider_temp_file_is_never_written` |
 | R-15 | The promotion witness is a single point of availability and a trusted safety authority; its compromise can break the single-writer guarantee | HA availability/trust | Accepted; owner HA maintainer; run on a separate hardened host and back up `lease.json`; review by 2027-01-31 |
-| R-16 | The slave DNS/ACL gate was tested through the startup seam, not a full socket-level listener integration test | Test depth | **Closed for 2.0.0**; `test_r16_ha_dns_gate_over_real_listener_socket` drives the real `DnsListenerManager` over a UDP socket (unprovisioned/setup-pending answers nothing, first watermark opens the gate and a local rewrite answers, restart-from-watermark reopens it) and `test_r16_invalid_acl_bundle_keeps_dns_gate_closed` proves a rejected invalid ACL bundle keeps the gate closed |
+| R-16 | The slave DNS/ACL gate was tested through the startup seam, not a full socket-level listener integration test | Test depth | **Closed for 2.0.0**; `test_r16_ha_dns_gate_over_real_listener_socket` drives the real `DnsListenerManager` over a UDP socket: an unprovisioned/setup-pending slave binds no listener and an unbound-port UDP query gets no answer (fail-closed), the first durable watermark opens the gate and a local rewrite answers, and restart-from-watermark reopens it. `test_r16_invalid_acl_bundle_keeps_dns_gate_closed` proves a rejected invalid ACL bundle writes no watermark and keeps the gate closed, with a valid-bundle positive control that opens it. |
 | R-17 | `trust_arp` MAC identity can be spoofed by an on-link attacker | Network identity | Accepted; default off; owner security reviewer; use secrets/segmentation where identity matters |
 | R-18 | `WitnessCert` and `GeneratedCerts` use manual redacted `Debug` impls (paths/fingerprints/SANs; every key PEM `<redacted>`), so no formatting path can print a private key | Latent secret exposure | **Closed for 2.0.0**; `test_witness_cert_debug_redacts_private_key` |
 | R-19 | The 1M-row/90-day capacity/soak tests are `#[ignore]`/gated, not default CI | Capacity evidence | Accepted (gated by design); owner stats maintainer. Evidence re-run on the final integrated tree at `84eb87a` on 2026-11-28: `4 passed; 0 failed`; exact samples and command in [release verification § Capacity evidence](release-verification.md#capacity-evidence-b6). The default `stats.watermark_skip` remains `false`; the dense flag-on run is a no-regression check, not a speedup |

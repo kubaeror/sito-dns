@@ -37,7 +37,7 @@ Current contracts:
   automatic promotion, fencing and key rotation.
 * [`docs/audit6-test-matrix.md`](audit6-test-matrix.md) — named regression tests
   for the P0/P1 safety findings, mechanically checked by
-  `scripts/check_test_matrix.py` (821 tokens at this review).
+  `scripts/check_test_matrix.py` (823 tokens at this review).
 * [`docs/phase3-security-review.md`](phase3-security-review.md) — the 2.0.0
   stream review, unsafe/FFI inventory, suppression review and residual
   register.
@@ -207,9 +207,10 @@ on `119e98b`, attempt 1) are green as recorded in the release checklist.
   promotion-enabled HA cluster reports `acl_capability_missing` while a
   connected peer does not advertise `client_acl`; the cluster must upgrade
   peers before enabling deny. The HA DNS gate is exercised over a real
-  `DnsListenerManager` and UDP socket (unprovisioned/setup-pending answers
-  nothing, the first durable watermark opens it, a restart restores it from the
-  watermark, and a rejected invalid ACL bundle keeps it closed:
+  `DnsListenerManager` and UDP socket (an unprovisioned/setup-pending slave
+  binds no listener, so an unbound-port query gets no answer; the first durable
+  watermark opens it, a restart restores it from the watermark, and a rejected
+  invalid ACL bundle keeps it closed:
   `test_r16_ha_dns_gate_over_real_listener_socket`,
   `test_r16_invalid_acl_bundle_keeps_dns_gate_closed`).
 * `clients.trust_arp` is off by default. When enabled, MAC identity is only as

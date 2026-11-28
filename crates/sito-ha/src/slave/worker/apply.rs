@@ -177,16 +177,18 @@ pub async fn apply_config_push(
             // The authoritative typed clients table (including the preserved
             // node-local secrets) replaces the raw pushed value.
             let clients_value = match staging_clients {
-                Some(ref clients) => {
-                    Some(
-                        toml::Value::try_from(clients).map_err(|e| HaError::Validation {
+                Some(ref clients) => match toml::Value::try_from(clients) {
+                    Ok(value) => Some(value),
+                    Err(e) => {
+                        let reason =
+                            format!("Failed to serialize staged clients configuration: {e}");
+                        tracker_for_merge.mark_degraded(reason.clone());
+                        return Err(HaError::Validation {
                             field: "clients".to_string(),
-                            reason: format!(
-                                "Failed to serialize staged clients configuration: {e}"
-                            ),
-                        })?,
-                    )
-                }
+                            reason,
+                        });
+                    }
+                },
                 None => None,
             };
 

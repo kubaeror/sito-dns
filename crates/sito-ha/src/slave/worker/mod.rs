@@ -45,7 +45,7 @@ pub type PushMergeFuture<'live> =
 /// node-local write before the merged document is persisted. The callback is
 /// `FnOnce` and may perform async work (it reads the node-local file so a push
 /// is refused instead of overwriting an unreadable/mid-edit configuration).
-/// On failure the callback records the degraded reason itself; the returned
+/// On any `Err` the callback also records the degraded reason; the returned
 /// [`HaError`] is what the worker rejects the push with.
 pub type PushMerge<'a> =
     Box<dyn for<'live> FnOnce(&'live Config) -> PushMergeFuture<'live> + Send + 'a>;
