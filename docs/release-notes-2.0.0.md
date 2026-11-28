@@ -45,6 +45,13 @@ remains **1.9.5** until that tag is published.
 - Self-service password/2FA for every role; session-bound re-authentication for
   sensitive Admin mutations; bounded Argon2 work; account-wide authenticated
   API rate limits.
+- Optional `Idempotency-Key` replay for a narrow non-secret allowlist (`PUT
+  /api/v2/config`, rewrites create/update/delete, client-group create/update),
+  with a separate `0600` `idempotency.db`, TTL/count bounds, bounded periodic
+  cleanup and a durable `unknown` marker for handler `5xx`/`429` or
+  completion-store failures. A handler `5xx`/`429` is returned unchanged on the
+  first response; only a retry with the same key is `409 unknown`. Filter-list,
+  upstream-test, token/user and authentication flows are excluded.
 - OpenAPI security/tag/path coverage, fail-closed config apply, `no-store` API
   responses, WebSocket Origin checks, Viewer URL redaction and a hardened
   updater (systemd/Docker refusal, locking, rollback, signature policy).
@@ -189,6 +196,13 @@ before the remaining rows pass.
   matching global server name > default 1), but the web UI client form has no
   weight editor. Global and per-domain weights are editable through the REST
   DTO and the upstreams page.
+- **Idempotency replay is per-node.** `idempotency.db` is not replicated and is
+  not part of the HA bundle. A failover between a committed mutation and its
+  retry can lose the replay record, so the retry may execute again; re-read the
+  resource or use conditional requests when that window matters. The durable
+  `unknown` marker prevents re-execution after a local handler `5xx`/`429` or
+  completion failure, but it expires at the original creation TTL
+  (`web.idempotency_ttl_hours`, never extended by the transition).
 - **`stats_watermark` is diagnostic (B7).** Retention writes it for progress
   diagnostics/v1.9 compatibility, but no production path reads it to skip rows.
   Backdated rows re-aggregate on the next sweep.

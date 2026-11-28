@@ -561,9 +561,9 @@ api_rate_limit_per_minute = 600 # 0 = no per-account API ceiling
 | `web.trusted_proxies`| array of IP addresses | `[]` | Individual proxy IPs trusted to supply `X-Forwarded-For`/`X-Forwarded-Proto` (CIDR is **not** supported here). |
 | `web.public_url` | string | `None` | Explicit external admin URL. The scheme (`http://` or `https://`) decides Secure cookies/HSTS and whether a declared TLS reverse proxy suppresses the plaintext warning. |
 | `web.tls_terminated_by_proxy` | boolean | `false` | Declare that a trusted reverse proxy terminates TLS in front of the admin UI. Used only for the exposure warning when `public_url` is unset. |
-| `web.idempotency_enabled` | boolean | `true` | Reserved for idempotent write requests; no 2.0 behavior yet. The field loads, validates and serializes, but no runtime path reads it until the idempotency feature lands. |
-| `web.idempotency_ttl_hours` | integer | `24` | Reserved idempotency-key lifetime in hours, range `1`–`168`; no 2.0 behavior yet. |
-| `web.idempotency_max_entries` | integer | `10000` | Reserved maximum number of stored idempotency records, range `100`–`100000`; no 2.0 behavior yet. |
+| `web.idempotency_enabled` | boolean | `true` | Enable `Idempotency-Key` processing for the allowlisted mutating `/api/v2` endpoints (config apply, rewrites, client groups). `false` makes the header inert; unkeyed requests are unaffected. See ADR-0012. |
+| `web.idempotency_ttl_hours` | integer | `24` | Idempotency-record lifetime in hours, range `1`–`168`. A replay after this window can execute the mutation again. |
+| `web.idempotency_max_entries` | integer | `10000` | Maximum number of stored idempotency records, range `100`–`100000`. Expired rows and the oldest completed rows are evicted; `pending`/`unknown` rows are never evicted before their TTL (a stale `pending` row is promoted to `unknown`). Cleanup runs at startup and every 10 minutes, bounded to 1,000 rows per sweep. |
 | `web.acme_enabled` | boolean | `false` | Deprecated v1 alias for `acme.enabled`; migrated to `[acme]`. |
 | `web.acme_email` | string | `None` | Deprecated v1 alias for `acme.email`. |
 | `web.acme_domains` | array of strings | `[]` | Deprecated v1 alias for `acme.domains`. |

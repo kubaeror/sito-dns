@@ -78,6 +78,7 @@ async fn create_test_context(temp_dir: &Path, setup_pending: bool) -> ServerCont
         config_path: config_path.clone(),
         auth_mgr,
         stats_db,
+        idempotency: sito_api::idempotency::IdempotencyStore::disabled(),
         querylog_sender,
         metrics,
         filter,

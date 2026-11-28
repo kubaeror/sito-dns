@@ -139,6 +139,7 @@ async fn mock_context(temp_dir: &std::path::Path) -> ServerContext {
         config_path: temp_dir.join("config.toml"),
         auth_mgr,
         stats_db,
+        idempotency: crate::idempotency::IdempotencyStore::disabled(),
         querylog_sender,
         metrics,
         filter,

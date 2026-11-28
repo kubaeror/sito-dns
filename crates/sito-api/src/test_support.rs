@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 pub async fn mock_context(temp_dir: &Path) -> ServerContext {
     let db_path = temp_dir.join("test.db");
     let stats_db = sito_stats::StatsDb::open(&db_path).await.unwrap();
+    let idempotency = crate::idempotency::IdempotencyStore::open(temp_dir.join("idempotency.db"))
+        .await
+        .expect("open idempotency store");
     let querylog_writer = sito_stats::QueryLogWriter::spawn(stats_db.clone(), 100);
     let querylog_sender = querylog_writer.sender();
     let metrics = sito_stats::MetricsRegistry::new("1.2.1", "test");
@@ -72,6 +75,7 @@ pub async fn mock_context(temp_dir: &Path) -> ServerContext {
         config_path: temp_dir.join("config.toml"),
         auth_mgr,
         stats_db,
+        idempotency,
         querylog_sender,
         metrics,
         filter,

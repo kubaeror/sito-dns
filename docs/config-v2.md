@@ -281,19 +281,18 @@ schema also fails the fixture test.
   may match `$client`/rewrite-exception policy even when no entry lists it. ARP
   hostnames and other attributes stay untrusted; see
   [`docs/configuration-reference.md`](configuration-reference.md).
-- The 2.0 reserved fields are optional and inert until their feature lands:
-  `web.idempotency_enabled` (default `true`), `web.idempotency_ttl_hours`
-  (default `24`, range `1`–`168`), `web.idempotency_max_entries` (default
-  `10000`, range `100`–`100000`), `ha.promotion.state_distribution` (default
-  `"manual"`; allowed `"manual"`/`"public_artifacts"`/`"encrypted_key"`) and
-  `clients.entries[].upstream_weights` (target → `1`–`100`, default `1`,
-  explicit > matching global server name > default; live in config/REST).
-  `stats.watermark_skip` (default `false`) is **not** inert: when enabled it
-  gates the conservative dirty/no-rows retention guard (ADR-0013). Discovery
-  stays `MIN(ts)`, empty/rollup-only hours are not enumerated, and no speedup is
-  claimed; leave it `false`. The `stats_dirty_hours` markers are written and
-  cleaned regardless of the flag. The web UI has no per-client weight editor.
-  See [`docs/configuration-reference.md` §12](configuration-reference.md#12-stats--metrics-and-query-logging).
+- The 2.0 fields are optional and live: `web.idempotency_enabled`
+  (default `true`), `web.idempotency_ttl_hours` (default `24`, range `1`–`168`)
+  and `web.idempotency_max_entries` (default `10000`, range `100`–`100000`)
+  drive the API replay store; `ha.promotion.state_distribution` (default
+  `"manual"`; `"manual"`/`"public_artifacts"`/`"encrypted_key"`) selects HA
+  distribution mode; `clients.entries[].upstream_weights` (target → `1`–`100`,
+  default `1`, explicit > matching global server name > default) weights
+  per-client scopes in config/REST. `stats.watermark_skip` (default `false`)
+  gates the conservative dirty/no-rows retention guard (ADR-0013); discovery
+  stays `MIN(ts)`, no speedup is claimed, and markers are written/cleaned
+  regardless of the flag. The web UI has no per-client weight editor. See
+  [`docs/configuration-reference.md` §12](configuration-reference.md#12-stats--metrics-and-query-logging).
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including
   `/api/v2/config/restart-required`.

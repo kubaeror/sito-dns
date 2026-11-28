@@ -91,18 +91,16 @@ pub struct WebConfig {
     /// A trusted reverse proxy terminates TLS in front of the admin UI.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tls_terminated_by_proxy: bool,
-    /// Reserved for idempotent API writes (2.0 feature; no behavior yet).
-    ///
-    /// When enabled, write requests may carry an idempotency key so a retried
-    /// request is processed once. The field is loaded, validated and
-    /// serialized in 2.0 but is not read by any runtime path.
+    /// Enable `Idempotency-Key` processing for the allowlisted mutating
+    /// `/api/v2` endpoints. `false` makes the header inert; unkeyed requests
+    /// are unaffected.
     #[serde(default = "default_idempotency_enabled")]
     pub idempotency_enabled: bool,
-    /// Reserved idempotency-key lifetime in hours (default 24, range 1–168).
+    /// Idempotency-record lifetime in hours (default 24, range 1–168).
     #[serde(default = "default_idempotency_ttl_hours")]
     pub idempotency_ttl_hours: u32,
-    /// Reserved maximum number of stored idempotency records (default 10000,
-    /// range 100–100000).
+    /// Maximum number of stored idempotency records (default 10000, range
+    /// 100–100000). Expired rows and the oldest completed rows are evicted.
     #[serde(default = "default_idempotency_max_entries")]
     pub idempotency_max_entries: usize,
 

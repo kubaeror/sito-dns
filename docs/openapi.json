@@ -1455,7 +1455,23 @@
         "tags": [
           "Clients"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "add_client_group",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1469,6 +1485,17 @@
         "responses": {
           "201": {
             "description": "Client group added",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1508,7 +1535,25 @@
             }
           },
           "409": {
-            "description": "Group already exists",
+            "description": "Group already exists With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1519,6 +1564,24 @@
           },
           "500": {
             "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1610,6 +1673,7 @@
         "tags": [
           "Clients"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_client_group",
         "parameters": [
           {
@@ -1619,6 +1683,19 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
             }
           }
         ],
@@ -1635,6 +1712,17 @@
         "responses": {
           "200": {
             "description": "Client group updated (partial merge; fields absent keep current values)",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1673,8 +1761,54 @@
               }
             }
           },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2182,7 +2316,23 @@
           "Config"
         ],
         "summary": "Update full configuration atomically after pre-commit validation.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_config",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -2196,6 +2346,17 @@
         "responses": {
           "200": {
             "description": "Configuration updated successfully",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -2235,7 +2396,25 @@
             }
           },
           "409": {
-            "description": "Configuration changes restart-only fields; nothing was persisted",
+            "description": "Configuration changes restart-only fields; nothing was persisted With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2246,6 +2425,24 @@
           },
           "500": {
             "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3967,7 +4164,23 @@
         "tags": [
           "Rewrites"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "add_rewrite",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -3981,6 +4194,17 @@
         "responses": {
           "201": {
             "description": "DNS rewrite created",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -4019,8 +4243,54 @@
               }
             }
           },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Rewrite configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4045,6 +4315,7 @@
         "tags": [
           "Rewrites"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_rewrite",
         "parameters": [
           {
@@ -4054,6 +4325,19 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
             }
           }
         ],
@@ -4070,6 +4354,17 @@
         "responses": {
           "200": {
             "description": "DNS rewrite updated",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -4118,8 +4413,54 @@
               }
             }
           },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Rewrite configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4142,6 +4483,7 @@
         "tags": [
           "Rewrites"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "delete_rewrite",
         "parameters": [
           {
@@ -4152,15 +4494,49 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "DNS rewrite deleted",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GenericMessageResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Idempotency-Key (empty, malformed, repeated or over-long): urn:sito:api:invalid_idempotency_key.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -4195,8 +4571,54 @@
               }
             }
           },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Rewrite configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": {

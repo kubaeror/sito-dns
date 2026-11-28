@@ -365,6 +365,58 @@ pub async fn run_server_with_lease(
     // manager.
     let acme_challenges = AcmeChallengeAvailability::new(false, false);
 
+    // Node-local API replay store. A store that cannot be opened does not
+    // prevent startup: unkeyed requests keep working, keyed requests fail
+    // closed with 503 until the store is repaired or the kill switch is off.
+    let idempotency = match sito_api::idempotency::IdempotencyStore::open(
+        config.server.data_dir.join("idempotency.db"),
+    )
+    .await
+    {
+        Ok(store) => {
+            let web = config.get_web_config();
+            if let Err(error) = store.cleanup(web.idempotency_max_entries).await {
+                tracing::warn!(error = %error, "Idempotency store startup cleanup failed");
+            }
+            store
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "Idempotency store could not be opened");
+            sito_api::idempotency::IdempotencyStore::disabled()
+        }
+    };
+
+    // Periodic bounded idempotency cleanup (startup already ran one sweep):
+    // promote stale pending rows to unknown, delete expired rows and evict the
+    // oldest completed rows without ever evicting pending/unknown markers.
+    let idempotency_cleanup_store = idempotency.clone();
+    let idempotency_cleanup_config = config_arc.clone();
+    let mut idempotency_cleanup_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(sito_api::idempotency::CLEANUP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick; startup cleanup ran synchronously.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                res = idempotency_cleanup_shutdown.changed() => {
+                    if res.is_err() || *idempotency_cleanup_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let max_entries = idempotency_cleanup_config
+                        .load()
+                        .get_web_config()
+                        .idempotency_max_entries;
+                    if let Err(error) = idempotency_cleanup_store.cleanup(max_entries).await {
+                        tracing::warn!(error = %error, "Idempotency periodic cleanup failed");
+                    }
+                }
+            }
+        }
+    });
+
     let server_ctx = sito_api::ServerContext {
         config: config_arc.clone(),
         runtime: runtime.clone(),
@@ -372,6 +424,7 @@ pub async fn run_server_with_lease(
         config_path: config_path_buf.clone(),
         auth_mgr,
         stats_db: stats_db.clone(),
+        idempotency,
         querylog_sender: querylog_sender.clone(),
         metrics: metrics.clone(),
         filter: filter_engine.clone(),

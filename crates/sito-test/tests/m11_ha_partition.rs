@@ -728,6 +728,7 @@ async fn publish_context(dir: &Path, config_path: &Path) -> ServerContext {
         config_path: config_path.to_path_buf(),
         auth_mgr: Arc::new(sito_api::auth::AuthManager::new()),
         stats_db,
+        idempotency: sito_api::idempotency::IdempotencyStore::disabled(),
         querylog_sender: querylog_writer.sender(),
         metrics,
         filter,

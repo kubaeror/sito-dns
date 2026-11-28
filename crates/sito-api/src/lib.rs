@@ -13,6 +13,7 @@ pub mod config_validation;
 pub mod config_writer;
 pub mod error;
 pub mod handlers;
+pub mod idempotency;
 pub mod models;
 pub mod openapi;
 pub mod probe;

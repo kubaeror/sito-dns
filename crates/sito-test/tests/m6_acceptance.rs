@@ -96,6 +96,7 @@ async fn create_test_context() -> (ServerContext, PathBuf) {
         config_path,
         auth_mgr,
         stats_db,
+        idempotency: sito_api::idempotency::IdempotencyStore::disabled(),
         querylog_sender,
         metrics,
         filter,
