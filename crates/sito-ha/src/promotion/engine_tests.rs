@@ -1486,6 +1486,24 @@ async fn self_fence_persists_and_a_restart_refuses_to_acquire() {
 }
 
 #[tokio::test]
+async fn unreadable_fence_marker_fails_closed_at_runtime() {
+    let harness = Harness::new("fence_read_error", "node-a").await;
+    let engine = harness.engine("node-a", ConfiguredRole::Master);
+    assert_eq!(engine.start_master().await, PromotionOutcome::Master);
+
+    // Replace the (absent) marker with a directory: `read_to_string` then fails
+    // with `IsADirectory`, which must be treated as fenced rather than absent.
+    let marker = harness.data_dir("node-a").join(super::fence::FENCE_FILE);
+    std::fs::create_dir(&marker).unwrap();
+
+    assert_eq!(
+        engine.start_master().await,
+        PromotionOutcome::Fenced,
+        "an unreadable fence marker must fail closed"
+    );
+}
+
+#[tokio::test]
 async fn state_write_failure_fences_before_publishing() {
     let harness = Harness::new("state_fail", "node-a").await;
     harness.host.fail_prepare.store(true, Ordering::SeqCst);

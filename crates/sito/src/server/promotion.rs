@@ -384,16 +384,10 @@ async fn run_supervisor(state: Arc<PromotionRuntimeState>, mut shutdown_rx: watc
 /// The master listener must not accept a session before this returns: running
 /// both roles at once is forbidden by ADR-0010.
 async fn stop_slave_worker(state: &PromotionRuntimeState) {
-    let handle = state
-        .slave_handle
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(tx) = state
-        .slave_shutdown
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().cloned())
+    let handle = sito_core::sync::lock_or_recover(&state.slave_handle).take();
+    if let Some(tx) = sito_core::sync::lock_or_recover(&state.slave_shutdown)
+        .as_ref()
+        .cloned()
     {
         let _ = tx.send(true);
     }
@@ -453,11 +447,9 @@ struct RuntimePromotionHost {
 
 impl RuntimePromotionHost {
     fn live_config(&self) -> Config {
-        self.state
-            .live_config
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|config| (**config.load()).clone()))
+        sito_core::sync::lock_or_recover(&self.state.live_config)
+            .as_ref()
+            .map(|config| (**config.load()).clone())
             .unwrap_or_else(|| self.state.config.clone())
     }
 
@@ -465,11 +457,8 @@ impl RuntimePromotionHost {
         if let Ok(raw) = std::fs::read_to_string(&self.state.config_path) {
             return raw;
         }
-        self.state
-            .initial_toml
-            .lock()
-            .ok()
-            .and_then(|toml| toml.clone())
+        sito_core::sync::lock_or_recover(&self.state.initial_toml)
+            .clone()
             .unwrap_or_default()
     }
 
@@ -873,22 +862,13 @@ impl PromotionHost for RuntimePromotionHost {
             coordinator.mark_fenced();
             coordinator.close_all_sessions();
         }
-        if let Some(tx) = self
-            .state
-            .master_shutdown
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned())
+        if let Some(tx) = sito_core::sync::lock_or_recover(&self.state.master_shutdown)
+            .as_ref()
+            .cloned()
         {
             let _ = tx.send(true);
         }
-        if let Some(handle) = self
-            .state
-            .master_handle
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-        {
+        if let Some(handle) = sito_core::sync::lock_or_recover(&self.state.master_handle).take() {
             tokio::spawn(async move {
                 let _ = handle.await;
             });

@@ -2912,7 +2912,13 @@ impl PromotionEngine {
     }
 
     fn is_fenced(&self) -> bool {
-        self.fence.load().ok().flatten().is_some() || self.lock().snapshot.fenced
+        // A marker read/parse failure must fail closed: `FenceStore::load`
+        // documents that a corrupt marker refuses startup, and at runtime an
+        // unreadable fence must not let the engine resume serving/publishing.
+        match self.fence.load() {
+            Ok(marker) => marker.is_some() || self.lock().snapshot.fenced,
+            Err(_) => true,
+        }
     }
 
     fn set_phase(&self, phase: PromotionPhase, reason: Option<&str>) {
