@@ -346,14 +346,16 @@ distribution payload inside an encrypted envelope:
   key and audit trail) is an accepted alternative backend. The implementation
   must not invent a third, ad-hoc format.
 - **Contents.** The envelope contains the signing key, its public key and
-  fingerprint, the manifest hash and a unique envelope id. The envelope is
-  encrypted to the candidate recipient; the master does not send the plaintext
-  key to any other node.
+  fingerprint, the signed bundle hash (`bundle_hash`) and a unique envelope id.
+  The envelope is encrypted to the candidate recipient; the master does not send
+  the plaintext key to any other node.
 - **At rest and in transit.** The envelope is ciphertext on disk (`0600`) and
   on the wire (inside the existing mTLS channel). The candidate decrypts it in
-  memory, zeroizes the plaintext after loading, and never writes the plaintext
-  key to a temp file, log, metric, error detail or crash dump. Failure to
-  decrypt is `state_distribution_key_unwrap_failed`.
+  memory, zeroizes the plaintext after loading, and never writes the incoming
+  plaintext key to a temp file, log, metric, error detail or crash dump. Backups
+  of the pre-existing key use unique `0600` temp files under the data directory;
+  those copies are not the incoming plaintext. Failure to decrypt is
+  `state_distribution_key_unwrap_failed`.
 - **Wrong or missing key.** If the recipient private key is missing, wrong,
   revoked or unreadable, the candidate starts read-only with
   `state_distribution_key_unavailable`/`..._unwrap_failed`, reports not-ready

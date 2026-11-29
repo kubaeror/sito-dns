@@ -1732,7 +1732,8 @@ fn copy_private_via(from: &Path, to: &Path, tmp: &Path) -> std::io::Result<()> {
 }
 
 /// Verifies a completed backup is a regular `0600` file that was not replaced
-/// by a symlink. Returns the file unchanged when secure.
+/// by a symlink, and tightens it to `0600` if needed. Returns `Ok(())` when the
+/// file is secure and remains in place.
 pub(crate) fn enforce_secure_backup(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {

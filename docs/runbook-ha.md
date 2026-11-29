@@ -1303,7 +1303,8 @@ rejected. The install is atomic: state and metadata are written `0600` through t
 staged certificate set; the candidate then stays read-only. The live client
 certificate is never overwritten. The staged offer is
 `ha_distribution.pending.json`; backups use the `.distribution.bak` suffix and
-are removed after a successful install.
+are retained under `ha_distribution.previous/<timestamp>-<nonce>/` after a
+successful install (the pending file is removed; see §10.4).
 
 Operating notes:
 
