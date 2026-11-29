@@ -369,42 +369,92 @@ def find_functions(masked: str) -> list[FunctionSpan]:
     return functions
 
 
-def _declares_test_module(parent: Path) -> bool:
-    """True when ``parent`` has a ``#[cfg(test)] mod tests;`` declaration."""
+def _declares_test_module(parent: Path, name: str = "tests") -> bool:
+    """True when ``parent`` has a ``#[cfg(test)] mod <name>;`` declaration.
+
+    Detection runs on the masked text, so a declaration mentioned in a comment
+    or string cannot hide a production file from the size gate.
+    """
     if not parent.is_file():
         return False
     masked = mask_rust(parent.read_text(encoding="utf-8"))
     return re.search(
         r"(?m)^\s*#\[cfg\(test\)\]\s*\n"
         r"(?:\s*#\[[^\n]*\]\s*\n)*"
-        r"\s*(?:pub\s+)?mod\s+tests\s*;",
+        rf"\s*(?:pub\s+)?mod\s+{re.escape(name)}\s*;",
         masked,
     ) is not None
 
 
-def _src_tests_parent_gated(root: Path, rel: Path) -> bool:
-    """Verify the parent module gate for a ``src/.../tests/`` module."""
+def _module_declaration(rest: list[str]) -> tuple[str, list[str]] | None:
+    """Return ``(module_name, parent_dir_parts)`` for a module source path.
+
+    ``rest`` is the source path below ``src/`` (for example
+    ``["promotion", "engine_tests.rs"]``). Root module files (``lib.rs`` and
+    ``main.rs``) have no parent declaration and return ``None``.
+    """
+    if not rest or rest[-1] in {"lib.rs", "main.rs"}:
+        return None
+    if rest[-1] == "mod.rs":
+        if len(rest) < 2:
+            return None
+        return rest[-2], rest[:-2]
+    return Path(rest[-1]).stem, rest[:-1]
+
+
+def _parent_module_files(src_root: Path, parent_dir: list[str]) -> list[Path]:
+    """Source files that may declare a module living in ``parent_dir``."""
+    if not parent_dir:
+        return [src_root / "lib.rs", src_root / "main.rs"]
+    base = src_root.joinpath(*parent_dir)
+    return [base / "mod.rs", base.with_suffix(".rs")]
+
+
+def _declared_test_module(src_root: Path, rest: list[str]) -> bool:
+    """True when this module file is itself declared ``#[cfg(test)]``."""
+    declaration = _module_declaration(rest)
+    if declaration is None:
+        return False
+    name, parent_dir = declaration
+    return any(
+        _declares_test_module(parent, name)
+        for parent in _parent_module_files(src_root, parent_dir)
+    )
+
+
+def _inside_gated_module_subtree(src_root: Path, rest: list[str]) -> bool:
+    """True when any ancestor module is gated with ``#[cfg(test)]``.
+
+    This keeps files nested below a gated ``mod tests;`` (for example
+    ``src/tests/helpers.rs``) test-only, matching how they are compiled.
+    """
+    declaration = _module_declaration(rest)
+    if declaration is None:
+        return False
+    _, parent_dir = declaration
+    for end in range(len(parent_dir), 0, -1):
+        prefix = parent_dir[:end]
+        name = prefix[-1]
+        if any(
+            _declares_test_module(parent, name)
+            for parent in _parent_module_files(src_root, prefix[:-1])
+        ):
+            return True
+    return False
+
+
+def _test_only_source_file(root: Path, rel: Path) -> bool:
+    """True when a ``.rs`` file is compiled only by ``#[cfg(test)]`` modules."""
     parts = rel.parts
     try:
         src = parts.index("src")
     except ValueError:
         return False
-    rest = parts[src + 1 :]
-    try:
-        tests = rest.index("tests")
-    except ValueError:
-        return False
-    if tests + 1 >= len(rest):
-        return False
-    crate_root = root / "crates" / parts[0] / "src"
-    modules = rest[:tests]
-    parents: list[Path] = []
-    if not modules:
-        parents = [crate_root / "lib.rs", crate_root / "main.rs"]
-    else:
-        directory = crate_root.joinpath(*modules)
-        parents = [directory / "mod.rs", directory.with_suffix(".rs")]
-    return any(_declares_test_module(parent) for parent in parents)
+    src_root = root / "crates" / parts[0] / "src"
+    rest = list(parts[src + 1 :])
+    return _declared_test_module(src_root, rest) or _inside_gated_module_subtree(
+        src_root, rest
+    )
 
 
 def rust_files(root: Path = REPO_ROOT) -> list[Path]:
@@ -416,11 +466,12 @@ def rust_files(root: Path = REPO_ROOT) -> list[Path]:
         # Cargo test/bench/example targets are test code.
         if len(rel.parts) > 2 and rel.parts[1] in {"tests", "benches", "examples"}:
             continue
-        # `src/tests/` is test code only when its parent module is gated with
-        # `#[cfg(test)] mod tests;`.
-        if "src" in rel.parts and "tests" in rel.parts[rel.parts.index("src") + 1 :]:
-            if _src_tests_parent_gated(root, rel):
-                continue
+        # A module declared with `#[cfg(test)] mod <name>;` is test code, and
+        # so is everything nested below such a module (for example a gated
+        # `tests/` directory). The declaration must be real: masking ignores
+        # mentions in comments and strings.
+        if "src" in rel.parts and _test_only_source_file(root, rel):
+            continue
         files.append(path)
     return files
 
