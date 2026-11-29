@@ -538,18 +538,29 @@ impl DnsCache {
         // check (its epoch is visible here) or it will wait for the swap and
         // invalidate the new generation itself.
         let _swap = sito_core::sync::lock_or_recover(&self.swap_lock);
-        if self.maintenance_epoch.load(Ordering::Acquire) != maintenance_epoch {
+        let maintenance_changed =
+            self.maintenance_epoch.load(Ordering::Acquire) != maintenance_epoch;
+        if maintenance_changed {
             // A flush or domain invalidation raced with the copy. Discard the
             // whole copy: the operation may have been a flush, and its
             // predicate was evaluated against the pre-copy generation.
             new_cache.invalidate_all();
         }
         self.cache.store(Arc::new(new_cache));
-        debug!(
-            "Cache resized to {} MiB (carried over {carried} entries, ~{carried_bytes} bytes, \
-             dropped {skipped_expired} fully expired entries)",
-            size_mb
-        );
+        if maintenance_changed {
+            debug!(
+                "Cache resized to {} MiB (discarded {carried} copied entries: a concurrent \
+                 flush/invalidation advanced the maintenance epoch; dropped {skipped_expired} \
+                 fully expired entries)",
+                size_mb
+            );
+        } else {
+            debug!(
+                "Cache resized to {} MiB (carried over {carried} entries, ~{carried_bytes} bytes, \
+                 dropped {skipped_expired} fully expired entries)",
+                size_mb
+            );
+        }
     }
 
     /// Acquires the single-flight slot for `key`.

@@ -3,6 +3,7 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
+use axum::http::HeaderMap;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use flate2::Compression;
@@ -16,7 +17,7 @@ use tar::{Archive, Builder, Header};
 
 use crate::auth::rbac::RequireAdmin;
 use crate::config_apply::{
-    ApplyHooks, apply_and_persist_config, apply_and_persist_config_locked,
+    ApplyHooks, apply_and_persist_config, apply_and_persist_config_locked_for_request,
     apply_full_config_locked, ensure_no_restart_required, ensure_slave_shared_config_unchanged,
     filter_apply_for, preserve_restart_only, restart_required_field_names, restart_required_fields,
     validate_full_config,
@@ -258,8 +259,12 @@ pub async fn update_config(
     _admin: RequireAdmin,
     State(ctx): State<ServerContext>,
     Extension(hooks): Extension<ApplyHooks>,
+    headers: HeaderMap,
     Json(req): Json<UpdateConfigRequest>,
 ) -> Result<Json<ConfigUpdateResponse>, ProblemDetails> {
+    // The idempotency middleware runs before this handler. Only a request that
+    // actually carried the header may be told its key is terminal.
+    let idempotency_keyed = headers.contains_key(crate::idempotency::IDEMPOTENCY_KEY_HEADER);
     // Read, unmask, parse and apply while holding the same lock: a concurrent
     // writer could otherwise persist a newer document between this read and
     // the apply, and this handler would overwrite it with a stale snapshot.
@@ -283,8 +288,14 @@ pub async fn update_config(
     ensure_slave_shared_config_unchanged(&ctx, &previous, &parsed)?;
     ensure_no_restart_required(&previous, &parsed)?;
     let filter_apply = filter_apply_for(&previous, &parsed);
-    let report =
-        apply_and_persist_config_locked(&ctx, &parsed, filter_apply, hooks.as_dyn()).await?;
+    let report = apply_and_persist_config_locked_for_request(
+        &ctx,
+        &parsed,
+        filter_apply,
+        hooks.as_dyn(),
+        idempotency_keyed,
+    )
+    .await?;
 
     Ok(Json(ConfigUpdateResponse {
         message: "Configuration successfully updated".to_string(),
@@ -548,6 +559,7 @@ token = "ha-token"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: "config_version = 2\n[upstream]\nservers = [\"oops-typo\"]\n"
                     .to_string(),
@@ -702,6 +714,7 @@ token = "ha-token"
                 admin(),
                 State(update_ctx),
                 Extension(ApplyHooks::default()),
+                HeaderMap::new(),
                 Json(UpdateConfigRequest {
                     config_toml: request_document,
                 }),
@@ -1117,6 +1130,7 @@ token = "ha-token"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: "config_version = 2\n[server]\nrole = \"master\"\ndata_dir = \"/srv/other\"\n[upstream]\nservers = [\"1.1.1.1\"]\n"
                     .to_string(),
@@ -1184,6 +1198,7 @@ laptop = "node-secret"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: slave_edit(SLAVE_BASE, "9.9.9.9", "1.1.1.1"),
             }),
@@ -1229,6 +1244,7 @@ laptop = "node-secret"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: slave_edit(
                     SLAVE_BASE,
@@ -1267,6 +1283,7 @@ laptop = "node-secret"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest { config_toml: mixed }),
         )
         .await
@@ -1298,6 +1315,7 @@ laptop = "node-secret"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: master_base.replace("9.9.9.9", "1.1.1.1"),
             }),
@@ -1330,6 +1348,7 @@ laptop = "node-secret"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: slave_edit(SLAVE_BASE, "9.9.9.9", "1.1.1.1"),
             }),
@@ -1358,6 +1377,7 @@ laptop = "node-secret"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: slave_edit(
                     SLAVE_BASE,
@@ -1437,6 +1457,7 @@ laptop = "node-secret"
             admin(),
             State(ctx.clone()),
             Extension(ApplyHooks::default()),
+            HeaderMap::new(),
             Json(UpdateConfigRequest {
                 config_toml: slave_edit(
                     SLAVE_BASE,
@@ -1477,6 +1498,7 @@ laptop = "node-secret"
                 admin(),
                 State(ctx.clone()),
                 Extension(ApplyHooks::default()),
+                HeaderMap::new(),
                 Json(UpdateConfigRequest {
                     config_toml: document.to_string(),
                 }),

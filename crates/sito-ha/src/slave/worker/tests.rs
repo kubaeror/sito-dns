@@ -175,6 +175,7 @@ pub(crate) mod test_support {
                     return Err(crate::slave::worker::PushApplyError::Apply(e.to_string()));
                 }
                 Ok(AppliedPush {
+                    config,
                     document,
                     previous: PreviousPushState {
                         config: (*previous_config).clone(),
@@ -186,11 +187,11 @@ pub(crate) mod test_support {
 
         fn restore_previous<'a>(
             &'a self,
-            previous: PreviousPushState,
+            applied: AppliedPush,
         ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
             Box::pin(async move {
                 if self.fail_restore {
-                    let reason = "simulated restore failure".to_string();
+                    let reason = "simulated restore refusal".to_string();
                     *self
                         .divergence
                         .lock()
@@ -198,6 +199,17 @@ pub(crate) mod test_support {
                         Some(format!("ha_watermark_diverged: {reason}"));
                     return Err(reason);
                 }
+                let current = (*self.runtime.snapshot().config).clone();
+                if current != applied.config {
+                    let reason = "the live configuration changed before the rollback".to_string();
+                    *self
+                        .divergence
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("ha_watermark_diverged: {reason}"));
+                    return Err(reason);
+                }
+                let previous = applied.previous;
                 let live = self.runtime.snapshot();
                 self.install_config(&previous.config, &live)
                     .await
@@ -354,6 +366,7 @@ impl SlaveConfigApplier for RecordingApplier {
                 version: self.tracker.get_version(),
             });
             Ok(super::AppliedPush {
+                config: merged.config,
                 document: merged.document,
                 previous: super::PreviousPushState {
                     config: live,
@@ -365,7 +378,7 @@ impl SlaveConfigApplier for RecordingApplier {
 
     fn restore_previous<'a>(
         &'a self,
-        _previous: super::PreviousPushState,
+        _applied: super::AppliedPush,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
@@ -388,7 +401,7 @@ impl SlaveConfigApplier for FailingApplier {
 
     fn restore_previous<'a>(
         &'a self,
-        _previous: super::PreviousPushState,
+        _applied: super::AppliedPush,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Err("nothing to restore".to_string()) })
     }
@@ -3227,6 +3240,121 @@ async fn test_watermark_failure_rollback_failure_marks_ha_watermark_diverged() {
         persisted.upstream.servers,
         vec!["8.8.8.8".to_string()],
         "the failed rollback must leave the pushed document on disk"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// S5 containment: when the applier refuses the rollback because newer local
+/// state exists, the worker must ACK `applied: false`, mark the tracker
+/// degraded with `ha_watermark_diverged`, and not advance the version.
+#[tokio::test]
+async fn test_restore_refusal_marks_degraded_and_does_not_ack() {
+    use crate::slave::worker::test_support::TestApplier;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let signing_key = crate::crypto::Ed25519SigningKey::generate().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "sito_ha_restore_refusal_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let watermark_dir = dir.join("watermarks");
+    tokio::fs::create_dir_all(&watermark_dir).await.unwrap();
+    let config_path = dir.join("config.toml");
+    tokio::fs::write(
+        &config_path,
+        "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"8.8.8.8\"]\n[filtering]\ncustom_rules = [\"||previous-rule.example^\"]\n",
+    )
+    .await
+    .unwrap();
+
+    let tracker = SlaveStatusTracker::new("slave-restore-refusal".to_string(), 0, None)
+        .with_watermark_path(watermark_dir.join("ha_watermark.toml"))
+        .unwrap();
+    let mut handles = test_handles(Some(config_path)).await;
+    let applier = Arc::new(TestApplier::with_failing_restore(
+        handles.runtime.clone(),
+        handles.filter.clone(),
+        handles.config_path.clone(),
+    ));
+    handles.applier = applier.clone();
+
+    tokio::fs::remove_dir_all(&watermark_dir).await.unwrap();
+    tokio::fs::write(&watermark_dir, b"not-a-directory")
+        .await
+        .unwrap();
+
+    let push = build_and_sign_push(
+        &test_bundle(
+            12,
+            "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"9.9.9.9\"]\n",
+            None,
+            None,
+        ),
+        &signing_key,
+    )
+    .unwrap();
+
+    let (slave_socket, peer_socket) = tokio::io::duplex(64 * 1024);
+    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        slave_socket,
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let mut peer = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        peer_socket,
+        Role::Server,
+        Some(ws_config()),
+    )
+    .await;
+
+    tracker.set_state(SlaveState::HelloSent);
+    handle_master_message(
+        &push.to_json().unwrap(),
+        &mut ws,
+        &tracker,
+        &handles,
+        Some(&signing_key.public_key()),
+    )
+    .await
+    .unwrap();
+
+    match read_ack(&mut peer).await {
+        HaMessage::Ack {
+            version,
+            applied,
+            error,
+            ..
+        } => {
+            assert_eq!(version, 12, "the ACK names the rejected bundle version");
+            assert!(!applied, "a refused rollback must not be acknowledged");
+            assert!(
+                error.unwrap_or_default().contains("ha_watermark_diverged"),
+                "the ACK must name the divergence"
+            );
+        }
+        other => panic!("expected an ACK, got {other:?}"),
+    }
+    assert_eq!(tracker.get_version(), 0);
+    assert_eq!(tracker.get_state(), SlaveState::Degraded);
+    let readiness = tracker.readiness();
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ha_watermark_diverged"),
+        "worker readiness must expose the refusal: {readiness:?}"
+    );
+    assert!(
+        applier
+            .divergence()
+            .unwrap_or_default()
+            .contains("ha_watermark_diverged"),
+        "the applier must publish the readiness divergence reason"
     );
 
     let _ = tokio::fs::remove_dir_all(&dir).await;

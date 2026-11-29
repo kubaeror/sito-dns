@@ -251,15 +251,13 @@ pub async fn apply_config_push(
             return Err(HaError::Rollback(reason));
         }
     };
-    let document = applied.document;
-    let previous = applied.previous;
 
     // Persist the applied-version watermark and the digest of the shared
     // projection of the document that was applied before acknowledging: a
     // crash between apply and ACK must still leave a restart able to reject
     // replays and detect a shared-field edit, while node-local edits (identity,
     // listener/TLS, secrets) do not force a spurious full apply.
-    let applied_config_digest = shared_config_digest(&document);
+    let applied_config_digest = shared_config_digest(&applied.document);
     if let Err(e) = tracker.persist_watermark_with_identity(
         bundle.version,
         bundle.term,
@@ -271,13 +269,13 @@ pub async fn apply_config_push(
         error!(
             error = %e,
             version = bundle.version,
-            "Configuration was applied but the watermark could not be persisted; rolling back instead of acknowledging"
+            "Configuration was applied but the watermark could not be persisted; attempting rollback instead of acknowledging"
         );
         // The push is applied and persisted but cannot be recorded durably as
-        // applied. Leaving it live would serve (and silently keep) a
-        // configuration the master was told was not applied. Restore the exact
-        // previous live configuration and document before refusing the ACK.
-        match handles.applier.restore_previous(previous).await {
+        // applied. The applier verifies that the applied state is still current
+        // before restoring: a node-local edit in the watermark window must win
+        // over the rollback and is reported as divergence instead.
+        match handles.applier.restore_previous(applied).await {
             Ok(()) => {
                 tracker.mark_degraded(reason.clone());
                 Err(HaError::Rollback(reason))

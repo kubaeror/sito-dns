@@ -1491,6 +1491,54 @@ async fn test_generation_conflict_idempotency_is_terminal_and_documented() {
         "neither the conflict nor its replay may apply the rejected document"
     );
 
+    // An unkeyed client has no key to discard: the same conflict must not claim
+    // its (nonexistent) Idempotency-Key is terminal.
+    let unkeyed_app = app.clone();
+    let unkeyed_token = admin.clone();
+    let unkeyed_body = body.clone();
+    let unkeyed = tokio::spawn(async move {
+        send(
+            &unkeyed_app,
+            Method::PUT,
+            "/api/v2/config",
+            Some(&unkeyed_token),
+            None,
+            Some(&unkeyed_body),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the unkeyed PUT must reach the staging hooks");
+    let live = (**ctx.config.load()).clone();
+    let plan = sito_runtime::ApplyPlan {
+        config: live.clone(),
+        clients: Default::default(),
+        rewrites: Default::default(),
+        filter: Some(ctx.filter.snapshot()),
+        group_filters: ctx.filter.group_snapshots(),
+        dnssec_policy: sito_runtime::DnssecPolicy::from_config(&live.dns.dnssec),
+        cache_policy: live.dns.cache.clone(),
+        transport_policy: sito_runtime::TransportPolicy::from(&live),
+    };
+    ctx.runtime
+        .apply_expecting_with(plan, None, async { Ok(()) })
+        .await
+        .expect("the second generation advance must succeed");
+    release.notify_one();
+    let (unkeyed_status, _, unkeyed_body) = unkeyed.await.expect("unkeyed request task");
+    assert_eq!(unkeyed_status, StatusCode::CONFLICT);
+    let unkeyed_problem = json(&unkeyed_body);
+    let unkeyed_detail = unkeyed_problem["detail"].as_str().unwrap_or_default();
+    assert!(
+        unkeyed_detail.contains("retry the write"),
+        "an unkeyed conflict must keep the plain retry guidance: {unkeyed_detail}"
+    );
+    assert!(
+        !unkeyed_detail.contains("Idempotency-Key"),
+        "an unkeyed client must not be told a key is terminal: {unkeyed_detail}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

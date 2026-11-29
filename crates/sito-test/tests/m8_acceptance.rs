@@ -86,9 +86,21 @@ impl SlaveConfigApplier for HarnessApplier {
     fn apply_and_persist<'a>(
         &'a self,
         merge: sito_ha::PushMerge<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, sito_ha::PushApplyError>> + Send + 'a>> {
+    ) -> Pin<
+        Box<dyn Future<Output = Result<sito_ha::AppliedPush, sito_ha::PushApplyError>> + Send + 'a>,
+    > {
         Box::pin(async move {
             let live = self.runtime.snapshot().config.clone();
+            let previous_document = match self.config_path.as_deref() {
+                Some(path) => match tokio::fs::read_to_string(path).await {
+                    Ok(document) => sito_ha::PreviousPushDocument::Present(document),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        sito_ha::PreviousPushDocument::Missing
+                    }
+                    Err(e) => sito_ha::PreviousPushDocument::Unreadable(e.to_string()),
+                },
+                None => sito_ha::PreviousPushDocument::Missing,
+            };
             let sito_ha::MergedPushConfig { config, document } =
                 merge(&live).await.map_err(sito_ha::PushApplyError::Merge)?;
             let cfg = &config;
@@ -131,7 +143,53 @@ impl SlaveConfigApplier for HarnessApplier {
                     .await;
                 return Err(sito_ha::PushApplyError::Apply(e.to_string()));
             }
-            Ok(document)
+            Ok(sito_ha::AppliedPush {
+                config,
+                document,
+                previous: sito_ha::PreviousPushState {
+                    config: (*previous_config).clone(),
+                    document: previous_document,
+                },
+            })
+        })
+    }
+
+    fn restore_previous<'a>(
+        &'a self,
+        applied: sito_ha::AppliedPush,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let previous = applied.previous;
+            self.filter
+                .reload_with_config(&previous.config.filtering)
+                .await
+                .map_err(|e| e.to_string())?;
+            let live = self.runtime.snapshot();
+            self.runtime.replace(sito_runtime::RuntimeSnapshot {
+                config: Arc::new(previous.config.clone()),
+                ..(*live).clone()
+            });
+            match (previous.document, self.config_path.as_deref()) {
+                (sito_ha::PreviousPushDocument::Present(document), Some(path)) => {
+                    tokio::fs::write(path, document)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                (sito_ha::PreviousPushDocument::Missing, Some(path)) => {
+                    if let Err(e) = tokio::fs::remove_file(path).await
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(e.to_string());
+                    }
+                }
+                (sito_ha::PreviousPushDocument::Unreadable(reason), _) => {
+                    return Err(format!(
+                        "the previous configuration document could not be read: {reason}"
+                    ));
+                }
+                (_, None) => {}
+            }
+            Ok(())
         })
     }
 }

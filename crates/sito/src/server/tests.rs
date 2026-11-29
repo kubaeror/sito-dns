@@ -2558,7 +2558,7 @@ async fn test_ha_applier_restore_previous_config_and_document() {
     );
 
     applier
-        .restore_previous(applied.previous)
+        .restore_previous(applied)
         .await
         .expect("the previous configuration and document must be restored");
 
@@ -2588,6 +2588,7 @@ async fn test_ha_applier_restore_failure_marks_ha_watermark_diverged() {
     let mut previous = (**ctx.config.load()).clone();
     previous.upstream.servers = vec!["8.8.8.8".to_string()];
     let previous_document = toml::to_string_pretty(&previous).unwrap();
+    ctx.set_config(previous.clone());
     tokio::fs::write(&ctx.config_path, &previous_document)
         .await
         .unwrap();
@@ -2596,11 +2597,15 @@ async fn test_ha_applier_restore_failure_marks_ha_watermark_diverged() {
     applier.mark_listeners_ready();
 
     let error = applier
-        .restore_previous(sito_ha::PreviousPushState {
-            config: previous,
-            document: sito_ha::PreviousPushDocument::Unreadable(
-                "permission denied while reading config.toml".to_string(),
-            ),
+        .restore_previous(sito_ha::AppliedPush {
+            config: previous.clone(),
+            document: previous_document.clone(),
+            previous: sito_ha::PreviousPushState {
+                config: previous,
+                document: sito_ha::PreviousPushDocument::Unreadable(
+                    "permission denied while reading config.toml".to_string(),
+                ),
+            },
         })
         .await
         .expect_err("an unreadable previous document must fail the restore");
@@ -2617,6 +2622,225 @@ async fn test_ha_applier_restore_failure_marks_ha_watermark_diverged() {
         previous_document,
         "an unreadable previous document must never be deleted or overwritten by a failed restore"
     );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// S5 containment: a node-local edit that lands between the push apply and the
+/// watermark failure must survive. The applier detects that the live state and
+/// file no longer equal the applied push, refuses the rollback, and reports
+/// `ha_watermark_diverged`.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_ha_applier_refuses_restore_over_local_edit() {
+    use sito_ha::SlaveConfigApplier as _;
+
+    let dir = sito_api::test_support::temp_dir("sito_ha_restore_local_edit");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+
+    let mut previous = (**ctx.config.load()).clone();
+    previous.upstream.servers = vec!["8.8.8.8".to_string()];
+    previous.filtering.enabled = true;
+    previous.filtering.custom_rules = vec!["||previous-rule.example^".to_string()];
+    ctx.set_config(previous.clone());
+    tokio::fs::write(&ctx.config_path, toml::to_string_pretty(&previous).unwrap())
+        .await
+        .unwrap();
+
+    let applier = HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks));
+    applier.mark_listeners_ready();
+
+    let merge: sito_ha::PushMerge<'_> = Box::new(|live: &Config| {
+        let mut config = live.clone();
+        config.upstream.servers = vec!["9.9.9.9".to_string()];
+        Box::pin(async move {
+            let document = toml::to_string_pretty(&config).expect("serialize merged config");
+            Ok(sito_ha::MergedPushConfig { config, document })
+        })
+    });
+    let applied = applier
+        .apply_and_persist(merge)
+        .await
+        .expect("the push must apply");
+
+    // A node-local write commits in the window between `apply_and_persist`
+    // returning (lock released) and the watermark failure trigger.
+    let mut edited = (**ctx.config.load()).clone();
+    edited.server.log_level = "debug".to_string();
+    {
+        let _guard = ctx.lock_config_apply().await;
+        sito_api::config_apply::apply_and_persist_config_locked(
+            &ctx,
+            &edited,
+            sito_api::config_apply::FilterApply::Sync,
+            None,
+        )
+        .await
+        .expect("the local edit must apply");
+    }
+
+    let error = applier
+        .restore_previous(applied)
+        .await
+        .expect_err("a restore over a newer local edit must be refused");
+    assert!(
+        error.contains("changed") && error.contains("refusing"),
+        "the refusal must explain the preserved newer state: {error}"
+    );
+
+    let live = ctx.config.load();
+    assert_eq!(
+        live.server.log_level, "debug",
+        "the local edit must survive"
+    );
+    assert_eq!(
+        live.upstream.servers,
+        vec!["9.9.9.9".to_string()],
+        "the older pushed configuration must not be overwritten back to the previous bundle"
+    );
+    let persisted =
+        Config::from_toml_str(&tokio::fs::read_to_string(&ctx.config_path).await.unwrap())
+            .expect("persisted config parses");
+    assert_eq!(persisted.server.log_level, "debug");
+    assert_eq!(persisted.upstream.servers, vec!["9.9.9.9".to_string()]);
+
+    let listeners = ctx.readiness.listeners();
+    assert!(!listeners.ready);
+    assert_eq!(listeners.code, Some("ha_watermark_diverged"));
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// S5: a slave with no previous `config.toml` restores the previous live
+/// configuration and removes the document the unacknowledged push created.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_ha_watermark_failure_restores_missing_previous_document() {
+    let dir = sito_api::test_support::temp_dir("sito_ha_restore_missing_document");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+    assert!(
+        !ctx.config_path.exists(),
+        "the test needs a slave that has never written config.toml"
+    );
+    let previous_config = (**ctx.config.load()).clone();
+
+    let watermark_dir = dir.join("watermarks");
+    tokio::fs::create_dir_all(&watermark_dir).await.unwrap();
+    let tracker = sito_ha::SlaveStatusTracker::new("missing-doc-fold".to_string(), 0, None)
+        .with_watermark_path(watermark_dir.join("ha_watermark.toml"))
+        .unwrap();
+
+    let applier = Arc::new(HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks)));
+    applier.mark_listeners_ready();
+    let handles = sito_ha::SlaveAppHandles {
+        runtime: ctx.runtime.clone(),
+        filter: ctx.filter.clone(),
+        metrics: ctx.metrics.clone(),
+        // The merge path must not read a node-local file that does not exist;
+        // the applier itself still uses `ctx.config_path` for apply/persist.
+        config_path: None,
+        applier,
+    };
+
+    // Sabotage only the watermark path so the apply persists and then fails
+    // before the ACK.
+    tokio::fs::remove_dir_all(&watermark_dir).await.unwrap();
+    tokio::fs::write(&watermark_dir, b"not-a-directory")
+        .await
+        .unwrap();
+
+    let signing_key = sito_ha::Ed25519SigningKey::generate().unwrap();
+    let bundle = sito_ha::ConfigBundle {
+        config_digest: String::new(),
+        signing_key_fingerprint: String::new(),
+        protocol_version: sito_ha::PROTOCOL_VERSION,
+        version: 7,
+        term: 0,
+        timestamp: 1,
+        config_toml:
+            "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"9.9.9.9\"]\n"
+                .to_string(),
+        custom_rules: vec![],
+        rewrites: None,
+        clients: None,
+        lists: vec![],
+    };
+    let push = sito_ha::build_and_sign_push(&bundle, &signing_key).unwrap();
+    let error = sito_ha::apply_config_push(&push, &tracker, &handles, &signing_key.public_key())
+        .await
+        .expect_err("the watermark write must fail");
+    assert!(matches!(error, sito_ha::HaError::Rollback(_)));
+    assert_eq!(tracker.get_version(), 0);
+    assert_eq!(
+        ctx.config.load().upstream.servers,
+        previous_config.upstream.servers,
+        "the previous live configuration must be re-applied"
+    );
+    assert!(
+        !ctx.config_path.exists(),
+        "restoring a missing previous document must remove the pushed file"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// S5 residual (accepted best-effort): the filter engine deliberately refuses
+/// `filtering.enabled = true` with zero sources once rules are loaded. A
+/// rollback to such a previous config is refused and reported as divergence;
+/// the pushed rules are not silently replaced with an empty snapshot.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_ha_restore_zero_source_previous_config_reports_divergence() {
+    use sito_ha::SlaveConfigApplier as _;
+
+    let dir = sito_api::test_support::temp_dir("sito_ha_restore_zero_sources");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+
+    let mut previous = (**ctx.config.load()).clone();
+    previous.upstream.servers = vec!["8.8.8.8".to_string()];
+    previous.filtering.enabled = true;
+    previous.filtering.custom_rules.clear();
+    ctx.set_config(previous.clone());
+    tokio::fs::write(&ctx.config_path, toml::to_string_pretty(&previous).unwrap())
+        .await
+        .unwrap();
+
+    let applier = HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks));
+    applier.mark_listeners_ready();
+
+    let merge: sito_ha::PushMerge<'_> = Box::new(|live: &Config| {
+        let mut config = live.clone();
+        config.upstream.servers = vec!["9.9.9.9".to_string()];
+        config.filtering.custom_rules = vec!["||pushed-rule.example^".to_string()];
+        Box::pin(async move {
+            let document = toml::to_string_pretty(&config).expect("serialize merged config");
+            Ok(sito_ha::MergedPushConfig { config, document })
+        })
+    });
+    let applied = applier
+        .apply_and_persist(merge)
+        .await
+        .expect("the push with a rule must apply");
+
+    let error = applier
+        .restore_previous(applied)
+        .await
+        .expect_err("the filter engine refuses a zero-source reload");
+    assert!(
+        !error.is_empty(),
+        "the refusal must carry the filter reason: {error}"
+    );
+
+    let live = ctx.config.load();
+    assert_eq!(
+        live.filtering.custom_rules,
+        vec!["||pushed-rule.example^".to_string()],
+        "the residual must not force an empty filter snapshot"
+    );
+    assert_eq!(live.upstream.servers, vec!["9.9.9.9".to_string()]);
+    let listeners = ctx.readiness.listeners();
+    assert!(!listeners.ready);
+    assert_eq!(listeners.code, Some("ha_watermark_diverged"));
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }

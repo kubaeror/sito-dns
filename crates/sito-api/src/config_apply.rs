@@ -330,6 +330,21 @@ pub(crate) async fn apply_full_config_locked(
     filter_apply: FilterApply,
     hooks: Option<&dyn ConfigApplyHooks>,
 ) -> Result<AppliedReport, ProblemDetails> {
+    apply_full_config_locked_for_request(ctx, candidate, filter_apply, hooks, false).await
+}
+
+/// [`apply_full_config_locked`] variant that knows whether the originating
+/// request carried an `Idempotency-Key`.
+///
+/// Only the `GenerationConflict` problem detail depends on it: an unkeyed
+/// client must not be told that "its" key is terminal.
+async fn apply_full_config_locked_for_request(
+    ctx: &ServerContext,
+    candidate: &Config,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+    idempotency_keyed: bool,
+) -> Result<AppliedReport, ProblemDetails> {
     validate_full_config(candidate)?;
 
     let previous = (**ctx.config.load()).clone();
@@ -337,7 +352,15 @@ pub(crate) async fn apply_full_config_locked(
     // staged plan owns the compiled filter and upstream generation; keeping it
     // in the caller's async state would balloon every handler future.
     let staged = Box::pin(stage_config(ctx, candidate, filter_apply, hooks)).await?;
-    Box::pin(commit_staged(ctx, staged, hooks, previous, candidate)).await
+    Box::pin(commit_staged(
+        ctx,
+        staged,
+        hooks,
+        previous,
+        candidate,
+        idempotency_keyed,
+    ))
+    .await
 }
 
 /// Commits a fully staged plan: hook-owned components, upstream generation,
@@ -348,6 +371,7 @@ async fn commit_staged(
     hooks: Option<&dyn ConfigApplyHooks>,
     previous: Config,
     candidate: &Config,
+    idempotency_keyed: bool,
 ) -> Result<AppliedReport, ProblemDetails> {
     let StagedApply {
         plan,
@@ -378,7 +402,7 @@ async fn commit_staged(
         .runtime
         .apply_expecting_with(plan, Some(expected), before_publish)
         .await
-        .map_err(problem_from_apply)?;
+        .map_err(|error| problem_from_apply_for_request(error, idempotency_keyed))?;
 
     // Publish the filter to the engine for status/API/scheduled-refresh
     // bookkeeping. The query path already reads the snapshot published above,
@@ -645,6 +669,21 @@ pub async fn apply_and_persist_config_locked(
     filter_apply: FilterApply,
     hooks: Option<&dyn ConfigApplyHooks>,
 ) -> Result<AppliedReport, ProblemDetails> {
+    apply_and_persist_config_locked_for_request(ctx, candidate, filter_apply, hooks, false).await
+}
+
+/// [`apply_and_persist_config_locked`] variant used by the admin config write,
+/// which knows whether the request carried an `Idempotency-Key`.
+///
+/// The flag only changes the `GenerationConflict` detail; persistence and
+/// apply semantics are identical.
+pub(crate) async fn apply_and_persist_config_locked_for_request(
+    ctx: &ServerContext,
+    candidate: &Config,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+    idempotency_keyed: bool,
+) -> Result<AppliedReport, ProblemDetails> {
     // UI handlers acquire the lock themselves and call this variant directly.
     // Enforce the slave shared boundary here as well so no local persist path
     // can bypass it.
@@ -652,7 +691,15 @@ pub async fn apply_and_persist_config_locked(
     ensure_slave_shared_config_unchanged(ctx, &previous, candidate)?;
     let document = toml::to_string_pretty(candidate)
         .map_err(|e| ProblemDetails::internal_error(format!("Serialization failed: {e}")))?;
-    apply_and_persist_document_locked(ctx, candidate, &document, filter_apply, hooks).await
+    apply_and_persist_document_locked_for_request(
+        ctx,
+        candidate,
+        &document,
+        filter_apply,
+        hooks,
+        idempotency_keyed,
+    )
+    .await
 }
 
 /// Applies `candidate` and atomically persists `document` only after the apply
@@ -789,9 +836,37 @@ async fn apply_and_persist_document_locked(
     filter_apply: FilterApply,
     hooks: Option<&dyn ConfigApplyHooks>,
 ) -> Result<AppliedReport, ProblemDetails> {
+    apply_and_persist_document_locked_for_request(
+        ctx,
+        candidate,
+        document,
+        filter_apply,
+        hooks,
+        false,
+    )
+    .await
+}
+
+/// [`apply_and_persist_document_locked`] variant that carries the request's
+/// `Idempotency-Key` presence down to the `GenerationConflict` mapping.
+async fn apply_and_persist_document_locked_for_request(
+    ctx: &ServerContext,
+    candidate: &Config,
+    document: &str,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+    idempotency_keyed: bool,
+) -> Result<AppliedReport, ProblemDetails> {
     let previous = (**ctx.config.load()).clone();
     let previous_document = read_previous_document(&ctx.config_path).await;
-    let mut report = apply_full_config_locked(ctx, candidate, filter_apply, hooks).await?;
+    let mut report = apply_full_config_locked_for_request(
+        ctx,
+        candidate,
+        filter_apply,
+        hooks,
+        idempotency_keyed,
+    )
+    .await?;
 
     if let Err(e) = save_config_document_atomic(&ctx.config_path, document, candidate).await {
         // Roll back with the same filter mode that was applied: a Deferred
@@ -1119,6 +1194,18 @@ async fn stage_config(
 
 /// Maps an apply error to the REST problem document.
 pub(crate) fn problem_from_apply(error: ApplyError) -> ProblemDetails {
+    problem_from_apply_for_request(error, false)
+}
+
+/// Maps an apply error, conditioning the `GenerationConflict` guidance on
+/// whether the originating request carried an `Idempotency-Key`.
+///
+/// Unkeyed clients have no key to discard, so they must not be told that
+/// "their" key is terminal; only keyed requests get the terminal-key guidance.
+pub(crate) fn problem_from_apply_for_request(
+    error: ApplyError,
+    idempotency_keyed: bool,
+) -> ProblemDetails {
     match error {
         ApplyError::Validation(e) => {
             ProblemDetails::bad_request(format!("Configuration error: {e}"))
@@ -1135,9 +1222,16 @@ pub(crate) fn problem_from_apply(error: ApplyError) -> ProblemDetails {
         ApplyError::Internal(reason) => {
             ProblemDetails::internal_error(format!("Configuration apply failed: {reason}"))
         }
-        ApplyError::GenerationConflict { expected, actual } => ProblemDetails::conflict(format!(
-            "configuration generation changed while the write was staged (expected {expected}, current {actual}); this Idempotency-Key is terminal for the idempotency store. Retry the write with a new Idempotency-Key; a retry with the same key replays this 409 instead of applying again"
-        )),
+        ApplyError::GenerationConflict { expected, actual } => {
+            let guidance = if idempotency_keyed {
+                "this Idempotency-Key is terminal for the idempotency store. Retry the write with a new Idempotency-Key; a retry with the same key replays this 409 instead of applying again"
+            } else {
+                "retry the write"
+            };
+            ProblemDetails::conflict(format!(
+                "configuration generation changed while the write was staged (expected {expected}, current {actual}); {guidance}"
+            ))
+        }
     }
 }
 
@@ -1454,6 +1548,35 @@ mod tests {
         assert_eq!(no_delivery.status, "connected_no_delivery");
         assert_eq!(no_delivery.slaves_connected, Some(2));
         assert_eq!(no_delivery.slaves_queued, Some(0));
+    }
+
+    /// S7 wording: only a request that carried an `Idempotency-Key` may be
+    /// told that its key is terminal. Unkeyed callers keep the plain retry
+    /// guidance.
+    #[test]
+    fn test_generation_conflict_guidance_depends_on_idempotency_key() {
+        let conflict = || ApplyError::GenerationConflict {
+            expected: runtime_generation(1),
+            actual: runtime_generation(2),
+        };
+
+        let keyed = problem_from_apply_for_request(conflict(), true);
+        assert_eq!(keyed.status, 409);
+        assert!(keyed.detail.contains("new Idempotency-Key"));
+        assert!(keyed.detail.contains("same key replays this 409"));
+
+        let unkeyed = problem_from_apply_for_request(conflict(), false);
+        assert_eq!(unkeyed.status, 409);
+        assert!(unkeyed.detail.contains("retry the write"));
+        assert!(
+            !unkeyed.detail.contains("Idempotency-Key"),
+            "an unkeyed client has no key to discard: {}",
+            unkeyed.detail
+        );
+    }
+
+    fn runtime_generation(value: u64) -> sito_runtime::RuntimeGeneration {
+        sito_runtime::RuntimeGeneration::new(value)
     }
 
     #[test]

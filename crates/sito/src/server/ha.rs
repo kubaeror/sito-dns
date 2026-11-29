@@ -590,6 +590,7 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
                     // watermark is persisted, not here: a failed watermark
                     // write must keep a fresh slave's listeners unbound.
                     Ok(sito_ha::AppliedPush {
+                        config: merged.config,
                         document: merged.document,
                         previous: sito_ha::PreviousPushState {
                             config: live,
@@ -604,14 +605,15 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
 
     fn restore_previous<'a>(
         &'a self,
-        previous: sito_ha::PreviousPushState,
+        applied: sito_ha::AppliedPush,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let result = self.restore_previous_locked(previous).await;
+            let result = self.restore_previous_locked(applied).await;
             if let Err(detail) = &result {
-                // The pushed configuration could not be undone: the live
-                // configuration and `config.toml` may no longer agree. Surface
-                // a stable blocking reason instead of claiming readiness.
+                // The pushed configuration could not be undone safely: either
+                // the rollback itself failed or a newer node-local state was
+                // detected and preserved. Surface a stable blocking reason
+                // instead of claiming readiness.
                 self.ctx.readiness.set_listeners_unavailable(
                     "ha_watermark_diverged",
                     format!(
@@ -625,13 +627,49 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
 }
 
 impl HaConfigApplier {
-    /// Restores `previous` under the apply lock. See
+    /// Restores the previously captured state under the apply lock. See
     /// [`sito_ha::SlaveConfigApplier::restore_previous`].
-    async fn restore_previous_locked(
-        &self,
-        previous: sito_ha::PreviousPushState,
-    ) -> Result<(), String> {
+    async fn restore_previous_locked(&self, applied: sito_ha::AppliedPush) -> Result<(), String> {
+        let sito_ha::AppliedPush {
+            config: applied_config,
+            document: applied_document,
+            previous,
+        } = applied;
         let _apply_guard = self.ctx.apply_lock.lock().await;
+
+        // The watermark is written outside `apply_lock`. A node-local edit (or
+        // another apply) can commit in that window; restoring `previous` would
+        // silently discard it. Contain the race: only roll back when both the
+        // live configuration and config.toml still equal what this push
+        // applied. Otherwise preserve the newer state and report divergence.
+        //
+        // Containment, not an absolute no-serve guarantee: the pushed
+        // configuration stays live alongside the preserved local edit until
+        // the master retries with a newer bundle. Task 18 records this as
+        // accepted 2.0 debt.
+        let current_config = (**self.ctx.config.load()).clone();
+        if current_config != applied_config {
+            return Err(
+                "the live configuration changed after the push was applied and before its watermark failure; refusing to overwrite the newer node-local state"
+                    .to_string(),
+            );
+        }
+        let current_document = match tokio::fs::read_to_string(&self.ctx.config_path).await {
+            Ok(document) => Some(document),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "could not read the persisted configuration while checking the rollback window: {e}"
+                ));
+            }
+        };
+        if current_document.as_deref() != Some(applied_document.as_str()) {
+            return Err(
+                "config.toml changed after the push was applied and before its watermark failure; refusing to overwrite the newer node-local document"
+                    .to_string(),
+            );
+        }
+
         let document = match previous.document {
             sito_ha::PreviousPushDocument::Present(document) => document,
             sito_ha::PreviousPushDocument::Unreadable(reason) => {

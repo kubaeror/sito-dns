@@ -56,6 +56,8 @@ pub struct PreviousPushState {
 /// Result of a successful push apply/persist.
 #[derive(Debug)]
 pub struct AppliedPush {
+    /// The configuration that was applied and is live.
+    pub config: Config,
     /// Exact document that was applied and persisted.
     pub document: String,
     /// State captured under the apply lock before the push was applied.
@@ -123,24 +125,31 @@ pub trait SlaveConfigApplier: Send + Sync {
     /// persisted.
     ///
     /// Returns the exact document that was applied and persisted together with
-    /// the state captured before the apply, so the caller can record the
-    /// shared-configuration digest of what is actually live and undo the apply
-    /// if the applied-version watermark cannot be persisted.
+    /// the applied configuration and the state captured before the apply, so
+    /// the caller can record the shared-configuration digest of what is
+    /// actually live and undo the apply if the applied-version watermark cannot
+    /// be persisted.
     fn apply_and_persist<'a>(
         &'a self,
         merge: PushMerge<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<AppliedPush, PushApplyError>> + Send + 'a>>;
 
-    /// Restores the live configuration and document captured in `previous`.
+    /// Restores the live configuration and document captured in
+    /// `applied.previous`.
     ///
     /// Called only when the pushed configuration was applied but its
-    /// applied-version watermark could not be persisted: the push must not stay
-    /// live and unacknowledged. On failure the caller marks readiness with
-    /// `ha_watermark_diverged`; the implementation must also publish that
+    /// applied-version watermark could not be persisted. Implementations must
+    /// acquire the configuration apply lock and first verify that the current
+    /// live configuration and persisted document still equal `applied.config`
+    /// and `applied.document`. If a node-local edit or another apply landed in
+    /// the watermark-write window, a restore must be refused: publishing
+    /// `ha_watermark_diverged` and returning an error preserves that newer
+    /// state instead of overwriting it. On failure the caller marks readiness
+    /// with `ha_watermark_diverged`; the implementation must also publish that
     /// reason when it has access to server readiness.
     fn restore_previous<'a>(
         &'a self,
-        previous: PreviousPushState,
+        applied: AppliedPush,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
