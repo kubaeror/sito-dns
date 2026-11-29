@@ -485,6 +485,8 @@ pub struct HaPublishStatus {
     /// `queued`, `connected_no_delivery`, `no_slaves` or `failed`. Neither
     /// `queued` nor `connected_no_delivery` is delivery proof; delivery is
     /// confirmed by the slave ACK.
+    // `/config/reload` also returns `not_published` when it preserved
+    // restart-only fields and deliberately skipped the HA publish.
     pub status: String,
     /// Human-readable failure reason. Never contains secret material.
     #[serde(default, skip_serializing_if = "Option::is_none")]

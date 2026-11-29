@@ -18,7 +18,8 @@ use crate::auth::rbac::RequireAdmin;
 use crate::config_apply::{
     ApplyHooks, apply_and_persist_config, apply_and_persist_config_locked,
     apply_full_config_locked, ensure_no_restart_required, ensure_slave_shared_config_unchanged,
-    filter_apply_for, restart_required_field_names, validate_full_config,
+    filter_apply_for, preserve_restart_only, restart_required_field_names, restart_required_fields,
+    validate_full_config,
 };
 use crate::error::ProblemDetails;
 use crate::models::{
@@ -769,11 +770,15 @@ token = "ha-token"
 
         let original = (**ctx.config.load()).clone();
         let mut oversized = original.clone();
-        // `server.instance_name` is stripped by the HA sanitizer, so make the
-        // document large with a field that survives sanitization and does not
-        // affect the apply stages.
-        oversized.server.data_dir =
-            std::path::PathBuf::from(format!("/tmp/{}", "x".repeat(1_100_000)));
+        // Use a hot field that survives HA sanitization: `server.data_dir` is
+        // restart-only and would now be preserved (no publish attempted).
+        oversized.web = Some(
+            toml::from_str(&format!(
+                "public_url = \"https://example.test/{}\"",
+                "x".repeat(1_100_000)
+            ))
+            .unwrap(),
+        );
         let oversized_document = toml::to_string_pretty(&oversized).unwrap();
         assert!(
             oversized_document.len() > 1024 * 1024,
@@ -815,6 +820,167 @@ token = "ha-token"
                 .to_string()
                 .contains("does not match the running configuration"),
             "the B2 equality guard must reject the divergent republish: {publish_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The reload contract is 200 + `restart_required`: the file is
+    /// authoritative, hot fields apply, and restart-only values keep their
+    /// previous runtime values until the process restarts. They are not
+    /// HA-published because this node has not activated them.
+    #[tokio::test]
+    async fn test_reload_preserves_restart_only_fields_in_live_config() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_restart_only");
+        #[allow(unused_mut)]
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        let mut previous = (**ctx.config.load()).clone();
+        previous.server.role = "master".to_string();
+        previous.server.data_dir = std::path::PathBuf::from("/var/lib/sito-previous");
+        ctx.set_config(previous.clone());
+
+        let mut from_file = previous.clone();
+        from_file.server.role = "slave".to_string();
+        from_file.server.data_dir = std::path::PathBuf::from("/srv/sito-next");
+        let document = toml::to_string_pretty(&from_file).unwrap();
+        tokio::fs::write(&ctx.config_path, &document).await.unwrap();
+
+        #[cfg(feature = "ha")]
+        {
+            ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+                "reload-restart-only-test".to_string(),
+                0,
+                std::sync::Arc::new(
+                    sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+                ),
+                ctx.metrics.clone(),
+            ));
+        }
+
+        let Json(response) = reload_config(
+            admin(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+        )
+        .await
+        .expect("a restart-only reload must return 200");
+
+        assert_eq!(
+            response.restart_required,
+            vec!["server.role".to_string(), "server.data_dir".to_string()]
+        );
+        let live = ctx.config.load();
+        assert_eq!(
+            live.server.role, "master",
+            "server.role must not take effect before a restart"
+        );
+        assert_eq!(
+            live.server.data_dir, previous.server.data_dir,
+            "server.data_dir must not take effect before a restart"
+        );
+        assert_eq!(
+            ctx.runtime.snapshot().config.server.role,
+            "master",
+            "the published runtime generation must not carry the new role"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            document,
+            "the file remains authoritative"
+        );
+        let publish = response
+            .ha_publish
+            .expect("the response must explain the skipped publish");
+        assert_eq!(publish.status, "not_published");
+        assert!(
+            publish
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("server.role")),
+            "the report must name the unpublishable fields: {publish:?}"
+        );
+        #[cfg(feature = "ha")]
+        assert_eq!(
+            ctx.master_coordinator
+                .as_ref()
+                .expect("coordinator")
+                .get_current_version(),
+            0,
+            "a restart-only change must not advance the HA bundle version"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A hot-only reload still takes the normal apply-and-publish path.
+    #[tokio::test]
+    async fn test_reload_hot_change_still_applies_and_publishes() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_hot");
+        #[allow(unused_mut)]
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        let previous = (**ctx.config.load()).clone();
+
+        let mut from_file = previous.clone();
+        from_file.upstream.servers = vec!["9.9.9.9".to_string()];
+        let document = toml::to_string_pretty(&from_file).unwrap();
+        tokio::fs::write(&ctx.config_path, &document).await.unwrap();
+
+        #[cfg(feature = "ha")]
+        {
+            ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+                "reload-hot-test".to_string(),
+                0,
+                std::sync::Arc::new(
+                    sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+                ),
+                ctx.metrics.clone(),
+            ));
+        }
+
+        let Json(response) = reload_config(
+            admin(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+        )
+        .await
+        .expect("a hot reload must return 200");
+
+        assert!(
+            response.restart_required.is_empty(),
+            "a hot change must not require a restart: {:?}",
+            response.restart_required
+        );
+        assert_eq!(
+            ctx.config.load().upstream.servers,
+            vec!["9.9.9.9".to_string()]
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            document
+        );
+        #[cfg(feature = "ha")]
+        {
+            assert_eq!(
+                response
+                    .ha_publish
+                    .as_ref()
+                    .expect("the publish path must run")
+                    .status,
+                "no_slaves"
+            );
+            assert_eq!(
+                ctx.master_coordinator
+                    .as_ref()
+                    .expect("coordinator")
+                    .get_current_version(),
+                1,
+                "a hot reload must publish the new bundle"
+            );
+        }
+        #[cfg(not(feature = "ha"))]
+        assert!(
+            response.ha_publish.is_none(),
+            "no coordinator exists in a no-HA build"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1367,6 +1533,19 @@ laptop = "node-secret"
 }
 
 /// Reload configuration from disk without server restart.
+// The file is authoritative. Hot fields (DNS, upstream, filtering, clients,
+// rewrites, logging and the hot `[auth]`/`[web]` settings) are applied to the
+// live runtime. Restart-only fields — the set returned by
+// `GET /api/v2/config/restart-required` — are preserved from the previous
+// runtime until the process restarts; the response is `200` with
+// `restart_required` naming them.
+//
+// When any restart-only field changed, the document is deliberately not
+// HA-published: the runtime has not activated those values, so publishing its
+// snapshot would contradict the authoritative file. The response carries a
+// `not_published` HA report instead. A hot-only reload keeps the normal
+// publish/oversized-rollback path.
+//
 // The apply lock is held from the file read through the apply, the HA publish
 // and any oversized-bundle rollback, so a concurrent writer cannot read a
 // stale document or persist between those steps.
@@ -1406,55 +1585,74 @@ pub async fn reload_config(
     let parsed = Config::from_toml_str(&raw)
         .map_err(|e| ProblemDetails::bad_request(format!("Invalid configuration on disk: {e}")))?;
 
-    // Same deep validation and apply routine as every other write path.
+    // Same deep validation and apply routine as every other write path, but
+    // only the hot portion of the document may enter the live runtime. The
+    // file is authoritative; restart-only values keep their previous runtime
+    // values until a process restart and are not published to slaves.
     let previous = (**ctx.config.load()).clone();
-    let filter_apply = filter_apply_for(&previous, &parsed);
-    let mut report = apply_full_config_locked(&ctx, &parsed, filter_apply, hooks.as_dyn()).await?;
-    let (publish_result, retry_delay) = ctx.publish_bundle_with_retry().await;
-    match publish_result {
-        Ok(sito_ha_types::PublishOutcome::TooLarge { bytes, limit }) => {
-            // The document is already on disk; refuse to serve an
-            // unreplicable configuration and roll the live apply back.
-            if let Err(e) =
-                apply_full_config_locked(&ctx, &previous, filter_apply, hooks.as_dyn()).await
-            {
-                tracing::error!(
-                    error = %e.detail,
-                    "Failed to roll back an oversized HA reload"
-                );
+    let restart_required = restart_required_fields(&previous, &parsed);
+    let runtime_candidate = preserve_restart_only(&previous, &parsed);
+    let filter_apply = filter_apply_for(&previous, &runtime_candidate);
+    let mut report =
+        apply_full_config_locked(&ctx, &runtime_candidate, filter_apply, hooks.as_dyn()).await?;
+    report.restart_required = restart_required.clone();
+
+    if restart_required.is_empty() {
+        let (publish_result, retry_delay) = ctx.publish_bundle_with_retry().await;
+        match publish_result {
+            Ok(sito_ha_types::PublishOutcome::TooLarge { bytes, limit }) => {
+                // The document is already on disk; refuse to serve an
+                // unreplicable configuration and roll the live apply back.
+                if let Err(e) =
+                    apply_full_config_locked(&ctx, &previous, filter_apply, hooks.as_dyn()).await
+                {
+                    tracing::error!(
+                        error = %e.detail,
+                        "Failed to roll back an oversized HA reload"
+                    );
+                }
+                if let Err(e) = ctx.publish_bundle().await {
+                    // Expected while the rejected document remains on disk: the
+                    // B2 bundle-equality guard refuses a document that differs
+                    // from the restored live config. Keep the rollback fail-closed;
+                    // do not relax that guard to make this republish succeed.
+                    tracing::warn!(
+                        error = %e,
+                        "Restored the previous configuration after an oversized HA reload, but the rejected document on disk differs from it; the post-rollback republish is refused by the bundle-equality guard"
+                    );
+                }
+                return Err(ProblemDetails::bad_request(format!(
+                    "The configuration produces a {bytes}-byte HA bundle, above the {limit}-byte WebSocket replication limit; the previous configuration remains active"
+                )));
             }
-            if let Err(e) = ctx.publish_bundle().await {
-                // Expected while the rejected document remains on disk: the
-                // B2 bundle-equality guard refuses a document that differs
-                // from the restored live config. Keep the rollback fail-closed;
-                // do not relax that guard to make this republish succeed.
-                tracing::warn!(
-                    error = %e,
-                    "Restored the previous configuration after an oversized HA reload, but the rejected document on disk differs from it; the post-rollback republish is refused by the bundle-equality guard"
-                );
+            Ok(outcome) => {
+                if ctx.active_master_coordinator().is_some() {
+                    report.ha_publish =
+                        Some(crate::config_apply::HaPublishReport::from_outcome(outcome));
+                }
             }
-            return Err(ProblemDetails::bad_request(format!(
-                "The configuration produces a {bytes}-byte HA bundle, above the {limit}-byte WebSocket replication limit; the previous configuration remains active"
-            )));
-        }
-        Ok(outcome) => {
-            if ctx.active_master_coordinator().is_some() {
-                report.ha_publish =
-                    Some(crate::config_apply::HaPublishReport::from_outcome(outcome));
+            Err(e) => {
+                tracing::error!(error = %e, "HA publication failed after a config reload");
+                report.ha_publish = Some(crate::config_apply::HaPublishReport::failed_with_retry(
+                    e.to_string(),
+                    retry_delay,
+                ));
             }
         }
-        Err(e) => {
-            tracing::error!(error = %e, "HA publication failed after a config reload");
-            report.ha_publish = Some(crate::config_apply::HaPublishReport::failed_with_retry(
-                e.to_string(),
-                retry_delay,
-            ));
-        }
+    } else {
+        // The runtime has not activated the restart-only values, so publishing
+        // its snapshot would contradict the authoritative file and ship a
+        // bundle this node cannot serve. Skip the publish and report it.
+        report.ha_publish = Some(
+            crate::config_apply::HaPublishReport::not_published_for_restart_required(
+                &restart_required,
+            ),
+        );
     }
 
     Ok(Json(ConfigUpdateResponse {
         message: "Configuration reloaded from disk and applied".to_string(),
-        restart_required: report.restart_required,
+        restart_required,
         ha_publish: ha_publish_status(report.ha_publish),
     }))
 }
