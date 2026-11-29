@@ -1649,9 +1649,12 @@ nta = ["pushed.internal"]
         "a duplicate self-write event must not recompile the filter"
     );
 
-    // A changed watcher document is applied normally.
+    // A changed watcher document is applied normally. On a replica slave the
+    // shared configuration is master-owned, so the local edit uses a
+    // node-local, hot-reloadable field (`server.log_level`); a shared change
+    // such as `upstream.servers` is correctly rejected with the 409 contract.
     let mut changed = (**ctx.config.load()).clone();
-    changed.upstream.servers = vec!["8.8.8.8".to_string()];
+    changed.server.log_level = "debug".to_string();
     let changed_document = toml::to_string_pretty(&changed).unwrap();
     tokio::fs::write(&ctx.config_path, &changed_document)
         .await
@@ -1662,10 +1665,7 @@ nta = ["pushed.internal"]
         ConfigFileApplyOutcome::Applied(_) => {}
         other => panic!("a changed watcher document must be applied, got {other:?}"),
     }
-    assert_eq!(
-        ctx.runtime.snapshot().config.upstream.servers,
-        vec!["8.8.8.8".to_string()]
-    );
+    assert_eq!(ctx.runtime.snapshot().config.server.log_level, "debug");
     assert_eq!(
         filter_compile_count(&ctx.metrics),
         filter_compiles_before + 1
