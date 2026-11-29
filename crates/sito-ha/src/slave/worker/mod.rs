@@ -30,6 +30,38 @@ pub struct MergedPushConfig {
     pub document: String,
 }
 
+/// Exact on-disk document captured before a push was applied.
+///
+/// `Missing` and `Unreadable` are distinct: a restore may remove a file that
+/// did not exist, but must never delete one it could not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousPushDocument {
+    /// The file existed and was read.
+    Present(String),
+    /// The file did not exist before the push.
+    Missing,
+    /// The file existed but could not be read; a restore must fail instead of
+    /// deleting the only copy.
+    Unreadable(String),
+}
+
+/// State replaced by a successful push, used to undo it when the
+/// applied-version watermark cannot be persisted.
+#[derive(Debug)]
+pub struct PreviousPushState {
+    pub config: Config,
+    pub document: PreviousPushDocument,
+}
+
+/// Result of a successful push apply/persist.
+#[derive(Debug)]
+pub struct AppliedPush {
+    /// Exact document that was applied and persisted.
+    pub document: String,
+    /// State captured under the apply lock before the push was applied.
+    pub previous: PreviousPushState,
+}
+
 /// Future returned by a [`PushMerge`] builder.
 ///
 /// It borrows the live node-local snapshot passed to the builder, so it cannot
@@ -90,12 +122,26 @@ pub trait SlaveConfigApplier: Send + Sync {
     /// rolled back to the previous configuration and no document may have been
     /// persisted.
     ///
-    /// Returns the exact document that was applied and persisted so the caller
-    /// can record the shared-configuration digest of what is actually live.
+    /// Returns the exact document that was applied and persisted together with
+    /// the state captured before the apply, so the caller can record the
+    /// shared-configuration digest of what is actually live and undo the apply
+    /// if the applied-version watermark cannot be persisted.
     fn apply_and_persist<'a>(
         &'a self,
         merge: PushMerge<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, PushApplyError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<AppliedPush, PushApplyError>> + Send + 'a>>;
+
+    /// Restores the live configuration and document captured in `previous`.
+    ///
+    /// Called only when the pushed configuration was applied but its
+    /// applied-version watermark could not be persisted: the push must not stay
+    /// live and unacknowledged. On failure the caller marks readiness with
+    /// `ha_watermark_diverged`; the implementation must also publish that
+    /// reason when it has access to server readiness.
+    fn restore_previous<'a>(
+        &'a self,
+        previous: PreviousPushState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 /// Active server handles that the slave atomically updates when a new bundle is applied.

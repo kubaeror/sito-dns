@@ -2360,7 +2360,12 @@ async fn test_ha_push_merge_holds_apply_lock_and_preserves_concurrent_local_edit
     });
 
     let push_applier = applier.clone();
-    let push = tokio::spawn(async move { push_applier.apply_and_persist(merge).await });
+    let push = tokio::spawn(async move {
+        push_applier
+            .apply_and_persist(merge)
+            .await
+            .map(|applied| applied.document)
+    });
 
     tokio::time::timeout(Duration::from_secs(5), merge_entered_rx)
         .await
@@ -2466,7 +2471,12 @@ async fn test_ha_push_does_not_use_a_snapshot_read_before_apply_lock() {
     // here before reading the live snapshot; a stale pre-lock read happens now.
     let guard = ctx.lock_config_apply().await;
     let push_applier = applier.clone();
-    let push = tokio::spawn(async move { push_applier.apply_and_persist(merge).await });
+    let push = tokio::spawn(async move {
+        push_applier
+            .apply_and_persist(merge)
+            .await
+            .map(|applied| applied.document)
+    });
     // Give the spawned task time to run up to its lock acquisition (or, under
     // the stale-read mutation, to capture the pre-edit snapshot and block).
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2502,6 +2512,110 @@ async fn test_ha_push_does_not_use_a_snapshot_read_before_apply_lock() {
     assert_eq!(
         ctx.config.load().upstream.servers,
         vec!["9.9.9.9".to_string()]
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// S5: the production applier exposes a restore path that puts both the live
+/// configuration and `config.toml` back to the state captured before a push.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_ha_applier_restore_previous_config_and_document() {
+    use sito_ha::SlaveConfigApplier as _;
+
+    let dir = sito_api::test_support::temp_dir("sito_ha_restore_previous");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+
+    let mut previous = (**ctx.config.load()).clone();
+    previous.upstream.servers = vec!["8.8.8.8".to_string()];
+    previous.filtering.custom_rules = vec!["||previous-rule.example^".to_string()];
+    ctx.set_config(previous.clone());
+    let previous_document = toml::to_string_pretty(&previous).unwrap();
+    tokio::fs::write(&ctx.config_path, &previous_document)
+        .await
+        .unwrap();
+
+    let applier = HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks));
+    applier.mark_listeners_ready();
+
+    let merge: sito_ha::PushMerge<'_> = Box::new(|live: &Config| {
+        let mut config = live.clone();
+        config.upstream.servers = vec!["9.9.9.9".to_string()];
+        Box::pin(async move {
+            let document = toml::to_string_pretty(&config).expect("serialize merged config");
+            Ok(sito_ha::MergedPushConfig { config, document })
+        })
+    });
+
+    let applied = applier
+        .apply_and_persist(merge)
+        .await
+        .expect("the push must apply");
+    assert_eq!(
+        ctx.config.load().upstream.servers,
+        vec!["9.9.9.9".to_string()]
+    );
+
+    applier
+        .restore_previous(applied.previous)
+        .await
+        .expect("the previous configuration and document must be restored");
+
+    assert_eq!(
+        ctx.config.load().upstream.servers,
+        vec!["8.8.8.8".to_string()],
+        "the live configuration must be restored"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+        previous_document,
+        "the exact previous document must be restored"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// S5: a restore that cannot read the previous document must not delete it and
+/// must publish a stable `ha_watermark_diverged` listener readiness reason.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_ha_applier_restore_failure_marks_ha_watermark_diverged() {
+    use sito_ha::SlaveConfigApplier as _;
+
+    let dir = sito_api::test_support::temp_dir("sito_ha_restore_diverged");
+    let ctx = sito_api::test_support::mock_context(&dir).await;
+    let mut previous = (**ctx.config.load()).clone();
+    previous.upstream.servers = vec!["8.8.8.8".to_string()];
+    let previous_document = toml::to_string_pretty(&previous).unwrap();
+    tokio::fs::write(&ctx.config_path, &previous_document)
+        .await
+        .unwrap();
+
+    let applier = HaConfigApplier::new(ctx.clone(), Arc::new(HaTestNoopHooks));
+    applier.mark_listeners_ready();
+
+    let error = applier
+        .restore_previous(sito_ha::PreviousPushState {
+            config: previous,
+            document: sito_ha::PreviousPushDocument::Unreadable(
+                "permission denied while reading config.toml".to_string(),
+            ),
+        })
+        .await
+        .expect_err("an unreadable previous document must fail the restore");
+    assert!(
+        error.contains("could not be read"),
+        "the restore error must explain the unreadable document: {error}"
+    );
+
+    let listeners = ctx.readiness.listeners();
+    assert!(!listeners.ready, "the node must not claim readiness");
+    assert_eq!(listeners.code, Some("ha_watermark_diverged"));
+    assert_eq!(
+        tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+        previous_document,
+        "an unreadable previous document must never be deleted or overwritten by a failed restore"
     );
 
     let _ = tokio::fs::remove_dir_all(&dir).await;

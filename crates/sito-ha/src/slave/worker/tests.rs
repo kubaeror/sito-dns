@@ -36,17 +36,21 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 /// the worker tests: apply to the live handles, persist, and roll back when the
 /// write fails.
 pub(crate) mod test_support {
-    use crate::slave::worker::SlaveConfigApplier;
+    use crate::slave::worker::{
+        AppliedPush, PreviousPushDocument, PreviousPushState, SlaveConfigApplier,
+    };
     use sito_filter::HostsFilterEngine;
     use std::future::Future;
     use std::path::PathBuf;
     use std::pin::Pin;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     pub(crate) struct TestApplier {
         runtime: Arc<sito_runtime::RuntimeState>,
         filter: Arc<HostsFilterEngine>,
         config_path: Option<PathBuf>,
+        fail_restore: bool,
+        divergence: Arc<Mutex<Option<String>>>,
     }
 
     impl TestApplier {
@@ -59,7 +63,68 @@ pub(crate) mod test_support {
                 runtime,
                 filter,
                 config_path,
+                fail_restore: false,
+                divergence: Arc::new(Mutex::new(None)),
             }
+        }
+
+        /// Variant whose restore path always fails, to exercise the
+        /// `ha_watermark_diverged` readiness signal.
+        pub(crate) fn with_failing_restore(
+            runtime: Arc<sito_runtime::RuntimeState>,
+            filter: Arc<HostsFilterEngine>,
+            config_path: Option<PathBuf>,
+        ) -> Self {
+            Self {
+                fail_restore: true,
+                ..Self::new(runtime, filter, config_path)
+            }
+        }
+
+        /// Records the readiness reason this applier would publish on restore
+        /// failure (production publishes it through `ctx.readiness`).
+        pub(crate) fn divergence(&self) -> Option<String> {
+            self.divergence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        async fn install_config(
+            &self,
+            config: &sito_core::config::Config,
+            previous: &sito_runtime::RuntimeSnapshot,
+        ) -> Result<(), crate::slave::worker::PushApplyError> {
+            self.filter
+                .reload_with_config(&config.filtering)
+                .await
+                .map_err(|e| crate::slave::worker::PushApplyError::Apply(e.to_string()))?;
+
+            let clients: sito_clients::ClientsConfig = match config.clients.as_ref() {
+                Some(value) => value
+                    .clone()
+                    .try_into()
+                    .map_err(|e| crate::slave::worker::PushApplyError::Apply(format!("{e}")))?,
+                None => sito_clients::ClientsConfig::default(),
+            };
+            let rewrites: sito_rewrites::RewritesConfig = match config.rewrites.as_ref() {
+                Some(value) => value
+                    .clone()
+                    .try_into()
+                    .map_err(|e| crate::slave::worker::PushApplyError::Apply(format!("{e}")))?,
+                None => sito_rewrites::RewritesConfig::default(),
+            };
+            self.runtime.replace(sito_runtime::RuntimeSnapshot {
+                config: Arc::new(config.clone()),
+                clients: Arc::new(sito_clients::ClientRegistry::with_stores(
+                    clients,
+                    previous.clients.routeros_leases_store(),
+                    previous.clients.unidentified_store(),
+                )),
+                rewrites: Arc::new(sito_rewrites::RewriteTable::new(rewrites)),
+                ..previous.clone()
+            });
+            Ok(())
         }
     }
 
@@ -69,13 +134,23 @@ pub(crate) mod test_support {
             merge: crate::slave::worker::PushMerge<'a>,
         ) -> Pin<
             Box<
-                dyn Future<Output = Result<String, crate::slave::worker::PushApplyError>>
+                dyn Future<Output = Result<AppliedPush, crate::slave::worker::PushApplyError>>
                     + Send
                     + 'a,
             >,
         > {
             Box::pin(async move {
                 let live = self.runtime.snapshot().config.clone();
+                let previous_document = match self.config_path.as_deref() {
+                    Some(path) => match tokio::fs::read_to_string(path).await {
+                        Ok(document) => PreviousPushDocument::Present(document),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            PreviousPushDocument::Missing
+                        }
+                        Err(e) => PreviousPushDocument::Unreadable(e.to_string()),
+                    },
+                    None => PreviousPushDocument::Missing,
+                };
                 let crate::slave::worker::MergedPushConfig { config, document } = merge(&live)
                     .await
                     .map_err(crate::slave::worker::PushApplyError::Merge)?;
@@ -83,55 +158,71 @@ pub(crate) mod test_support {
                 let previous = self.runtime.snapshot();
                 let previous_config = previous.config.clone();
 
-                self.filter
-                    .reload_with_config(&cfg.filtering)
-                    .await
-                    .map_err(|e| crate::slave::worker::PushApplyError::Apply(e.to_string()))?;
-
-                let clients: sito_clients::ClientsConfig = match cfg.clients.as_ref() {
-                    Some(value) => value
-                        .clone()
-                        .try_into()
-                        .map_err(|e| crate::slave::worker::PushApplyError::Apply(format!("{e}")))?,
-                    None => sito_clients::ClientsConfig::default(),
-                };
-                let rewrites: sito_rewrites::RewritesConfig = match cfg.rewrites.as_ref() {
-                    Some(value) => value
-                        .clone()
-                        .try_into()
-                        .map_err(|e| crate::slave::worker::PushApplyError::Apply(format!("{e}")))?,
-                    None => sito_rewrites::RewritesConfig::default(),
-                };
-                self.runtime.replace(sito_runtime::RuntimeSnapshot {
-                    config: Arc::new(cfg.clone()),
-                    clients: Arc::new(sito_clients::ClientRegistry::with_stores(
-                        clients,
-                        previous.clients.routeros_leases_store(),
-                        previous.clients.unidentified_store(),
-                    )),
-                    rewrites: Arc::new(sito_rewrites::RewriteTable::new(rewrites)),
-                    ..(*previous).clone()
-                });
+                self.install_config(cfg, &previous).await?;
 
                 if let Some(path) = self.config_path.as_deref()
                     && let Err(e) = tokio::fs::write(path, &document).await
                 {
                     // Persist failures must leave the live configuration
                     // untouched, exactly like the production applier.
-                    self.runtime.replace((*previous).clone());
-                    if let Err(reload_err) = self
-                        .filter
-                        .reload_with_config(&previous_config.filtering)
-                        .await
+                    if let Err(restore_err) = self.install_config(&previous_config, &previous).await
                     {
                         tracing::error!(
-                            error = %reload_err,
-                            "Failed to restore the previous filter configuration after a persist failure"
+                            error = %restore_err,
+                            "Failed to restore the previous configuration after a persist failure"
                         );
                     }
                     return Err(crate::slave::worker::PushApplyError::Apply(e.to_string()));
                 }
-                Ok(document)
+                Ok(AppliedPush {
+                    document,
+                    previous: PreviousPushState {
+                        config: (*previous_config).clone(),
+                        document: previous_document,
+                    },
+                })
+            })
+        }
+
+        fn restore_previous<'a>(
+            &'a self,
+            previous: PreviousPushState,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                if self.fail_restore {
+                    let reason = "simulated restore failure".to_string();
+                    *self
+                        .divergence
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("ha_watermark_diverged: {reason}"));
+                    return Err(reason);
+                }
+                let live = self.runtime.snapshot();
+                self.install_config(&previous.config, &live)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match (&previous.document, self.config_path.as_deref()) {
+                    (PreviousPushDocument::Present(document), Some(path)) => {
+                        tokio::fs::write(path, document)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    (PreviousPushDocument::Missing, Some(path)) => {
+                        if let Err(e) = tokio::fs::remove_file(path).await
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            return Err(e.to_string());
+                        }
+                    }
+                    (PreviousPushDocument::Unreadable(reason), _) => {
+                        return Err(format!(
+                            "the previous configuration document could not be read: {reason}"
+                        ));
+                    }
+                    (_, None) => {}
+                }
+                Ok(())
             })
         }
     }
@@ -246,7 +337,8 @@ impl SlaveConfigApplier for RecordingApplier {
     fn apply_and_persist<'a>(
         &'a self,
         merge: super::PushMerge<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, super::PushApplyError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<super::AppliedPush, super::PushApplyError>> + Send + 'a>>
+    {
         Box::pin(async move {
             let live = Config::default();
             let merged = merge(&live).await.map_err(super::PushApplyError::Merge)?;
@@ -261,8 +353,21 @@ impl SlaveConfigApplier for RecordingApplier {
                 state: self.tracker.get_state(),
                 version: self.tracker.get_version(),
             });
-            Ok(merged.document)
+            Ok(super::AppliedPush {
+                document: merged.document,
+                previous: super::PreviousPushState {
+                    config: live,
+                    document: super::PreviousPushDocument::Missing,
+                },
+            })
         })
+    }
+
+    fn restore_previous<'a>(
+        &'a self,
+        _previous: super::PreviousPushState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -272,12 +377,20 @@ impl SlaveConfigApplier for FailingApplier {
     fn apply_and_persist<'a>(
         &'a self,
         _merge: super::PushMerge<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, super::PushApplyError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<super::AppliedPush, super::PushApplyError>> + Send + 'a>>
+    {
         Box::pin(async {
             Err(super::PushApplyError::Apply(
                 "listener rebind failed".to_string(),
             ))
         })
+    }
+
+    fn restore_previous<'a>(
+        &'a self,
+        _previous: super::PreviousPushState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("nothing to restore".to_string()) })
     }
 }
 
@@ -2949,6 +3062,174 @@ fn test_stats_report_carries_window_deltas_not_lifetime_totals() {
         }
         other => panic!("expected a StatsReport, got {other:?}"),
     }
+}
+
+/// S5: a push whose applied-version watermark cannot be persisted must not stay
+/// live. The applier is asked to restore the exact previous configuration and
+/// document, the version/term do not advance, and the DNS gate stays closed.
+#[tokio::test]
+async fn test_watermark_failure_does_not_leave_pushed_config_live() {
+    let signing_key = crate::crypto::Ed25519SigningKey::generate().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "sito_ha_watermark_rollback_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let watermark_dir = dir.join("watermarks");
+    tokio::fs::create_dir_all(&watermark_dir).await.unwrap();
+
+    let previous_document = "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"8.8.8.8\"]\n[filtering]\ncustom_rules = [\"||previous-rule.example^\"]\n";
+    let config_path = dir.join("config.toml");
+    tokio::fs::write(&config_path, previous_document)
+        .await
+        .unwrap();
+
+    let tracker = SlaveStatusTracker::new("slave-watermark-rollback".to_string(), 0, None)
+        .with_watermark_path(watermark_dir.join("ha_watermark.toml"))
+        .unwrap();
+    let (gate_tx, mut gate_rx) = mpsc::unbounded_channel();
+    tracker.set_dns_starter(gate_tx);
+
+    let handles = test_handles(Some(config_path.clone())).await;
+    let previous_config = handles.runtime.snapshot().config.clone();
+
+    // Sabotage only the watermark path: its parent becomes a regular file, so
+    // the atomic watermark write fails while the configuration file stays
+    // writable for the rollback.
+    tokio::fs::remove_dir_all(&watermark_dir).await.unwrap();
+    tokio::fs::write(&watermark_dir, b"not-a-directory")
+        .await
+        .unwrap();
+
+    let pushed_toml =
+        "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"9.9.9.9\"]\n";
+    let push =
+        build_and_sign_push(&test_bundle(10, pushed_toml, None, None), &signing_key).unwrap();
+    let error = apply_config_push(&push, &tracker, &handles, &signing_key.public_key())
+        .await
+        .expect_err("the watermark write must fail and the push must not be acknowledged");
+    assert!(
+        matches!(error, HaError::Rollback(_)),
+        "a watermark failure must return Rollback, got {error:?}"
+    );
+
+    assert_eq!(
+        tracker.get_version(),
+        0,
+        "a failed watermark write must not advance the applied version"
+    );
+    assert_eq!(tracker.get_term(), 0);
+    assert_eq!(tracker.get_state(), SlaveState::Degraded);
+    assert!(!tracker.has_applied_bundle());
+    assert!(
+        gate_rx.try_recv().is_err(),
+        "a rolled-back push must not open the DNS gate"
+    );
+
+    let live = handles.runtime.snapshot().config.clone();
+    assert_eq!(
+        live.upstream.servers, previous_config.upstream.servers,
+        "the pushed configuration must be rolled back out of the live snapshot"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(&config_path).await.unwrap(),
+        previous_document,
+        "the previous document must be restored on disk"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+/// S5: when the rollback itself fails, the node must surface a stable
+/// `ha_watermark_diverged` readiness reason and a degraded tracker instead of
+/// claiming the push was rejected cleanly.
+#[tokio::test]
+async fn test_watermark_failure_rollback_failure_marks_ha_watermark_diverged() {
+    use crate::slave::worker::test_support::TestApplier;
+
+    let signing_key = crate::crypto::Ed25519SigningKey::generate().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "sito_ha_watermark_diverged_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let watermark_dir = dir.join("watermarks");
+    tokio::fs::create_dir_all(&watermark_dir).await.unwrap();
+
+    let previous_document = "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"8.8.8.8\"]\n[filtering]\ncustom_rules = [\"||previous-rule.example^\"]\n";
+    let config_path = dir.join("config.toml");
+    tokio::fs::write(&config_path, previous_document)
+        .await
+        .unwrap();
+
+    let tracker = SlaveStatusTracker::new("slave-watermark-diverged".to_string(), 0, None)
+        .with_watermark_path(watermark_dir.join("ha_watermark.toml"))
+        .unwrap();
+
+    let mut handles = test_handles(Some(config_path.clone())).await;
+    let applier = Arc::new(TestApplier::with_failing_restore(
+        handles.runtime.clone(),
+        handles.filter.clone(),
+        handles.config_path.clone(),
+    ));
+    handles.applier = applier.clone();
+
+    tokio::fs::remove_dir_all(&watermark_dir).await.unwrap();
+    tokio::fs::write(&watermark_dir, b"not-a-directory")
+        .await
+        .unwrap();
+
+    let pushed_toml =
+        "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"9.9.9.9\"]\n";
+    let push =
+        build_and_sign_push(&test_bundle(11, pushed_toml, None, None), &signing_key).unwrap();
+    let error = apply_config_push(&push, &tracker, &handles, &signing_key.public_key())
+        .await
+        .expect_err("watermark write and rollback both fail");
+    let HaError::Rollback(detail) = error else {
+        panic!("expected Rollback, got {error:?}");
+    };
+    assert!(
+        detail.contains("ha_watermark_diverged"),
+        "the rejected ACK must name the divergence: {detail}"
+    );
+
+    assert_eq!(tracker.get_version(), 0);
+    assert_eq!(tracker.get_state(), SlaveState::Degraded);
+    let readiness = tracker.readiness();
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ha_watermark_diverged"),
+        "HA readiness must expose the stable divergence code: {readiness:?}"
+    );
+    let divergence = applier
+        .divergence()
+        .expect("the applier must publish the readiness divergence reason");
+    assert!(
+        divergence.contains("ha_watermark_diverged"),
+        "server readiness must use the stable code: {divergence}"
+    );
+
+    // The failed rollback is observable precisely because the pushed state is
+    // still live and on disk; readiness/degraded state carries the warning.
+    assert_eq!(
+        handles.runtime.snapshot().config.upstream.servers,
+        vec!["9.9.9.9".to_string()]
+    );
+    let persisted = tokio::fs::read_to_string(&config_path).await.unwrap();
+    let persisted = Config::from_toml_str(&persisted).expect("persisted pushed config parses");
+    assert_eq!(persisted.upstream.servers, vec!["9.9.9.9".to_string()]);
+    assert_ne!(
+        persisted.upstream.servers,
+        vec!["8.8.8.8".to_string()],
+        "the failed rollback must leave the pushed document on disk"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 /// The startup DNS gate opens only after apply + persist + watermark. A

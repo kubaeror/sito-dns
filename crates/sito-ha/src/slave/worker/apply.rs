@@ -235,8 +235,8 @@ pub async fn apply_config_push(
     // in-memory apply back when the persist fails, so on `Err` nothing has
     // changed durably or live, the version does not advance, and the caller
     // ACKs `applied: false`.
-    let document = match handles.applier.apply_and_persist(merge).await {
-        Ok(document) => document,
+    let applied = match handles.applier.apply_and_persist(merge).await {
+        Ok(applied) => applied,
         Err(PushApplyError::Merge(error)) => {
             // The merge callback already recorded the degraded reason.
             return Err(error);
@@ -251,6 +251,8 @@ pub async fn apply_config_push(
             return Err(HaError::Rollback(reason));
         }
     };
+    let document = applied.document;
+    let previous = applied.previous;
 
     // Persist the applied-version watermark and the digest of the shared
     // projection of the document that was applied before acknowledging: a
@@ -269,29 +271,49 @@ pub async fn apply_config_push(
         error!(
             error = %e,
             version = bundle.version,
-            "Configuration was applied but the watermark could not be persisted; refusing to acknowledge"
+            "Configuration was applied but the watermark could not be persisted; rolling back instead of acknowledging"
         );
-        tracker.mark_degraded(reason.clone());
-        return Err(HaError::Rollback(reason));
+        // The push is applied and persisted but cannot be recorded durably as
+        // applied. Leaving it live would serve (and silently keep) a
+        // configuration the master was told was not applied. Restore the exact
+        // previous live configuration and document before refusing the ACK.
+        match handles.applier.restore_previous(previous).await {
+            Ok(()) => {
+                tracker.mark_degraded(reason.clone());
+                Err(HaError::Rollback(reason))
+            }
+            Err(restore_error) => {
+                let detail = format!(
+                    "ha_watermark_diverged: the pushed configuration was applied but its applied-version watermark could not be persisted ({e}) and rolling the push back failed ({restore_error}); the live configuration and config.toml may not match the last acknowledged bundle"
+                );
+                error!(
+                    error = %restore_error,
+                    "Failed to restore the previous configuration after a watermark failure; the slave is diverged"
+                );
+                tracker.mark_degraded(detail.clone());
+                Err(HaError::Rollback(detail))
+            }
+        }
+    } else {
+        // Mark tracker as synced (a successful apply is the only path that
+        // clears a `Degraded` state).
+        tracker.mark_synced_with_term(bundle.version, bundle.term);
+        // Only now, after the apply, the durable persist and the watermark
+        // write, may a fresh slave start its DNS listeners. A rejected bundle,
+        // a failed watermark write or a failed rollback never reaches this
+        // point.
+        tracker.signal_dns_ready();
+        #[allow(clippy::cast_precision_loss)]
+        handles
+            .metrics
+            .set_ha_config_version(&tracker.instance_name, bundle.version as f64);
+
+        info!(
+            instance = %tracker.instance_name,
+            version = bundle.version,
+            "Successfully applied and synchronized configuration bundle from master"
+        );
+
+        Ok(bundle.version)
     }
-
-    // Mark tracker as synced (a successful apply is the only path that clears
-    // a `Degraded` state).
-    tracker.mark_synced_with_term(bundle.version, bundle.term);
-    // Only now, after the apply, the durable persist and the watermark write,
-    // may a fresh slave start its DNS listeners. A rejected bundle or a failed
-    // watermark write never reaches this point.
-    tracker.signal_dns_ready();
-    #[allow(clippy::cast_precision_loss)]
-    handles
-        .metrics
-        .set_ha_config_version(&tracker.instance_name, bundle.version as f64);
-
-    info!(
-        instance = %tracker.instance_name,
-        version = bundle.version,
-        "Successfully applied and synchronized configuration bundle from master"
-    );
-
-    Ok(bundle.version)
 }

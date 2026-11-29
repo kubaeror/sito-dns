@@ -521,7 +521,11 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
         &'a self,
         merge: sito_ha::PushMerge<'a>,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, sito_ha::PushApplyError>> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = Result<sito_ha::AppliedPush, sito_ha::PushApplyError>>
+                + Send
+                + 'a,
+        >,
     > {
         // Never acknowledge a push before the listener generation and shared
         // rate limiters exist: otherwise a listener/rate-limit change would be
@@ -546,6 +550,17 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
             // no longer be overwritten in between.
             let _apply_guard = self.ctx.apply_lock.lock().await;
             let live = (**self.ctx.config.load()).clone();
+            // Capture the exact document this push replaces before touching
+            // anything. The slave worker uses it to undo the apply when the
+            // applied-version watermark cannot be persisted, so the push never
+            // stays live and unacknowledged.
+            let previous_document = match tokio::fs::read_to_string(&self.ctx.config_path).await {
+                Ok(document) => sito_ha::PreviousPushDocument::Present(document),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    sito_ha::PreviousPushDocument::Missing
+                }
+                Err(e) => sito_ha::PreviousPushDocument::Unreadable(e.to_string()),
+            };
             let merged = merge(&live).await.map_err(sito_ha::PushApplyError::Merge)?;
 
             // A restart-only field cannot take effect in this process. The HA
@@ -574,10 +589,91 @@ impl sito_ha::SlaveConfigApplier for HaConfigApplier {
                     // DNS ungating lives in the slave worker after the
                     // watermark is persisted, not here: a failed watermark
                     // write must keep a fresh slave's listeners unbound.
-                    Ok(merged.document)
+                    Ok(sito_ha::AppliedPush {
+                        document: merged.document,
+                        previous: sito_ha::PreviousPushState {
+                            config: live,
+                            document: previous_document,
+                        },
+                    })
                 }
                 Err(e) => Err(sito_ha::PushApplyError::Apply(e.detail)),
             }
         })
+    }
+
+    fn restore_previous<'a>(
+        &'a self,
+        previous: sito_ha::PreviousPushState,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let result = self.restore_previous_locked(previous).await;
+            if let Err(detail) = &result {
+                // The pushed configuration could not be undone: the live
+                // configuration and `config.toml` may no longer agree. Surface
+                // a stable blocking reason instead of claiming readiness.
+                self.ctx.readiness.set_listeners_unavailable(
+                    "ha_watermark_diverged",
+                    format!(
+                        "the pushed configuration could not be rolled back after its watermark failed to persist: {detail}"
+                    ),
+                );
+            }
+            result
+        })
+    }
+}
+
+impl HaConfigApplier {
+    /// Restores `previous` under the apply lock. See
+    /// [`sito_ha::SlaveConfigApplier::restore_previous`].
+    async fn restore_previous_locked(
+        &self,
+        previous: sito_ha::PreviousPushState,
+    ) -> Result<(), String> {
+        let _apply_guard = self.ctx.apply_lock.lock().await;
+        let document = match previous.document {
+            sito_ha::PreviousPushDocument::Present(document) => document,
+            sito_ha::PreviousPushDocument::Unreadable(reason) => {
+                return Err(format!(
+                    "the previous configuration document could not be read before the push ({reason}); refusing to overwrite or delete it"
+                ));
+            }
+            sito_ha::PreviousPushDocument::Missing => {
+                // Re-apply the previous live configuration, then remove the
+                // document this push created: previously there was no file.
+                let document = toml::to_string_pretty(&previous.config)
+                    .map_err(|e| format!("failed to serialize the previous configuration: {e}"))?;
+                sito_api::config_apply::apply_and_persist_document_rejecting_restart_locked(
+                    &self.ctx,
+                    &previous.config,
+                    &document,
+                    sito_api::config_apply::FilterApply::Sync,
+                    Some(&*self.hooks),
+                )
+                .await
+                .map_err(|e| e.detail)?;
+                return match tokio::fs::remove_file(&self.ctx.config_path).await {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(format!(
+                        "failed to remove the pushed configuration document after restoring the previous live configuration: {e}"
+                    )),
+                };
+            }
+        };
+
+        // Re-applying the previous configuration also re-persists the exact
+        // previous document atomically, so live and file are restored together.
+        sito_api::config_apply::apply_and_persist_document_rejecting_restart_locked(
+            &self.ctx,
+            &previous.config,
+            &document,
+            sito_api::config_apply::FilterApply::Sync,
+            Some(&*self.hooks),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.detail)
     }
 }

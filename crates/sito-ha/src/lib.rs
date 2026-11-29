@@ -55,7 +55,10 @@ pub use readiness::{HaReadiness, HaReadinessState};
 pub use rotation::{
     HA_STATE_FILE, SIGNING_KEY_FILE, SigningKeyRotation, rotate_master_signing_key,
 };
-pub use slave::worker::{MergedPushConfig, PushApplyError, PushMerge};
+pub use slave::worker::{
+    AppliedPush, MergedPushConfig, PreviousPushDocument, PreviousPushState, PushApplyError,
+    PushMerge,
+};
 pub use slave::{
     SlaveAppHandles, SlaveConfigApplier, SlaveState, SlaveStatusTracker, apply_config_push,
     spawn_slave_worker,
