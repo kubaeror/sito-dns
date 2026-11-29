@@ -104,6 +104,23 @@ impl ProblemDetails {
         problem
     }
 
+    /// Builds the 500 used when a candidate could not be persisted and the
+    /// in-memory rollback to the previous configuration also failed.
+    ///
+    /// The live runtime and the on-disk document may now disagree; the stable
+    /// type tells clients and health checks this is not an ordinary write
+    /// failure.
+    #[must_use]
+    pub fn config_diverged(detail: impl Into<String>) -> Self {
+        let mut problem = Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Configuration Diverged",
+            detail,
+        );
+        problem.error_type = "urn:sito:config:diverged".to_string();
+        problem
+    }
+
     pub fn internal_error(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,

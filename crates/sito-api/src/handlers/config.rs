@@ -683,10 +683,7 @@ token = "ha-token"
                 }
             })
             .await;
-        let leaked_guard = match acquired_while_publishing {
-            Ok(guard) => guard,
-            Err(_) => None,
-        };
+        let leaked_guard = acquired_while_publishing.unwrap_or_default();
         assert!(
             leaked_guard.is_none(),
             "reload must hold the apply lock across the HA publish and rollback"

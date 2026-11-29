@@ -801,10 +801,22 @@ async fn apply_and_persist_document_locked(
         if let Err(rollback_err) =
             apply_full_config_locked(ctx, &previous, filter_apply, hooks).await
         {
-            tracing::error!(
-                error = %rollback_err.detail,
-                "Failed to roll back in-memory configuration after persist failure"
+            // The candidate is live but the previous document is still on
+            // disk (the persist failed). Neither side can be trusted to
+            // describe the running state: publish a blocking readiness reason
+            // and a stable problem type instead of a generic persist error.
+            let detail = format!(
+                "the candidate configuration could not be persisted ({}) and the in-memory rollback to the previous configuration also failed ({}); the live runtime is the candidate while config.toml still holds the previous document. Re-read the configuration and restart the service once they agree",
+                e.detail, rollback_err.detail
             );
+            tracing::error!(
+                persist_error = %e.detail,
+                rollback_error = %rollback_err.detail,
+                "Configuration persist and rollback both failed; live and on-disk state diverged"
+            );
+            ctx.readiness
+                .set_listeners_unavailable("config_divergence", detail.clone());
+            return Err(ProblemDetails::config_diverged(detail));
         }
         return Err(e);
     }
@@ -1124,7 +1136,7 @@ pub(crate) fn problem_from_apply(error: ApplyError) -> ProblemDetails {
             ProblemDetails::internal_error(format!("Configuration apply failed: {reason}"))
         }
         ApplyError::GenerationConflict { expected, actual } => ProblemDetails::conflict(format!(
-            "configuration generation changed while the write was staged (expected {expected}, current {actual}); retry the write"
+            "configuration generation changed while the write was staged (expected {expected}, current {actual}); this Idempotency-Key is terminal for the idempotency store. Retry the write with a new Idempotency-Key; a retry with the same key replays this 409 instead of applying again"
         )),
     }
 }
@@ -2605,6 +2617,97 @@ mod tests {
         );
         assert_eq!(
             ctx.runtime.snapshot().config.upstream.servers,
+            vec!["9.9.9.9".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// S6: when the persist fails and the in-memory rollback also fails, the
+    /// node must not report a generic persist error or stay ready: the live
+    /// configuration and `config.toml` may now disagree.
+    #[tokio::test]
+    async fn test_persist_rollback_failure_marks_readiness_not_ready() {
+        struct FailRollbackCommitHooks {
+            commits: std::sync::atomic::AtomicUsize,
+        }
+
+        impl ConfigApplyHooks for FailRollbackCommitHooks {
+            fn prepare<'a>(
+                &'a self,
+                cfg: &'a Config,
+                _clients: &'a sito_clients::ClientsConfig,
+            ) -> PrepareFuture<'a> {
+                Box::pin(async move {
+                    Ok(PreparedHooks {
+                        dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
+                        commit: Box::new(()),
+                    })
+                })
+            }
+
+            fn commit(&self, _prepared: PreparedHooks) -> ApplyFuture<'_> {
+                let call = self
+                    .commits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if call == 0 {
+                        Ok(())
+                    } else {
+                        Err(ApplyError::Internal(
+                            "injected rollback commit failure".to_string(),
+                        ))
+                    }
+                })
+            }
+        }
+
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_persist_rollback_diverged");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.config_path = std::path::PathBuf::from("/proc/forbidden_diverged_test/config.toml");
+
+        let original = (**ctx.config.load()).clone();
+        let mut candidate = original.clone();
+        candidate.upstream.servers = vec!["9.9.9.9".to_string()];
+        candidate.dns.cache.min_ttl = original.dns.cache.min_ttl.saturating_add(7);
+        let document = toml::to_string_pretty(&candidate).unwrap();
+        let hooks = FailRollbackCommitHooks {
+            commits: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let error = apply_and_persist_document(
+            &ctx,
+            &candidate,
+            &document,
+            FilterApply::Sync,
+            Some(&hooks),
+        )
+        .await
+        .expect_err("the persist and its rollback must both fail");
+        assert_eq!(error.status, 500);
+        assert_eq!(
+            error.error_type, "urn:sito:config:diverged",
+            "a persist+rollback failure must use the stable divergence type: {error:?}"
+        );
+        assert!(
+            error
+                .detail
+                .contains("config.toml still holds the previous document"),
+            "the problem detail must describe the live/file mismatch: {}",
+            error.detail
+        );
+
+        let listeners = ctx.readiness.listeners();
+        assert!(
+            !listeners.ready,
+            "a diverged node must not report readiness"
+        );
+        assert_eq!(listeners.code, Some("config_divergence"));
+
+        // The rollback failed, so the candidate is still live and the file was
+        // never written. That mismatch is exactly what readiness now reports.
+        assert_eq!(
+            ctx.config.load().upstream.servers,
             vec!["9.9.9.9".to_string()]
         );
 

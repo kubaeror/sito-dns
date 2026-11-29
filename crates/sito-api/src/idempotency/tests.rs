@@ -1357,6 +1357,143 @@ async fn test_credential_bearing_upstream_test_is_never_persisted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S7: a `GenerationConflict` 409 is terminal for the idempotency key. The
+/// retry replays the stored 409 (with `Idempotency-Replayed: true`) and the
+/// problem detail tells the client to use a new key instead of retrying the
+/// write under the same one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generation_conflict_idempotency_is_terminal_and_documented() {
+    struct BlockingPrepareHooks {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl crate::config_apply::ConfigApplyHooks for BlockingPrepareHooks {
+        fn prepare<'a>(
+            &'a self,
+            cfg: &'a sito_core::config::Config,
+            _clients: &'a sito_clients::ClientsConfig,
+        ) -> crate::config_apply::PrepareFuture<'a> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(crate::config_apply::PreparedHooks {
+                    dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
+                    commit: Box::new(()),
+                })
+            })
+        }
+
+        fn commit(
+            &self,
+            _prepared: crate::config_apply::PreparedHooks,
+        ) -> crate::config_apply::ApplyFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let (dir, ctx, admin) = setup_admin().await;
+    tokio::fs::write(&ctx.config_path, CONFIG_V2_BASE)
+        .await
+        .unwrap();
+    ctx.set_config(sito_core::config::Config::from_toml_str(CONFIG_V2_BASE).unwrap());
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = crate::router::create_router_with_hooks(
+        ctx.clone(),
+        crate::config_apply::ApplyHooks::new(Arc::new(BlockingPrepareHooks {
+            entered: entered.clone(),
+            release: release.clone(),
+        })),
+    );
+
+    let key = "key-generation-conflict";
+    let body = json!({"config_toml": CONFIG_V2_CHANGED}).to_string();
+
+    let request_app = app.clone();
+    let request_token = admin.clone();
+    let request_body = body.clone();
+    let request = tokio::spawn(async move {
+        send(
+            &request_app,
+            Method::PUT,
+            "/api/v2/config",
+            Some(&request_token),
+            Some(key),
+            Some(&request_body),
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the keyed PUT must reach the staging hooks");
+
+    // Advance the runtime generation behind the staged PUT, exactly what a
+    // concurrent apply does. The commit then rejects the staged plan with
+    // `GenerationConflict`.
+    let live = (**ctx.config.load()).clone();
+    let plan = sito_runtime::ApplyPlan {
+        config: live.clone(),
+        clients: Default::default(),
+        rewrites: Default::default(),
+        filter: Some(ctx.filter.snapshot()),
+        group_filters: ctx.filter.group_snapshots(),
+        dnssec_policy: sito_runtime::DnssecPolicy::from_config(&live.dns.dnssec),
+        cache_policy: live.dns.cache.clone(),
+        transport_policy: sito_runtime::TransportPolicy::from(&live),
+    };
+    ctx.runtime
+        .apply_expecting_with(plan, None, async { Ok(()) })
+        .await
+        .expect("the concurrent generation advance must succeed");
+
+    release.notify_one();
+    let (status, headers, first_body) = request.await.expect("request task");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!replayed(&headers), "the first response is not a replay");
+    let problem = json(&first_body);
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("new Idempotency-Key"),
+        "the 409 must tell the client to use a new key: {detail}"
+    );
+    assert!(
+        detail.contains("same key replays this 409"),
+        "the 409 must document the terminal replay behavior: {detail}"
+    );
+
+    // The same key and body must replay the stored 409 without executing the
+    // handler again (the only handler execution above was the staged attempt
+    // that failed before applying or persisting anything).
+    let (replay_status, replay_headers, replay_body) = send(
+        &app,
+        Method::PUT,
+        "/api/v2/config",
+        Some(&admin),
+        Some(key),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::CONFLICT);
+    assert!(
+        replayed(&replay_headers),
+        "the terminal 409 must be replayed from the idempotency store"
+    );
+    assert_eq!(
+        replay_body, first_body,
+        "the replayed 409 body must be byte-identical"
+    );
+    assert_eq!(
+        ctx.config.load().upstream.servers,
+        vec!["1.1.1.1".to_string()],
+        "neither the conflict nor its replay may apply the rejected document"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn test_put_config_replay_does_not_apply_again() {
     let (dir, ctx, admin) = setup_admin().await;

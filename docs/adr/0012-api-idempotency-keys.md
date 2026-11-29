@@ -376,7 +376,13 @@ against the current policy, not the stored entry.
   validation `400`/`422` produced by the handler **is** stored, because it is a
   deterministic result of that request and replaying it is safe. A `409`
   produced by the handler is stored for the same reason; a client that wants to
-  change the conflicting input must use a new key.
+  change the conflicting input must use a new key. This includes the
+  configuration apply `GenerationConflict` 409: the staged write was not applied
+  or persisted, the key is terminal for that outcome, and a retry with the same
+  key and byte-identical body replays the stored 409 with
+  `Idempotency-Replayed: true` instead of staging the write again. To retry the
+  write after a generation conflict, use a new `Idempotency-Key`; the problem
+  detail says so.
 - Streaming responses, `101` upgrades, SSE and file downloads are not
   allowlisted.
 
@@ -411,6 +417,12 @@ administration API, works with existing clients and intermediaries, and does
 not imply TLS early-data semantics. A future revision may add `425` only if a
 client ecosystem requires it; it would be an additive alternative, not a
 replacement.
+
+A handler-generated `409` (including the configuration `GenerationConflict`)
+is a completed, deterministic result. It is replayed for the same key and body
+with `Idempotency-Replayed: true`; it is not re-executed. Such a conflict is
+terminal for the key: the detail directs the client to use a new
+`Idempotency-Key` to retry the write.
 
 ## Security
 
