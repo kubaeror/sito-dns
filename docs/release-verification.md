@@ -12,8 +12,9 @@ commands and expected output. Releases are triggered by pushing a `v*` tag;
 
 The runtime/evidence SHA for this release is `9d78f47` (integration HEAD after
 T0–T13/T16/T11; code freeze for the new feature set). The final tag candidate
-adds a docs-only commit. **Rerun-dependent current-SHA gates below are pending
-T15**: T15 runs and records them. Evidence recorded at
+adds a docs-only commit. **Rerun-dependent gates below are pending T15** (the
+fresh H2 soak starts on the final post-T17 code SHA): T15 runs and records
+them. Evidence recorded at
 `39ba6da`/`a8ac3a3`/`ec66274` is **historical** for the pre-deferred tree and is
 retained only as background. H3 (acceptance) and H6 (static version truth) are
 acceptance/status rows, and B6 is pre-HA-only delivered evidence, so they are not
@@ -846,7 +847,8 @@ an open P1 with owner DNSSEC maintainer and a 2027-01-31 review date.
 `cargo deny check` was clean. The H3 DNAME acceptance, H6 version bump, H7/H8
 upgrade E2E, installer and archived-installer E2E, local Gate 11 root lane and
 the thresholded benchmark gate were green on that earlier tree and must be
-re-run on `9d78f47`. The H4 update, H1 fuzz, H2 soak and the H10 tag-time
+re-run on the final post-T17 code SHA. The H4 update, H1 fuzz, the fresh H2 soak
+(starting on the final post-T17 code SHA) and the H10 tag-time
 E4/E5/image-signature/live-smoke runs remain pending.
 
 An open P0, an unowned P1, or a claim that no longer matches the tree blocks the

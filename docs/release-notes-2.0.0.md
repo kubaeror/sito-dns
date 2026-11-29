@@ -7,9 +7,10 @@ been created).
 (the integrated tree after T0–T13/T16/T11).** The `v2.0.0` tag is not created
 and no 2.0.0 stable artifact is published by this document. Evidence recorded at
 `39ba6da`/`a8ac3a3`/`ec66274` is **historical** for the pre-deferred tree and is
-labeled as such below. The current-SHA gates (CI full, H1 fuzz, H2 soak, H4
-review update, H7/H8/installer/archive/root-HA E2E and bench) are **pending
-T15**. The tagged release workflow and `latest` move are the H10 step. The
+labeled as such below. The current-SHA gates (CI full, H1 fuzz, H4 review
+update, H7/H8/installer/archive/root-HA E2E and bench) are **pending T15**; the
+fresh H2 soak starts on the final post-T17 code SHA and is recorded by T15. The
+tagged release workflow and `latest` move are the H10 step. The
 published stable line remains **1.9.5** until that tag is published.
 
 - **Source:** `v2.0.0` (tag pending; workspace reports `2.0.0`)
@@ -257,10 +258,11 @@ rows pass.
   lock file in the data directory (`UpdateLock::acquire`), and both the API and
   CLI `apply_update` acquire it before network work. A concurrent apply gets
   `UpdateInProgress`/`409`; the CLI is serialized against a running server.
-- **H1/H2 and the current-SHA gates are pending T15.** The historical H1 run
+- **H1, the fresh H2 soak and the current-SHA gates are pending T15.** The historical H1 run
   covers `39ba6da` only. The 2026-11-28 H2 attempt on `9d78f47` was interrupted
   by a host shutdown after about 8 minutes and is not a continuous soak; its
-  CSV will be superseded by a fresh run on the final post-T17 code SHA. This
+  CSV will be superseded by a fresh run that starts on the final post-T17 code
+  SHA and is recorded by T15. This
   note does not claim a clean soak, the `v2.0.0` tag, the published image, or
   the tagged release workflow.
 

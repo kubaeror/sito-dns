@@ -20,9 +20,10 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 > the quickstart below intentionally pins the published stable installer and
 > container image. The `v2.0.0` tag/publication (H10) is pending, the tagged
 > release workflow has not run, and `latest` has not moved. Historical H1 fuzz
-> evidence exists at `39ba6da`; the full CI gate, H1 fuzz, H2 soak, H4 review
-> update, H7/H8/installer/archive/root-HA E2E and bench are **pending T15** on
-> this tree. The 2.0 administrative API is `/api/v2` only; `/api/v1` was
+> evidence exists at `39ba6da`; the full CI gate, H1 fuzz, H4 review update,
+> H7/H8/installer/archive/root-HA E2E and bench are **pending T15** on this tree,
+> and the fresh final H2 soak starts on the final post-T17 code SHA. The 2.0
+> administrative API is `/api/v2` only; `/api/v1` was
 > removed. SQLite schema/PII migration (`sito db migrate`), installer/container
 > `config.toml` auto-migration, weighted upstream balancing (global,
 > per-domain API/UI, and per-client config/REST weights), edit-time read-only
