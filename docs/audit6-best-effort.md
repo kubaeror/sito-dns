@@ -42,7 +42,9 @@ stray temp file; it cannot corrupt the live config/cache because the rename
 that publishes the new file is the commit point and is handled explicitly.
 `cli::file_ops::write_file_atomic_preserving` also removes its unique sibling temp when
 applying the captured owner/mode/xattrs fails; it returns that error and the
-destination file is untouched. `sito-ha`'s distribution sibling-temp writer
+destination file is untouched. `sito-ha`'s distribution backup temp is created
+with `O_EXCL`/`O_NOFOLLOW` and removed only when this call created it; the
+cleanup is best effort and the write error is returned. `sito-ha`'s distribution sibling-temp writer
 uses the same rule: a failed write removes the temp and returns the error.
 
 ### Directory/file fsync after rename (`sync_all`)

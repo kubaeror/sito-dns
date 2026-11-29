@@ -142,6 +142,10 @@ api_rate_limit_per_minute = 600
 
 [stats]
 retention_days = 90
+# Conservative dirty/no-rows guard for retention discovery (ADR-0013). Default
+# false; it never skips rows without a closed, row-free, clean hour and makes no
+# speedup claim. `stats_watermark` remains diagnostic/v1.9 compatibility only.
+watermark_skip = false
 # Hourly rollups keep aggregate totals and top domains; client IPs are stored
 # as keyed BLAKE3 hashes and names are omitted unless explicitly enabled.
 rollup_retention_days = 365
@@ -213,6 +217,12 @@ anonymize_querylog = false
 # lease_ttl_secs = 30                # 5..300, >= 3 * renew_interval_secs
 # renew_interval_secs = 10           # 1..(lease_ttl_secs / 3)
 # heartbeat_timeout_secs = 45        # default max(45, 3 * ping_interval_secs)
+# state_distribution = "manual"      # manual | public_artifacts | encrypted_key
+# candidate_node_id = "sito-node-b"  # single authorized recipient (required when distributing)
+# candidate_fingerprint = "blake3:..." # binds candidate_node_id to its mTLS client cert
+# distribution_recipient = "age1..." # X25519 recipient for encrypted_key
+# distribution_identity_file = "/etc/sito/ha_age_identity" # candidate age identity (0600)
+# revoked_distribution_recipients = ["age1..."] # refuse these recipients
 # require_manual_confirmation = false
 # reconcile_window_secs = 10         # 1..60
 # [ha.promotion.witness]
@@ -250,6 +260,10 @@ anonymize_querylog = false
 enabled = true
 bind = "127.0.0.1"
 port = 8080
+# Opt-in Idempotency-Key replay on the non-secret allowlist (ADR-0012).
+idempotency_enabled = true
+idempotency_ttl_hours = 24
+idempotency_max_entries = 10000
 metrics_auth = true
 # When binding non-loopback over plain HTTP the admin interface is reachable
 # without transport encryption; use an SSH tunnel or a TLS reverse proxy. The
