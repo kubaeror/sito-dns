@@ -516,7 +516,7 @@ pub async fn apply_and_persist_config(
 /// write (validation still rejects `role = "slave"`).
 // The no-HA branch is deliberately infallible while the callers stay generic.
 #[cfg_attr(not(feature = "ha"), allow(clippy::unnecessary_wraps))]
-fn ensure_slave_shared_config_unchanged(
+pub(crate) fn ensure_slave_shared_config_unchanged(
     ctx: &ServerContext,
     current: &Config,
     candidate: &Config,
@@ -566,6 +566,27 @@ fn shared_config_read_only(changed: Vec<String>) -> ProblemDetails {
     problem.error_type = "urn:sito:ha:shared_config_read_only".to_string();
     problem.title = "HA Shared Configuration Read-Only".to_string();
     problem.shared_config_fields = Some(Box::new(changed));
+    problem
+}
+
+/// Builds the stable `409 Conflict` for a blocked ADR-0010 write gate.
+///
+/// The file watcher is a write path and must report the same problem type as
+/// the API gate: `urn:sito:ha:promotion_read_only` for a witness/quiesce block
+/// or `urn:sito:ha:promotion_fenced` for a durable fence.
+fn ha_write_gate_problem(reason: &str, fenced: bool) -> ProblemDetails {
+    let mut problem = ProblemDetails::conflict(if fenced {
+        "This node is fenced for HA automatic promotion. Reconcile the cluster and clear the fence before submitting changes."
+    } else {
+        "HA automatic promotion is not writable yet. Configuration changes are disabled until the node holds the lease and has published."
+    });
+    problem.error_type = if fenced {
+        "urn:sito:ha:promotion_fenced".to_string()
+    } else {
+        "urn:sito:ha:promotion_read_only".to_string()
+    };
+    problem.title = "HA Promotion Read-Only".to_string();
+    problem.detail = reason.to_string();
     problem
 }
 
@@ -844,7 +865,15 @@ pub enum ConfigFileApplyOutcome {
 /// duplicate event, or an identical external save). An identical external save
 /// therefore does not force a full re-apply; use `POST /api/v2/config/reload`
 /// when an explicit reload is required. A file that differs from the runtime —
-/// including an external revert to an older document — is always applied.
+/// including an external revert to an older document — is always applied, but
+/// only after the same gates as the admin write paths pass:
+///
+/// 1. no restart-only field changed,
+/// 2. the ADR-0010 HA write gate is open,
+/// 3. a replica slave is not changing master-managed (shared) configuration.
+///
+/// A rejected document is not applied and the operator's file is left as
+/// written; the server never rewrites an external edit.
 ///
 /// If the on-disk document is rejected (parse or validation failure), the
 /// running configuration is left untouched by design. In that case the file
@@ -890,11 +919,32 @@ pub async fn apply_config_document_event(
         return ConfigFileApplyOutcome::SelfWriteIgnored;
     }
 
+    // The watcher is a write path: a document the admin API would reject must
+    // not be applied just because it arrived through an external file edit.
+    // The self-write check above intentionally runs first so an HA push's own
+    // applied document is still ignored while a gate is closed.
+    let previous = (**ctx.config.load()).clone();
+    // D11: restart-only settings cannot take effect without a process restart.
+    // Reject the document instead of applying a partial configuration and
+    // reporting a success the operator cannot use.
+    if let Err(problem) = ensure_no_restart_required(&previous, &new_cfg) {
+        return ConfigFileApplyOutcome::Rejected(problem);
+    }
+    // ADR-0010: a blocked/fenced promotion gate makes every mutating write
+    // read-only. The file watcher must not bypass it.
+    if let Some((reason, fenced)) = ctx.ha_write_gate.blocked() {
+        return ConfigFileApplyOutcome::Rejected(ha_write_gate_problem(&reason, fenced));
+    }
+    // A replica slave's shared configuration is master-owned; an external
+    // edit must not silently install drift behind the master's back.
+    if let Err(problem) = ensure_slave_shared_config_unchanged(ctx, &previous, &new_cfg) {
+        return ConfigFileApplyOutcome::Rejected(problem);
+    }
+
     // Capture the live configuration before applying so an unreplicable
     // (oversized) document can be rolled back. The file itself is the
     // operator's external edit and is left in place; only the running
     // configuration must not adopt it.
-    let previous = (**ctx.config.load()).clone();
     match apply_full_config_locked(ctx, &new_cfg, filter_apply, hooks).await {
         Ok(report) => {
             // A slave's shared configuration is master-owned. If an external
@@ -1870,6 +1920,151 @@ mod tests {
         match apply_config_document_event(&ctx, &changed_document, FilterApply::Sync, None).await {
             ConfigFileApplyOutcome::SelfWriteIgnored => {}
             other => panic!("the runtime-matching document must be suppressed, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// S2: the file watcher must enforce the same restart-only, HA write-gate
+    /// and replica shared-config boundaries as the admin write paths. None of
+    /// the rejected documents may be applied; the operator's file is left as
+    /// written (an external edit is not the server's to rewrite).
+    #[tokio::test]
+    async fn test_config_document_event_rejects_restart_only_and_fenced_changes() {
+        // 1. Restart-only change: rejected before any apply, file preserved.
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_watcher_restart_only");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let original = (**ctx.config.load()).clone();
+        let mut restart_only = original.clone();
+        restart_only.web = Some(toml::from_str("port = 19090").unwrap());
+        let restart_document = toml::to_string_pretty(&restart_only).unwrap();
+        tokio::fs::write(&ctx.config_path, &restart_document)
+            .await
+            .unwrap();
+
+        match apply_config_document_event(&ctx, &restart_document, FilterApply::Sync, None).await {
+            ConfigFileApplyOutcome::Rejected(problem) => {
+                assert_eq!(problem.status, 409, "restart-only edit: {problem:?}");
+                assert!(
+                    problem
+                        .restart_required
+                        .as_deref()
+                        .is_some_and(|fields| fields.contains(&"web".to_string())),
+                    "the rejection must name the restart-only field: {problem:?}"
+                );
+            }
+            other => panic!("a restart-only watcher edit must be rejected, got {other:?}"),
+        }
+        assert_eq!(
+            **ctx.config.load(),
+            original,
+            "a rejected restart-only edit must not change the runtime"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            restart_document,
+            "the watcher must leave the operator's file as written"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // 2. A blocked/fenced HA write gate rejects a hot change before apply.
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_watcher_fenced");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let original = (**ctx.config.load()).clone();
+        let mut hot_change = original.clone();
+        hot_change.upstream.servers = vec!["9.9.9.9".to_string()];
+        let hot_document = toml::to_string_pretty(&hot_change).unwrap();
+        tokio::fs::write(&ctx.config_path, &hot_document)
+            .await
+            .unwrap();
+        ctx.ha_write_gate.fence("ha_promotion_fenced");
+
+        match apply_config_document_event(&ctx, &hot_document, FilterApply::Sync, None).await {
+            ConfigFileApplyOutcome::Rejected(problem) => {
+                assert_eq!(problem.status, 409, "fenced edit: {problem:?}");
+                assert_eq!(
+                    problem.error_type, "urn:sito:ha:promotion_fenced",
+                    "the watcher must surface the same stable fence type as the API"
+                );
+            }
+            other => panic!("a fenced watcher edit must be rejected, got {other:?}"),
+        }
+        assert_eq!(
+            **ctx.config.load(),
+            original,
+            "a rejected fenced edit must not change the runtime"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            hot_document,
+            "the watcher must leave the operator's file as written"
+        );
+
+        // 3. A replica slave may not change master-managed configuration
+        // through the watcher either, and no watermark may be written.
+        #[cfg(feature = "ha")]
+        {
+            let temp_dir = crate::test_support::temp_dir("sito_cfg_watcher_slave_shared");
+            let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+            let slave_document = "config_version = 2\n[server]\nrole = \"slave\"\ninstance_name = \"slave-a\"\n[upstream]\nservers = [\"9.9.9.9\"]\n";
+            tokio::fs::write(&ctx.config_path, slave_document)
+                .await
+                .unwrap();
+            ctx.set_config(Config::from_toml_str(slave_document).unwrap());
+            let original = (**ctx.config.load()).clone();
+            let watermark_path = temp_dir.join("ha_watermark.toml");
+            ctx.slave_tracker = Some(
+                sito_ha::SlaveStatusTracker::new("slave-a".to_string(), 0, None)
+                    .with_watermark_path(watermark_path.clone())
+                    .expect("watermark path"),
+            );
+
+            let mut shared_change = original.clone();
+            shared_change.upstream.servers = vec!["1.1.1.1".to_string()];
+            let shared_document = toml::to_string_pretty(&shared_change).unwrap();
+            tokio::fs::write(&ctx.config_path, &shared_document)
+                .await
+                .unwrap();
+
+            match apply_config_document_event(&ctx, &shared_document, FilterApply::Sync, None).await
+            {
+                ConfigFileApplyOutcome::Rejected(problem) => {
+                    assert_eq!(problem.status, 409, "slave shared edit: {problem:?}");
+                    assert_eq!(
+                        problem.error_type, "urn:sito:ha:shared_config_read_only",
+                        "the watcher must enforce the replica shared boundary"
+                    );
+                    assert_eq!(
+                        problem.shared_config_fields.as_deref().map(Vec::as_slice),
+                        Some(["upstream.servers".to_string()].as_slice())
+                    );
+                }
+                other => {
+                    panic!("a shared-field watcher edit on a slave must be rejected, got {other:?}")
+                }
+            }
+            assert_eq!(
+                **ctx.config.load(),
+                original,
+                "a rejected shared-field edit must not change the runtime"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+                shared_document,
+                "the watcher must leave the operator's file as written"
+            );
+            assert!(
+                !watermark_path.exists(),
+                "a rejected shared-field edit must not write the HA watermark"
+            );
+            assert_eq!(
+                ctx.slave_tracker.as_ref().expect("tracker").get_version(),
+                0,
+                "a rejected shared-field edit must not advance the applied HA version"
+            );
+
+            let _ = std::fs::remove_dir_all(&temp_dir);
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
