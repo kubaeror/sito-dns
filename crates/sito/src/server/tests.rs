@@ -508,6 +508,76 @@ async fn test_init_ha_records_master_replication_disabled_noop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression: the parsed `[ha.promotion]` identity (not the raw
+/// `Option<toml::Value>`) must be bound to the coordinator on the normal
+/// restore path. This only compiles and runs with `--features ha`, which is
+/// why the default test build missed the original field-access error.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_init_ha_binds_promotion_identity_for_state_restore() {
+    let dir = std::env::temp_dir().join(format!(
+        "sito_init_ha_identity_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+
+    let mut config = Config::default();
+    config.server.role = "master".to_string();
+    config.server.instance_name = "identity-master".to_string();
+    config.server.data_dir = dir.clone();
+    config.ha = Some(
+        toml::from_str(
+            r#"
+replication_port = 0
+
+[promotion]
+enabled = false
+cluster_id = "home-dns"
+node_id = "node-a"
+"#,
+        )
+        .unwrap(),
+    );
+    std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
+
+    let metrics = sito_stats::MetricsRegistry::new("2.0.0", "test");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let first = init_ha(&config, &config_path, &metrics, &shutdown_rx)
+        .expect("the first init must publish and persist a state file");
+    assert!(first.coordinator.is_some());
+    drop(first);
+
+    let state_path = dir.join("ha_state.toml");
+    let base: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+
+    for (field, value, expected) in [
+        ("cluster_id", "other-cluster", "belongs to cluster"),
+        ("node_id", "node-b", "belongs to node"),
+    ] {
+        let mut foreign = base.clone();
+        foreign[field] = serde_json::Value::String(value.to_string());
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&foreign).unwrap()).unwrap();
+
+        let error = init_ha(&config, &config_path, &metrics, &shutdown_rx)
+            .err()
+            .expect("a foreign promotion identity must be refused on restore");
+        let message = error.to_string();
+        assert!(
+            message.contains(expected),
+            "{field} mismatch must be attributed to the configured identity: {message}"
+        );
+        assert!(
+            message.contains("home-dns") || message.contains("node-a"),
+            "the error must name the configured identity: {message}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Regression: a master restart with a persisted `ha_state.toml` used to
 /// resume the old bundle and never compare it with `config.toml`, leaving
 /// every slave on stale configuration. A changed config must republish at

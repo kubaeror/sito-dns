@@ -1646,17 +1646,22 @@ mod tests {
         let state = test_state("live_config");
         let key = Arc::new(Ed25519SigningKey::generate().unwrap());
         *state.signing_key.lock().unwrap() = Some(key);
-        *state.initial_toml.lock().unwrap() = Some(
-            "config_version = 2\n[server]\nrole = \"slave\"\n[upstream]\nservers = [\"1.1.1.1\"]\n"
-                .to_string(),
-        );
         let mut live = Config::default();
         live.filtering.custom_rules = vec!["||live.example^".to_string()];
+        live.upstream.servers = vec!["9.9.9.9".to_string()];
+        // The hot-reloaded candidate config is what the watcher wrote to disk;
+        // `build_config_bundle` now refuses a document that contradicts it.
+        *state.initial_toml.lock().unwrap() = Some(toml::to_string_pretty(&live).unwrap());
         *state.live_config.lock().unwrap() = Some(Arc::new(ArcSwap::from_pointee(live)));
 
         let host = RuntimePromotionHost { state };
         let prepared = host.prepare_bundle(1, 1).expect("bundle");
         assert_eq!(prepared.bundle.custom_rules, vec!["||live.example^"]);
+        assert!(
+            prepared.bundle.config_toml.contains("9.9.9.9"),
+            "the published document must come from the live config: {}",
+            prepared.bundle.config_toml
+        );
     }
 }
 

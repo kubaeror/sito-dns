@@ -127,8 +127,8 @@ pub(super) fn init_ha(
         // Bind the configured promotion identity so a state file copied from
         // another cluster/node is refused on the normal restore path too.
         let coordinator = match (
-            config.ha.promotion.cluster_id.as_deref(),
-            config.ha.promotion.node_id.as_deref(),
+            ha_config.promotion.cluster_id.as_deref(),
+            ha_config.promotion.node_id.as_deref(),
         ) {
             (Some(cluster_id), Some(node_id)) => coordinator.with_identity(cluster_id, node_id),
             _ => coordinator,
