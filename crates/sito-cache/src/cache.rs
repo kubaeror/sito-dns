@@ -125,11 +125,20 @@ pub struct SingleFlightGuard {
 /// * [`DnsCache::resize`] carries over only entries that have not passed their
 ///   stale window; entries inserted into the old generation while a resize is
 ///   in progress are not carried over.
-/// * [`DnsCache::flush`] invalidates the generation that is current at call
-///   time. Do not call it concurrently with a resize: entries an in-progress
-///   resize already copied can survive the flush.
+/// * [`DnsCache::flush`] and [`DnsCache::invalidate_domain`] serialize with the
+///   resize swap through an internal swap lock: a resize that copied entries
+///   before a maintenance operation re-checks the maintenance epoch under that
+///   lock and discards its copy instead of resurrecting them.
 pub struct DnsCache {
     cache: ArcSwap<Cache<CacheKey, Arc<CacheEntry>>>,
+    /// Serializes the resize swap with `flush`/`invalidate_domain`. Held for
+    /// the short invalidation/swap sections only; the resize copy runs outside
+    /// it so a large rebuild does not block the cache.
+    swap_lock: Mutex<()>,
+    /// Maintenance generation. Every `flush`/`invalidate_domain` bumps it
+    /// after invalidating the live generation, so a resize that sampled the
+    /// previous value knows its copied entries may predate the invalidation.
+    maintenance_epoch: AtomicU64,
     /// Configuration plus the TTL-policy generation it was clamped with.
     policy: ArcSwap<CachePolicy>,
     /// Monotonic DNSSEC policy generation. Entries carry the generation that
@@ -148,6 +157,18 @@ pub struct DnsCache {
     /// lazy per-entry write-back). Diagnostic only; never read on the query
     /// path.
     ttl_reclamps: AtomicU64,
+    /// Test-only rendezvous installed by the resize/flush race tests. When
+    /// present, `resize` parks here after copying and before the swap so the
+    /// test can run a maintenance operation deterministically.
+    #[cfg(test)]
+    resize_pause: Mutex<Option<Arc<ResizePause>>>,
+}
+
+/// Test-only rendezvous used to pause `resize` just before the swap.
+#[cfg(test)]
+pub(crate) struct ResizePause {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 impl DnsCache {
@@ -157,12 +178,16 @@ impl DnsCache {
 
         Self {
             cache: ArcSwap::from_pointee(cache),
+            swap_lock: Mutex::new(()),
+            maintenance_epoch: AtomicU64::new(0),
             policy: ArcSwap::from(CachePolicy::new(config, 1)),
             // Start at 1 so an entry always carries a meaningful generation.
             policy_epoch: AtomicU64::new(PolicyEpoch::INITIAL.get()),
             filter_epoch: AtomicU64::new(1),
             flights: Arc::new(Mutex::new(HashMap::new())),
             ttl_reclamps: AtomicU64::new(0),
+            #[cfg(test)]
+            resize_pause: Mutex::new(None),
         }
     }
 
@@ -470,6 +495,11 @@ impl DnsCache {
     /// old generation after iteration starts are not carried over. Peak memory
     /// during the rebuild is old + new capacity.
     pub async fn resize(&self, size_mb: u64) {
+        // Sample the maintenance generation before copying. A flush or domain
+        // invalidation that completes while the copy runs bumps it, and the
+        // swap below then discards this copy instead of publishing entries the
+        // maintenance operation already removed.
+        let maintenance_epoch = self.maintenance_epoch.load(Ordering::Acquire);
         let capacity_bytes = size_mb.saturating_mul(1024 * 1024);
         let stale_window_secs = self
             .policy
@@ -501,6 +531,19 @@ impl DnsCache {
             carried_bytes = carried_bytes.saturating_add(weight);
         }
         new_cache.run_pending_tasks().await;
+        #[cfg(test)]
+        self.pause_resize_before_swap_for_test().await;
+        // The epoch is re-checked under the same lock that maintenance
+        // operations take, so either the invalidation completed before this
+        // check (its epoch is visible here) or it will wait for the swap and
+        // invalidate the new generation itself.
+        let _swap = sito_core::sync::lock_or_recover(&self.swap_lock);
+        if self.maintenance_epoch.load(Ordering::Acquire) != maintenance_epoch {
+            // A flush or domain invalidation raced with the copy. Discard the
+            // whole copy: the operation may have been a flush, and its
+            // predicate was evaluated against the pre-copy generation.
+            new_cache.invalidate_all();
+        }
         self.cache.store(Arc::new(new_cache));
         debug!(
             "Cache resized to {} MiB (carried over {carried} entries, ~{carried_bytes} bytes, \
@@ -1419,10 +1462,18 @@ impl DnsCache {
 
     /// Invalidate all entries in the current cache generation.
     ///
-    /// Entries copied into a generation created by a concurrent [`DnsCache::resize`]
-    /// are not affected; see the type-level eviction notes.
+    /// Serialized with the [`DnsCache::resize`] swap: a resize that already
+    /// copied entries before this call re-checks the maintenance epoch before
+    /// publishing and drops its copy, so a flush cannot be undone by a
+    /// concurrent resize.
     pub fn flush(&self) {
+        let _swap = sito_core::sync::lock_or_recover(&self.swap_lock);
         self.cache.load().invalidate_all();
+        // Publish the maintenance after the invalidation. A resize that
+        // sampled the old epoch re-checks it under this same lock and
+        // discards its copy; one that samples the new epoch starts after the
+        // invalidation completed.
+        self.maintenance_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Invalidate entries matching the specified domain (the name itself and
@@ -1430,7 +1481,8 @@ impl DnsCache {
     ///
     /// This is an O(n) scan of the live cache because moka has no secondary
     /// index. The predicate uses the shared suffix matcher, so the scan
-    /// performs no per-entry formatting.
+    /// performs no per-entry formatting. The swap lock is held for the scan so
+    /// a concurrent resize cannot publish a pre-invalidation copy.
     pub fn invalidate_domain(&self, domain: &str) {
         let trimmed = domain.trim();
         // The root name is an ancestor of every cached name, so invalidating
@@ -1446,6 +1498,7 @@ impl DnsCache {
         let normalized = sito_proto::normalize_domain_or_idna(trimmed)
             .unwrap_or_else(|_| trimmed.trim_end_matches('.').to_ascii_lowercase());
         let match_name = normalized.clone();
+        let _swap = sito_core::sync::lock_or_recover(&self.swap_lock);
         let cache = self.cache.load();
         if let Err(error) = cache.invalidate_entries_if(move |k, _v| {
             k.qname == match_name || sito_core::matches_domain_suffix(&k.qname, &match_name)
@@ -1460,11 +1513,46 @@ impl DnsCache {
             );
             cache.invalidate_all();
         }
+        // Publish after the invalidation, as in `flush`.
+        self.maintenance_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Approximate memory weight of cached items in bytes.
     pub fn weighted_size(&self) -> u64 {
         self.cache.load().weighted_size()
+    }
+
+    /// Installs the resize rendezvous used by the maintenance-race tests.
+    #[cfg(test)]
+    pub(crate) fn install_resize_pause_for_test(&self) -> Arc<ResizePause> {
+        let pause = Arc::new(ResizePause {
+            reached: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        *sito_core::sync::lock_or_recover(&self.resize_pause) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    /// Waits until a `resize` parked at the installed rendezvous.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_resize_pause_for_test(pause: &ResizePause) {
+        pause.reached.notified().await;
+    }
+
+    /// Releases a `resize` parked at the installed rendezvous.
+    #[cfg(test)]
+    pub(crate) fn resume_resize_for_test(pause: &ResizePause) {
+        pause.resume.notify_one();
+    }
+
+    /// Parks `resize` before the swap when a test installed the rendezvous.
+    #[cfg(test)]
+    async fn pause_resize_before_swap_for_test(&self) {
+        let pause = sito_core::sync::lock_or_recover(&self.resize_pause).take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
     }
 
     /// Moves an existing entry's `stored_at` into the past (test only).

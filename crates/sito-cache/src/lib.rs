@@ -2413,6 +2413,67 @@ mod tests {
         );
     }
 
+    /// S4: a flush that lands while a resize is copying must not be undone by
+    /// the swap of the pre-flush copy. The test parks `resize` after the copy
+    /// and before the swap, flushes the current generation, then lets the swap
+    /// proceed.
+    #[tokio::test]
+    async fn test_flush_during_resize_does_not_resurrect_entries() {
+        let config = make_test_config(10, 3600, 3600);
+        let cache = Arc::new(DnsCache::new(config));
+        insert_answer(&cache, 70, "flush-resize.test.").await;
+
+        let pause = cache.install_resize_pause_for_test();
+        let resizing = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.resize(8).await })
+        };
+        DnsCache::wait_for_resize_pause_for_test(&pause).await;
+
+        cache.flush();
+        DnsCache::resume_resize_for_test(&pause);
+        resizing.await.unwrap();
+
+        let qname = Name::from_str("flush-resize.test.").unwrap();
+        assert!(
+            cache
+                .get(&qname, RecordType::A, DNSClass::IN)
+                .await
+                .is_none(),
+            "an entry copied before the flush was resurrected by the resize swap"
+        );
+    }
+
+    /// S4: same race for a domain invalidation. The domain entry must not
+    /// survive the resize swap after having been invalidated in the old
+    /// generation.
+    #[tokio::test]
+    async fn test_invalidate_domain_during_resize_does_not_resurrect_entries() {
+        let config = make_test_config(10, 3600, 3600);
+        let cache = Arc::new(DnsCache::new(config));
+        insert_answer(&cache, 71, "example.com.").await;
+
+        let pause = cache.install_resize_pause_for_test();
+        let resizing = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.resize(8).await })
+        };
+        DnsCache::wait_for_resize_pause_for_test(&pause).await;
+
+        cache.invalidate_domain("example.com");
+        DnsCache::resume_resize_for_test(&pause);
+        resizing.await.unwrap();
+
+        let invalidated = Name::from_str("example.com.").unwrap();
+        assert!(
+            cache
+                .get(&invalidated, RecordType::A, DNSClass::IN)
+                .await
+                .is_none(),
+            "an entry copied before the domain invalidation was resurrected by the resize swap"
+        );
+    }
+
     /// P2-22: a hot reload that lowers `max_ttl` must immediately cap every
     /// still-fresh entry. Waiting for the old (longer) lifespan to expire
     /// would serve a TTL above the configured maximum.
