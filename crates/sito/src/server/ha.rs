@@ -124,6 +124,15 @@ pub(super) fn init_ha(
         .with_slave_requirements(ha_config.require_slaves, ha_config.require_all_slaves)
         .with_acl_enforcement(acl_deny_effective(config))
         .with_promotion_enabled(promotion_enabled);
+        // Bind the configured promotion identity so a state file copied from
+        // another cluster/node is refused on the normal restore path too.
+        let coordinator = match (
+            config.ha.promotion.cluster_id.as_deref(),
+            config.ha.promotion.node_id.as_deref(),
+        ) {
+            (Some(cluster_id), Some(node_id)) => coordinator.with_identity(cluster_id, node_id),
+            _ => coordinator,
+        };
         let coordinator = match sito_ha::MasterDistribution::build(&ha_config)? {
             Some(distribution) => {
                 info!(

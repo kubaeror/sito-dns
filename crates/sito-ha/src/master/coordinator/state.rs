@@ -36,6 +36,8 @@ impl MasterCoordinator {
             slave_token: None,
             ping_interval_secs: 15,
             state_path: Arc::new(Mutex::new(None)),
+            state_cluster_id: None,
+            state_node_id: None,
             pending_fallbacks: Arc::new(Mutex::new(HashSet::new())),
             stale_repushes: Arc::new(Mutex::new(HashMap::new())),
             publish_lock: Arc::new(Mutex::new(())),
@@ -614,6 +616,21 @@ impl MasterCoordinator {
         self
     }
 
+    /// Binds the cluster/node identity expected in the persisted state file.
+    ///
+    /// Only configured promotion identities are supplied here. A legacy state
+    /// file that does not record an identity is still accepted.
+    #[must_use]
+    pub fn with_identity(
+        mut self,
+        cluster_id: impl Into<String>,
+        node_id: impl Into<String>,
+    ) -> Self {
+        self.state_cluster_id = Some(cluster_id.into());
+        self.state_node_id = Some(node_id.into());
+        self
+    }
+
     /// Sets the cluster epoch/term for an ex-post promotion runtime.
     pub fn set_term(&self, term: u64) {
         self.current_term.store(term, Ordering::SeqCst);
@@ -779,82 +796,14 @@ impl MasterCoordinator {
                 });
             }
         };
-        let state: PersistedMasterState = match serde_json::from_str(&data) {
-            Ok(state) => state,
-            Err(e) => {
-                // A v1 state file is a bare flattened bundle. Do not silently
-                // back it up and restart the sequence at version 0: make the
-                // protocol break explicit so the operator can migrate/restore.
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
-                    if value.get("bundle").is_some() {
-                        return Err(HaError::Validation {
-                            field: "ha_protocol_version".to_string(),
-                            reason: format!(
-                                "protocol_mismatch: HA state at {} is missing the protocol v{} signed identity fields (config_digest/signing_key_fingerprint); restore a current state file/backup or re-enroll every slave after an explicit version promotion",
-                                path.display(),
-                                crate::protocol::PROTOCOL_VERSION
-                            ),
-                        });
-                    }
-                    if value.get("version").is_some() || value.get("config_toml").is_some() {
-                        return Err(HaError::Validation {
-                            field: "ha_protocol_version".to_string(),
-                            reason: format!(
-                                "protocol_mismatch: HA state at {} uses the v1 format (no protocol_version/bundle wrapper); this node requires HA protocol v{}. Restore a v2 state file/backup or re-enroll every slave after an explicit version promotion",
-                                path.display(),
-                                crate::protocol::PROTOCOL_VERSION
-                            ),
-                        });
-                    }
-                }
-                warn!(
-                    error = %e,
-                    path = %path.display(),
-                    "Corrupt HA state detected; leaving it in place and refusing to reset the configuration sequence"
-                );
-                return Err(HaError::Validation {
-                    field: "ha_state".to_string(),
-                    reason: format!(
-                        "corrupt HA state at {}: {e}; the file was left in place and every start keeps failing closed until you restore a matching backup over it or explicitly move it aside to re-seed. Refusing to reset the configuration sequence.",
-                        path.display()
-                    ),
-                });
-            }
-        };
-        if state.protocol_version != crate::protocol::PROTOCOL_VERSION {
-            return Err(HaError::Validation {
-                field: "ha_protocol_version".to_string(),
-                reason: format!(
-                    "protocol_mismatch: HA state at {} was written by protocol v{} but this node requires v{}; restore a matching state file/backup",
-                    path.display(),
-                    state.protocol_version,
-                    crate::protocol::PROTOCOL_VERSION
-                ),
-            });
-        }
-        if state.bundle.protocol_version != state.protocol_version {
-            return Err(HaError::Validation {
-                field: "ha_protocol_version".to_string(),
-                reason: format!(
-                    "protocol_mismatch: HA state at {} declares protocol v{} but its bundle declares v{}",
-                    path.display(),
-                    state.protocol_version,
-                    state.bundle.protocol_version
-                ),
-            });
-        }
-        if let Some(ref expected) = state.signing_key_pubkey {
-            let actual = self.signing_key.public_key_hex();
-            if *expected != actual {
-                return Err(HaError::Validation {
-                    field: "ha_signing_key".to_string(),
-                    reason: format!(
-                        "HA state at {} was written by signing key {expected}, but the loaded key is {actual}. ha_signing.key was lost or replaced. Restore the original key from backup, or delete the state file and re-enroll every slave with this master's new master_pubkey after an explicit higher-version promotion",
-                        path.display()
-                    ),
-                });
-            }
-        }
+        let state = crate::state_validation::parse_persisted_state(&data, &path)?;
+        crate::state_validation::validate_loaded_state(
+            &state,
+            self.state_cluster_id.as_deref(),
+            self.state_node_id.as_deref(),
+            Some(&self.signing_key.public_key()),
+            &path,
+        )?;
         // Restore promotion bookkeeping before the bundle is re-sealed: a
         // normal restart must not drop the published baseline.
         match crate::promotion::state::PromotionBookkeeping::from_state(&state) {
@@ -877,27 +826,6 @@ impl MasterCoordinator {
         let bundle = state.bundle;
         if bundle.version == 0 {
             return Ok(None);
-        }
-        if bundle.version == u64::MAX {
-            // A state file at the ceiling can never advance again. Treat it as
-            // a hard error instead of silently resuming a frozen master; the
-            // operator must restore a backup or re-seed the sequence.
-            return Err(HaError::Validation {
-                field: "version".to_string(),
-                reason: format!(
-                    "Persisted HA state at {} has version u64::MAX and can never advance; restore the state file from backup or re-seed an explicit version",
-                    path.display()
-                ),
-            });
-        }
-        if bundle.term == u64::MAX {
-            return Err(HaError::Validation {
-                field: "term".to_string(),
-                reason: format!(
-                    "Persisted HA state at {} has term u64::MAX and can never advance; restore the state file from backup or re-seed an explicit term",
-                    path.display()
-                ),
-            });
         }
         // State files written by older versions may still embed structured
         // client secrets; strip them before signing/broadcasting.

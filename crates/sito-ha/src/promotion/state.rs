@@ -24,6 +24,7 @@ use sito_ha_types::hash::normalize_bundle_hash;
 use sito_ha_types::status::PublicationState;
 
 use crate::error::HaError;
+use crate::state_validation::{parse_persisted_state, validate_loaded_state};
 
 pub(crate) use crate::master::coordinator::PersistedMasterState;
 
@@ -162,6 +163,7 @@ pub struct HaStateStore {
     path: PathBuf,
     cluster_id: Option<String>,
     node_id: Option<String>,
+    signing_key_pubkey: Option<[u8; 32]>,
 }
 
 impl HaStateStore {
@@ -172,6 +174,7 @@ impl HaStateStore {
             path,
             cluster_id: None,
             node_id: None,
+            signing_key_pubkey: None,
         }
     }
 
@@ -185,6 +188,14 @@ impl HaStateStore {
     ) -> Self {
         self.cluster_id = Some(cluster_id.into());
         self.node_id = Some(node_id.into());
+        self
+    }
+
+    /// Binds the runtime signing key. A state file naming another key is
+    /// refused by [`Self::load`].
+    #[must_use]
+    pub(crate) fn with_signing_key(mut self, pubkey: [u8; 32]) -> Self {
+        self.signing_key_pubkey = Some(pubkey);
         self
     }
 
@@ -209,75 +220,14 @@ impl HaStateStore {
             }
         };
 
-        let state: PersistedMasterState = serde_json::from_str(&data).map_err(|error| {
-            let detail = if data.contains("\"bundle\"") {
-                "protocol_mismatch: ha_state.toml is missing the protocol v2 signed identity fields"
-            } else if data.contains("\"config_toml\"") {
-                "protocol_mismatch: ha_state.toml uses the v1 flat format"
-            } else {
-                "corrupt ha_state.toml; refusing to reset the configuration sequence"
-            };
-            HaError::Validation {
-                field: "ha_state".to_string(),
-                reason: format!("{detail} at {}: {error}", self.path.display()),
-            }
-        })?;
-
-        if state.protocol_version != crate::protocol::PROTOCOL_VERSION {
-            return Err(HaError::Validation {
-                field: "ha_state".to_string(),
-                reason: format!(
-                    "protocol_mismatch: ha_state.toml was written by protocol v{} but this node requires v{}",
-                    state.protocol_version,
-                    crate::protocol::PROTOCOL_VERSION
-                ),
-            });
-        }
-        if state.bundle.protocol_version != state.protocol_version {
-            return Err(HaError::Validation {
-                field: "ha_state".to_string(),
-                reason: format!(
-                    "protocol_mismatch: ha_state.toml declares protocol v{} but its bundle declares v{}",
-                    state.protocol_version, state.bundle.protocol_version
-                ),
-            });
-        }
-        if let Some(ref expected) = self.cluster_id
-            && state
-                .cluster_id
-                .as_ref()
-                .is_some_and(|actual| actual != expected)
-        {
-            return Err(HaError::Validation {
-                field: "ha_state".to_string(),
-                reason: format!(
-                    "ha_state.toml belongs to cluster '{}' but this node is configured for '{expected}'",
-                    state.cluster_id.as_deref().unwrap_or_default()
-                ),
-            });
-        }
-        if let Some(ref expected) = self.node_id
-            && state
-                .node_id
-                .as_ref()
-                .is_some_and(|actual| actual != expected)
-        {
-            return Err(HaError::Validation {
-                field: "ha_state".to_string(),
-                reason: format!(
-                    "ha_state.toml belongs to node '{}' but this node is '{}'",
-                    state.node_id.as_deref().unwrap_or_default(),
-                    expected
-                ),
-            });
-        }
-        if state.bundle.term == u64::MAX || state.bundle.version == u64::MAX {
-            return Err(HaError::Validation {
-                field: "ha_state".to_string(),
-                reason: "ha_state.toml uses u64::MAX for term or version and can never advance"
-                    .to_string(),
-            });
-        }
+        let state = parse_persisted_state(&data, &self.path)?;
+        validate_loaded_state(
+            &state,
+            self.cluster_id.as_deref(),
+            self.node_id.as_deref(),
+            self.signing_key_pubkey.as_ref(),
+            &self.path,
+        )?;
         if let (Some(version), Some(hash)) =
             (state.published_version, state.published_hash.as_deref())
         {
@@ -523,6 +473,95 @@ mod tests {
             std::process::id(),
             rand::random::<u64>()
         ))
+    }
+
+    /// Every loader must refuse a state file that names another cluster, node
+    /// or signing key. The promotion store knows the first two from its
+    /// configured identity and the coordinator knows the third from its loaded
+    /// key; both are wired with all three for this cross-loader check.
+    #[test]
+    fn test_ha_state_loaders_reject_foreign_cluster_node_and_key() {
+        use crate::crypto::Ed25519SigningKey;
+        use std::sync::Arc;
+
+        let dir = temp_dir("cross_loader");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ha_state.toml");
+        let key = Arc::new(Ed25519SigningKey::generate().unwrap());
+        let other_key = Ed25519SigningKey::generate().unwrap();
+
+        let mut base = state(4, 2);
+        base.cluster_id = Some("home-dns".to_string());
+        base.node_id = Some("node-a".to_string());
+        base.signing_key_pubkey = Some(key.public_key_hex());
+
+        let write = |state: &PersistedMasterState| {
+            std::fs::write(&path, serde_json::to_vec(state).unwrap()).unwrap();
+        };
+        let store = || {
+            HaStateStore::new(path.clone())
+                .with_identity("home-dns", "node-a")
+                .with_signing_key(key.public_key())
+        };
+        let coordinator = || {
+            crate::MasterCoordinator::new(
+                "node-a".to_string(),
+                0,
+                key.clone(),
+                sito_stats::MetricsRegistry::new("test", "test"),
+            )
+            .with_state_path(path.clone())
+            .with_identity("home-dns", "node-a")
+        };
+
+        // Control: the matching identity loads through both paths.
+        write(&base);
+        assert!(matches!(
+            store().load().unwrap(),
+            LoadedState::Present { .. }
+        ));
+        assert_eq!(coordinator().restore_state().unwrap(), Some(4));
+
+        let mut foreign_cluster = base.clone();
+        foreign_cluster.cluster_id = Some("other-cluster".to_string());
+        let mut foreign_node = base.clone();
+        foreign_node.node_id = Some("node-b".to_string());
+        let mut foreign_key = base.clone();
+        foreign_key.signing_key_pubkey = Some(other_key.public_key_hex());
+
+        for (label, foreign) in [
+            ("cluster", foreign_cluster),
+            ("node", foreign_node),
+            ("signing key", foreign_key),
+        ] {
+            write(&foreign);
+            let store_error = store()
+                .load()
+                .expect_err("the promotion store must reject a foreign state file");
+            let coordinator_error = coordinator()
+                .restore_state()
+                .expect_err("the coordinator must reject a foreign state file");
+
+            let error_field = |error: &HaError| match error {
+                HaError::Validation { field, .. } => field.clone(),
+                other => panic!("{label}: expected a validation error, got {other:?}"),
+            };
+            assert_eq!(
+                error_field(&store_error),
+                error_field(&coordinator_error),
+                "{label}: both loaders must reject with the same error class/field"
+            );
+            assert!(
+                matches!(store_error, HaError::Validation { .. }),
+                "{label}: unexpected promotion error: {store_error:?}"
+            );
+            assert!(
+                matches!(coordinator_error, HaError::Validation { .. }),
+                "{label}: unexpected coordinator error: {coordinator_error:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

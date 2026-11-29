@@ -18,6 +18,7 @@ pub mod readiness;
 pub mod rotation;
 pub mod session;
 pub mod slave;
+mod state_validation;
 pub mod transport;
 pub mod witness;
 

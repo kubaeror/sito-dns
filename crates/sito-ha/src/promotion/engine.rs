@@ -603,8 +603,17 @@ impl PromotionEngine {
             rand::random::<u64>()
         );
         let holder = format!("{node_id}/{boot_id}");
-        let state = HaStateStore::new(data_dir.join("ha_state.toml"))
+        let mut state = HaStateStore::new(data_dir.join("ha_state.toml"))
             .with_identity(cluster_id.clone(), node_id.clone());
+        // Bind the signing key at load time so a state file re-sealed with a
+        // different key is refused by the store itself, not only by the
+        // engine's secondary identity check.
+        if let Some(pubkey) = host
+            .signing_key_pubkey()
+            .and_then(|hex| crate::crypto::parse_public_key(&hex).ok())
+        {
+            state = state.with_signing_key(pubkey);
+        }
         let fence = FenceStore::new(data_dir.clone(), cluster_id.clone(), node_id.clone());
         let confirm = ConfirmationStore::new(data_dir.clone(), cluster_id.clone(), node_id.clone());
         let (initial_phase, initial_reason) = match (role, config.candidate) {

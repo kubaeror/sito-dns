@@ -239,6 +239,10 @@ pub struct MasterCoordinator {
     pub ping_interval_secs: u64,
     /// Path where the active version/bundle are persisted across restarts.
     state_path: Arc<Mutex<Option<PathBuf>>>,
+    /// Expected cluster/node identity recorded in `ha_state.toml`, when the
+    /// operator configured one. A foreign state file is a data-dir mix-up.
+    state_cluster_id: Option<String>,
+    state_node_id: Option<String>,
     /// Slaves with an asynchronous fallback delivery already scheduled.
     pending_fallbacks: Arc<Mutex<HashSet<SessionKey>>>,
     /// Last stale version for which a catch-up push was already attempted per slave.
