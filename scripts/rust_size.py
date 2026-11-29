@@ -343,6 +343,41 @@ def production_line_count(source: str, spans: list[tuple[int, int]]) -> int:
     return sum(1 for number in range(1, len(lines) + 1) if number not in excluded)
 
 
+def _signature_terminator(masked: str, start: int) -> int:
+    """Return the index of a function signature's first top-level ``{``/``;``.
+
+    Function signatures may contain ``;`` inside array types
+    (``Option<&[u8; 32]>``), generic argument lists (``<T; N>`` is not valid,
+    but const-generic bodies can contain semicolons) and parameter lists, and
+    ``{`` inside const-generic default values. Those characters are part of
+    the signature, so depth in ``<>``, ``[]`` and ``()`` is tracked and only a
+    ``{`` or ``;`` at depth zero terminates the scan. Returns ``-1`` when the
+    signature never terminates (for example a declaration without a body).
+    """
+    angle = 0
+    bracket = 0
+    paren = 0
+    for index in range(start, len(masked)):
+        ch = masked[index]
+        if ch == "<":
+            angle += 1
+        elif ch == ">":
+            # `->` is an arrow, not the close of a generic argument list.
+            if (index == 0 or masked[index - 1] != "-") and angle > 0:
+                angle -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif angle == 0 and bracket == 0 and paren == 0 and ch in "{;":
+            return index
+    return -1
+
+
 def find_functions(masked: str) -> list[FunctionSpan]:
     """Find function items in masked source and measure their line spans."""
     functions: list[FunctionSpan] = []
@@ -352,17 +387,16 @@ def find_functions(masked: str) -> list[FunctionSpan]:
         if re.search(r"\btype\s+\w+\s*=\s*$", before):
             continue
         name = match.group(1)
-        open_index = masked.find("{", match.end())
-        semi_index = masked.find(";", match.end())
-        if open_index == -1 or (semi_index != -1 and semi_index < open_index):
+        terminator = _signature_terminator(masked, match.end())
+        if terminator == -1 or masked[terminator] != "{":
             continue  # declaration without a body
-        close_index = _match_brace(masked, open_index)
+        close_index = _match_brace(masked, terminator)
         functions.append(
             FunctionSpan(
                 name=name,
                 line_start=_line_of(masked, match.start()),
                 line_end=_line_of(masked, close_index),
-                body_start=_line_of(masked, open_index),
+                body_start=_line_of(masked, terminator),
                 body_end=_line_of(masked, close_index),
             )
         )

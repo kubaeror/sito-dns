@@ -94,6 +94,41 @@ class CfgTestForms(unittest.TestCase):
             self.assertLessEqual(functions["after_block"].line_count, 4, name)
 
 
+class SignatureTerminators(unittest.TestCase):
+    """Semicolons inside signature type syntax are not item terminators."""
+
+    def test_array_semicolon_in_signature_is_measured(self) -> None:
+        source = fixture("array_semicolon_signature.rs")
+        production, _ = size.production_source(source)
+        functions = {function.name: function for function in size.find_functions(production)}
+        self.assertIn("handle_array", functions)
+        self.assertGreater(functions["handle_array"].line_count, 200)
+        # The #[cfg(test)] module after the function must stay excluded; a
+        # terminator scan that skipped the signature would also swallow it.
+        self.assertEqual(functions["handle_array"].line_end, 212)
+        self.assertEqual(
+            sorted(functions), ["handle_array"]
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_lib(root, source)
+            self.assertEqual(len(size.function_violations(200, root)), 1)
+            self.assertEqual(run_checker("functions", root).returncode, 1)
+
+    def test_short_array_signature_is_measured_as_small(self) -> None:
+        source = fixture("short_array_signature.rs")
+        production, _ = size.production_source(source)
+        functions = {function.name: function for function in size.find_functions(production)}
+        self.assertIn("short", functions)
+        self.assertEqual(functions["short"].line_count, 3)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_lib(root, source)
+            self.assertEqual(size.function_violations(200, root), [])
+            self.assertEqual(run_checker("functions", root).returncode, 0)
+
+
 class SiblingTestModules(unittest.TestCase):
     """A sibling file gated by ``#[cfg(test)] mod <name>;`` is test code."""
 
