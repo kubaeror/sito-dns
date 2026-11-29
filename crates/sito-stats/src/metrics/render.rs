@@ -641,8 +641,8 @@ impl MetricsRegistry {
         );
     }
 
-    /// HA, querylog, and stats-retention families.
-    fn render_ha_retention_family(&self, out: &mut String) {
+    /// HA replication and promotion families.
+    fn render_ha_family(&self, out: &mut String) {
         // 15. sito_ha_slaves_connected
         out.push_str(
             "# HELP sito_ha_slaves_connected Number of HA replica slaves currently connected\n",
@@ -724,7 +724,10 @@ impl MetricsRegistry {
                 }
             }
         }
+    }
 
+    /// Query log and stats-retention families.
+    fn render_retention_family(&self, out: &mut String) {
         // 19. sito_querylog_dropped_total
         out.push_str("# HELP sito_querylog_dropped_total Total query log entries dropped due to buffer overflow\n");
         out.push_str("# TYPE sito_querylog_dropped_total counter\n");
@@ -844,6 +847,12 @@ impl MetricsRegistry {
             "sito_stats_rollup_retention_days {}",
             self.stats_rollup_retention_days.load(Ordering::Relaxed)
         );
+    }
+
+    /// HA, querylog, and stats-retention families.
+    fn render_ha_retention_family(&self, out: &mut String) {
+        self.render_ha_family(out);
+        self.render_retention_family(out);
     }
 
     /// ADR-0010 promotion families.

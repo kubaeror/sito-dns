@@ -532,32 +532,8 @@ impl PromotionEngine {
         };
         let window_end =
             window_start.saturating_add(self.config.reconcile_window_secs.saturating_mul(1_000));
-        loop {
-            let now = match self.clock.boot_millis() {
-                Ok(now) => now,
-                Err(detail) => {
-                    let _ = self.fence(
-                        FenceReason::ClockAnomaly,
-                        &format!("reconciliation: boot clock unavailable: {detail}"),
-                    );
-                    return PromotionOutcome::Fenced;
-                }
-            };
-            if now >= window_end {
-                break;
-            }
-            let remaining = window_end - now;
-            self.lock().snapshot.reconcile_remaining_secs = remaining.div_ceil(1_000);
-            let step = remaining.min(self.config.renew_interval_secs.saturating_mul(1_000).max(1));
-            self.timers
-                .sleep(std::time::Duration::from_millis(step))
-                .await;
-            if let Err(outcome) = self.renew_for_quiesce().await {
-                return outcome;
-            }
-            if self.check_self_fence().unwrap_or(false) {
-                return PromotionOutcome::Fenced;
-            }
+        if let Err(outcome) = self.await_reconcile_window(window_end).await {
+            return outcome;
         }
         let peers = match self.host.collect_reconcile_reports().await {
             Ok(peers) => peers,
@@ -673,6 +649,37 @@ impl PromotionEngine {
                     .await
             }
         }
+    }
+
+    /// Waits out the reconcile window while renewing the lease and checking
+    /// the self-fence deadline. Returns the terminal outcome early on failure.
+    async fn await_reconcile_window(&self, window_end: u64) -> Result<(), PromotionOutcome> {
+        loop {
+            let now = match self.clock.boot_millis() {
+                Ok(now) => now,
+                Err(detail) => {
+                    let _ = self.fence(
+                        FenceReason::ClockAnomaly,
+                        &format!("reconciliation: boot clock unavailable: {detail}"),
+                    );
+                    return Err(PromotionOutcome::Fenced);
+                }
+            };
+            if now >= window_end {
+                break;
+            }
+            let remaining = window_end - now;
+            self.lock().snapshot.reconcile_remaining_secs = remaining.div_ceil(1_000);
+            let step = remaining.min(self.config.renew_interval_secs.saturating_mul(1_000).max(1));
+            self.timers
+                .sleep(std::time::Duration::from_millis(step))
+                .await;
+            self.renew_for_quiesce().await?;
+            if self.check_self_fence().unwrap_or(false) {
+                return Err(PromotionOutcome::Fenced);
+            }
+        }
+        Ok(())
     }
 
     async fn complete_already_published(&self) -> PromotionOutcome {

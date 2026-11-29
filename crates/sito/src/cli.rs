@@ -900,33 +900,8 @@ pub async fn run_db_migrate(
         });
     }
 
-    let backup_path = if options.no_backup {
-        println!(
-            "Skipping the backup (--no-backup); rolling back after a failure requires your own copy."
-        );
-        None
-    } else {
-        if backup_path.exists() {
-            anyhow::bail!(
-                "Refusing to overwrite the existing backup '{}'. Move or remove it, then run this command again.",
-                backup_path.display()
-            );
-        }
-        StatsDb::snapshot_to(&db_path, &backup_path)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to write the 0600 backup '{}': {e}",
-                    backup_path.display()
-                )
-            })?;
-        // The snapshot is created by this (possibly root) process. Give it the
-        // same owner as the database so a later operator/service operation
-        // does not trip over a root-owned file.
-        restore_ownership(std::slice::from_ref(&backup_path), owner)?;
-        println!("Backup written to '{}' (mode 0600).", backup_path.display());
-        Some(backup_path)
-    };
+    let backup_path =
+        create_migration_backup(&db_path, &backup_path, options.no_backup, owner).await?;
 
     let owned_paths = migration_created_paths(&db_path, data_dir, backup_path.as_deref());
     let _owner_guard = OwnershipGuard::new(owned_paths.clone(), owner);
@@ -999,6 +974,41 @@ pub async fn run_db_migrate(
         supported: inspection.supported,
         backup_path,
     })
+}
+
+/// Writes the pre-migration stats backup unless the caller disabled it.
+///
+/// The snapshot is created by this (possibly root) process, so it is handed
+/// back to the database owner before the caller continues.
+async fn create_migration_backup(
+    db_path: &Path,
+    backup_path: &Path,
+    no_backup: bool,
+    owner: Option<crate::db_maintenance::FileOwner>,
+) -> Result<Option<PathBuf>, anyhow::Error> {
+    if no_backup {
+        println!(
+            "Skipping the backup (--no-backup); rolling back after a failure requires your own copy."
+        );
+        return Ok(None);
+    }
+    if backup_path.exists() {
+        anyhow::bail!(
+            "Refusing to overwrite the existing backup '{}'. Move or remove it, then run this command again.",
+            backup_path.display()
+        );
+    }
+    StatsDb::snapshot_to(db_path, backup_path)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to write the 0600 backup '{}': {e}",
+                backup_path.display()
+            )
+        })?;
+    restore_ownership(std::slice::from_ref(&backup_path.to_path_buf()), owner)?;
+    println!("Backup written to '{}' (mode 0600).", backup_path.display());
+    Ok(Some(backup_path.to_path_buf()))
 }
 
 /// Executes the `clear-query-log` subcommand.
