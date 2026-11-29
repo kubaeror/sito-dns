@@ -23,17 +23,21 @@ impl PipelineContext<'_> {
         {
             return;
         }
-        let cache_query = self.cache_query.as_ref().expect("cache query prepared");
+        let Some((cache_query, policy_epoch, filter_epoch)) = self.prepared_cache_state() else {
+            error!(
+                domain = %self.domain_str,
+                "Skipping cache insert: prepared cache state is missing"
+            );
+            return;
+        };
         self.pipeline
             .cache
             .insert_with_status_at_epochs(
                 cache_query,
                 upstream_resp,
                 cache_status,
-                self.cache_policy_epoch
-                    .expect("cache policy epoch prepared"),
-                self.cache_filter_epoch
-                    .expect("cache filter epoch prepared"),
+                policy_epoch,
+                filter_epoch,
             )
             .await;
         if let Some(ref m) = self.pipeline.metrics {
@@ -63,15 +67,19 @@ impl PipelineContext<'_> {
         if !self.cache_enabled {
             return;
         }
-        let cache_query = self.cache_query.as_ref().expect("cache query prepared");
+        let Some((cache_query, policy_epoch, filter_epoch)) = self.prepared_cache_state() else {
+            error!(
+                domain = %self.domain_str,
+                "Skipping Bogus failure insert: prepared cache state is missing"
+            );
+            return;
+        };
         let inserted = cache_bogus_failure(
             &self.pipeline.cache,
             cache_query,
             upstream_resp,
-            self.cache_policy_epoch
-                .expect("cache policy epoch prepared"),
-            self.cache_filter_epoch
-                .expect("cache filter epoch prepared"),
+            policy_epoch,
+            filter_epoch,
         )
         .await;
         if !inserted {

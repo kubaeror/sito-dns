@@ -152,10 +152,47 @@ impl<'a> PipelineContext<'a> {
         if let Some(outcome) = self.filter_and_rewrite() {
             return outcome;
         }
+        // `prepare_filtering` always captures the cache query and both policy
+        // epochs; a cache-enabled query that reaches this point without them
+        // is an internal stage-order violation. Fail closed instead of
+        // panicking in the cache/shaping stages, because a response shaped
+        // under an unknown epoch must not be inserted or served as cached.
+        if self.cache_enabled && self.cache_preparation_missing() {
+            error!(
+                domain = %self.domain_str,
+                qname = %self.qname,
+                "Cache-enabled query has no prepared cache state; failing closed"
+            );
+            return QueryOutcome::servfail(&self.query, self.domain_str.clone(), self.qtype);
+        }
         if let Some(outcome) = self.cache_stage().await {
             return outcome;
         }
         self.upstream_stage().await
+    }
+
+    /// Whether a cache-enabled query is missing any value captured by
+    /// [`Self::prepare_filtering`] before the cache/shaping stages.
+    fn cache_preparation_missing(&self) -> bool {
+        self.cache_query.is_none()
+            || self.cache_policy_epoch.is_none()
+            || self.cache_filter_epoch.is_none()
+    }
+
+    /// Returns the cache query and the epoch pair captured before the cache
+    /// stage, or `None` when the stage-order invariant was violated.
+    ///
+    /// `execute` fails a cache-enabled query closed before this point, so
+    /// `None` is only reachable from a direct stage call (for example a
+    /// future caller or a test hook). Callers skip the cache work and log
+    /// instead of panicking under `panic = "abort"`.
+    pub(super) fn prepared_cache_state(
+        &self,
+    ) -> Option<(&Message, sito_cache::CachePolicyEpoch, u64)> {
+        let cache_query = self.cache_query.as_ref()?;
+        let policy_epoch = self.cache_policy_epoch?;
+        let filter_epoch = self.cache_filter_epoch?;
+        Some((cache_query, policy_epoch, filter_epoch))
     }
 
     pub(super) fn prepare_filtering(&mut self) -> Option<QueryOutcome> {
@@ -172,6 +209,14 @@ impl<'a> PipelineContext<'a> {
         self.validation_active = !self.query.metadata.checking_disabled
             && self.dnssec_mode != sito_dnssec::DnssecMode::Disabled;
         self.cache_query = Some(build_cache_query(&self.query, config));
+        #[cfg(test)]
+        if self
+            .pipeline
+            .force_missing_cache_preparation
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.cache_query = None;
+        }
         self.is_filtering_active = config.filtering.enabled && policy.is_filtering_enabled;
 
         let (normalized, filter_snapshot, candidates) = if self.is_filtering_active {

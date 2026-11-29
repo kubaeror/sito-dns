@@ -89,7 +89,7 @@ impl std::fmt::Debug for TotpSetupResponse {
 impl TotpConfig {
     /// Generates a new TOTP setup with secret, URL, QR code, and 10 plaintext
     /// backup codes (128-bit random each).
-    pub fn generate(issuer: &str, username: &str) -> (Self, TotpSetupResponse) {
+    pub fn generate(issuer: &str, username: &str) -> Result<(Self, TotpSetupResponse), String> {
         let secret = Secret::generate();
         let secret_str = secret.to_base32();
 
@@ -98,7 +98,7 @@ impl TotpConfig {
             .with_issuer(Some(issuer))
             .with_account_name(username)
             .build()
-            .expect("Valid TOTP parameters");
+            .map_err(|e| format!("Invalid generated TOTP parameters: {e}"))?;
 
         let otpauth_url = totp.to_url().unwrap_or_default();
         let qr_code = totp.to_qr_base64().unwrap_or_default();
@@ -130,7 +130,7 @@ impl TotpConfig {
             backup_codes: plaintext_backup_codes,
         };
 
-        (config, response)
+        Ok((config, response))
     }
 
     /// Verifies an entered TOTP code (6-digit dynamic code or backup code).
@@ -229,7 +229,8 @@ mod tests {
 
     #[test]
     fn test_totp_setup_and_verification() {
-        let (mut config, setup) = TotpConfig::generate("sito", "admin");
+        let (mut config, setup) =
+            TotpConfig::generate("sito", "admin").expect("valid TOTP parameters");
 
         assert_eq!(setup.backup_codes.len(), 10);
         for code in &setup.backup_codes {
@@ -271,7 +272,8 @@ mod tests {
 
     #[test]
     fn test_totp_replay_is_rejected() {
-        let (mut config, _setup) = TotpConfig::generate("sito", "admin");
+        let (mut config, _setup) =
+            TotpConfig::generate("sito", "admin").expect("valid TOTP parameters");
         let code = dynamic_code(&config);
 
         assert!(config.verify(&code, "admin", "sito"), "first use accepted");
@@ -291,7 +293,8 @@ mod tests {
     /// several seconds at minimum.
     #[test]
     fn test_failed_totp_verification_is_bounded() {
-        let (mut config, _setup) = TotpConfig::generate("sito", "admin");
+        let (mut config, _setup) =
+            TotpConfig::generate("sito", "admin").expect("valid TOTP parameters");
         let attempts = 50;
         let start = std::time::Instant::now();
         for _ in 0..attempts {
@@ -307,7 +310,8 @@ mod tests {
     /// Legacy Argon2 backup hashes are refused without running Argon2.
     #[test]
     fn test_legacy_argon2_backup_hashes_are_refused() {
-        let (mut config, setup) = TotpConfig::generate("sito", "admin");
+        let (mut config, setup) =
+            TotpConfig::generate("sito", "admin").expect("valid TOTP parameters");
         let argon2_hash = "$argon2id$v=19$m=16384,t=2,p=2$c29tZXNhbHQ$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         config.backup_code_hashes = vec![argon2_hash.to_string()];
         assert!(config.has_legacy_backup_hashes());
@@ -319,7 +323,7 @@ mod tests {
 
     #[test]
     fn test_totp_debug_redacts_secrets() {
-        let (config, setup) = TotpConfig::generate("sito", "admin");
+        let (config, setup) = TotpConfig::generate("sito", "admin").expect("valid TOTP parameters");
 
         let config_debug = format!("{config:?}");
         assert!(!config_debug.contains(&config.secret));

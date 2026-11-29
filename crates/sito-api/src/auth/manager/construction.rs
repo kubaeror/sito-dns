@@ -330,11 +330,13 @@ impl AuthManager {
                     source: e,
                 }
             })?);
-            mgr.create_user_internal("admin", "adminadmin", Role::Admin);
+            mgr.create_user_internal("admin", "adminadmin", Role::Admin)
+                .map_err(|reason| AuthStorageError::PasswordHash { reason })?;
             mgr.save_users_initial()?;
         } else {
             // Memory-only fallback for tests
-            mgr.create_user_internal("admin", "adminadmin", Role::Admin);
+            mgr.create_user_internal("admin", "adminadmin", Role::Admin)
+                .map_err(|reason| AuthStorageError::PasswordHash { reason })?;
         }
 
         mgr.load_sessions();

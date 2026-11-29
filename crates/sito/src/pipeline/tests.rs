@@ -4546,6 +4546,43 @@ async fn test_rewrite_response_is_shaped_for_client() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
+/// A cache-enabled query whose pipeline context lost its prepared cache state
+/// (the test hook clears it after `prepare_filtering`) must fail closed with
+/// SERVFAIL instead of panicking in the shaping/cache stages.
+#[tokio::test]
+async fn test_pipeline_missing_cache_preparation_is_servfail() {
+    use std::sync::atomic::Ordering;
+
+    let mut config = Config::default();
+    config.filtering.enabled = false;
+    config.dns.dnssec.validate = false;
+    config.dns.cache.enabled = true;
+    let (pipeline, calls, temp_dir) = test_pipeline(config).await;
+    pipeline
+        .force_missing_cache_preparation
+        .store(true, Ordering::Relaxed);
+
+    let client = ClientContext::new("127.0.0.1".parse().unwrap());
+    let mut query = Message::new(77, MessageType::Query, OpCode::Query);
+    query.queries.push(hickory_proto::op::Query::query(
+        Name::from_str("missing-prep.example.").unwrap(),
+        RecordType::A,
+    ));
+
+    let response = pipeline
+        .handle(query, client)
+        .await
+        .expect("a missing cache preparation must still produce a response");
+    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the invariant must fail before any upstream work"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
 /// P2-18: QR=1 messages are dropped and multi-question messages are
 /// rejected with FORMERR before policy/cache/upstream work starts.
 #[tokio::test]

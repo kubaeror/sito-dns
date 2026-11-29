@@ -47,6 +47,8 @@ impl DnsPipeline {
             metrics: None,
             scoped_upstreams: Arc::new(ArcSwap::from(Arc::new(HashMap::new()))),
             acl_log: acl::AclLogSampler::new(),
+            #[cfg(test)]
+            force_missing_cache_preparation: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

@@ -429,6 +429,38 @@ enum CandidateKind {
     },
 }
 
+/// Builds one per-address upstream candidate for a non-HTTPS kind.
+///
+/// HTTPS upstreams are deliberately excluded: DoH keeps a single client that
+/// carries every resolved address, so a per-address candidate would break
+/// connection reuse and the manager's single-client invariant. Returning a
+/// typed error lets `build_candidates` (and its callers) fail over instead of
+/// aborting the process with `unreachable!`.
+fn candidate_for_address(
+    kind: &CandidateKind,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<Arc<dyn Upstream>, UpstreamError> {
+    match kind {
+        CandidateKind::Plain => Ok(Arc::new(PlainUpstream::new(addr, timeout))),
+        CandidateKind::Dot {
+            server_name,
+            pool_size,
+        } => Ok(Arc::new(DotUpstream::new(
+            addr,
+            server_name.clone(),
+            timeout,
+            *pool_size,
+        )?)),
+        CandidateKind::Quic { server_name } => {
+            Ok(Arc::new(QuicUpstream::new(server_name, addr, timeout)?))
+        }
+        CandidateKind::Https { .. } => Err(UpstreamError::BadResponse(
+            "HTTPS upstreams are built as one DoH client, not per-address candidates".to_string(),
+        )),
+    }
+}
+
 /// An upstream that resolves a hostname to *all* of its addresses and fails
 /// over between them, re-resolving periodically (bounded) when candidates
 /// fail so DNS changes are eventually picked up.
@@ -521,23 +553,7 @@ impl FailoverUpstream {
         let mut candidates: Vec<Arc<dyn Upstream>> = Vec::with_capacity(ips.len());
         for ip in ips {
             let addr = SocketAddr::new(ip, self.port);
-            let upstream: Arc<dyn Upstream> = match &self.kind {
-                CandidateKind::Plain => Arc::new(PlainUpstream::new(addr, self.timeout)),
-                CandidateKind::Dot {
-                    server_name,
-                    pool_size,
-                } => Arc::new(DotUpstream::new(
-                    addr,
-                    server_name.clone(),
-                    self.timeout,
-                    *pool_size,
-                )?),
-                CandidateKind::Quic { server_name } => {
-                    Arc::new(QuicUpstream::new(server_name, addr, self.timeout)?)
-                }
-                CandidateKind::Https { .. } => unreachable!("handled above"),
-            };
-            candidates.push(upstream);
+            candidates.push(candidate_for_address(&self.kind, addr, self.timeout)?);
         }
         Ok(candidates)
     }
@@ -3738,5 +3754,28 @@ mod tests {
             .await
             .expect("healthy upstream must be probed without waiting for the stalled one");
         probe_task.abort();
+    }
+
+    /// HTTPS candidates are one DoH client carrying every resolved address.
+    /// Reaching the per-address builder with that kind must be a typed error,
+    /// not `unreachable!` (which aborts the process with `panic = "abort"`).
+    #[tokio::test]
+    async fn test_https_candidate_kind_is_not_built_per_address() {
+        let kind = CandidateKind::Https {
+            url: "https://doh.example/dns-query".to_string(),
+        };
+        let result = candidate_for_address(
+            &kind,
+            "127.0.0.1:443".parse().unwrap(),
+            Duration::from_secs(1),
+        );
+        match result {
+            Err(UpstreamError::BadResponse(reason)) => assert!(
+                reason.contains("HTTPS"),
+                "the error must explain the DoH single-client rule: {reason}"
+            ),
+            Err(other) => panic!("unexpected error kind: {other:?}"),
+            Ok(_) => panic!("HTTPS must not be built as a per-address candidate"),
+        }
     }
 }

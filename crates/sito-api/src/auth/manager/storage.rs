@@ -173,7 +173,8 @@ impl AuthManager {
             }
         }
         mgr.seed_epoch_cursor();
-        mgr.create_user_internal("admin", new_password, Role::Admin);
+        mgr.create_user_internal("admin", new_password, Role::Admin)
+            .map_err(std::io::Error::other)?;
         mgr.save_users_initial().map_err(std::io::Error::other)?;
         Ok(path)
     }

@@ -116,15 +116,20 @@ impl PipelineContext<'_> {
                     record_failure_metrics(m, &e);
                 }
 
-                if self.cache_enabled
-                    && config.dns.cache.serve_stale_hours > 0
-                    && let Some((mut stale_resp, stale_status)) = pipeline
-                        .cache
-                        .get_stale_for_query_with_status(
-                            self.cache_query.as_ref().expect("cache query prepared"),
-                        )
-                        .await
-                {
+                let stale = if self.cache_enabled && config.dns.cache.serve_stale_hours > 0 {
+                    if let Some(cache_query) = self.cache_query.as_ref() {
+                        pipeline
+                            .cache
+                            .get_stale_for_query_with_status(cache_query)
+                            .await
+                    } else {
+                        error!(qname = %qname, "Cache query missing; skipping stale fallback");
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((mut stale_resp, stale_status)) = stale {
                     if stale_cache_entry_servable(stale_status, self.validation_active) {
                         if self.bypass_check_needed
                             && let Some(outcome) = pipeline.anti_doh_blocked_by_answers(

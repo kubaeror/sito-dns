@@ -4,8 +4,14 @@
 use super::*;
 
 impl AuthManager {
-    pub(super) fn create_user_internal(&self, username: &str, password: &str, role: Role) {
-        let hash = hash_password(password).expect("valid password hash");
+    pub(super) fn create_user_internal(
+        &self,
+        username: &str,
+        password: &str,
+        role: Role,
+    ) -> Result<(), String> {
+        let hash = hash_password(password)
+            .map_err(|e| format!("failed to hash password for '{username}': {e}"))?;
         let is_default = username == "admin" && verify_password("adminadmin", &hash);
         if username == "admin" {
             self.default_admin_active
@@ -19,6 +25,7 @@ impl AuthManager {
             totp: None,
         };
         lock(&self.users).insert(username.to_string(), user);
+        Ok(())
     }
 
     // ------------------------------------------------------------------

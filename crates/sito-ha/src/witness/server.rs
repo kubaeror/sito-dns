@@ -650,6 +650,20 @@ impl AsyncWrite for LazyTlsStream {
     }
 }
 
+/// Polls an optional inactivity deadline and returns whether it expired.
+///
+/// A missing deadline is treated as expired: the normal path initializes it
+/// immediately before polling, and under `panic = "abort"` a stage-order bug
+/// must surface as a connection timeout, not a process abort.
+fn deadline_expired(
+    deadline: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    cx: &mut Context<'_>,
+) -> bool {
+    deadline
+        .as_mut()
+        .is_none_or(|deadline| deadline.as_mut().poll(cx).is_ready())
+}
+
 /// Wraps a stream with a per-operation inactivity timeout.
 struct TimeoutIo<S> {
     inner: S,
@@ -685,13 +699,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimeoutIo<S> {
                 Poll::Ready(result)
             }
             Poll::Pending => {
-                let expired = this
-                    .read_deadline
-                    .as_mut()
-                    .expect("read deadline was just initialized")
-                    .as_mut()
-                    .poll(cx)
-                    .is_ready();
+                let expired = deadline_expired(&mut this.read_deadline, cx);
                 if expired {
                     this.read_deadline = None;
                     Poll::Ready(Err(io::Error::new(
@@ -722,13 +730,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<S> {
                 Poll::Ready(result)
             }
             Poll::Pending => {
-                let expired = this
-                    .write_deadline
-                    .as_mut()
-                    .expect("write deadline was just initialized")
-                    .as_mut()
-                    .poll(cx)
-                    .is_ready();
+                let expired = deadline_expired(&mut this.write_deadline, cx);
                 if expired {
                     this.write_deadline = None;
                     Poll::Ready(Err(io::Error::new(
@@ -752,5 +754,31 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<S> {
 
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A missing deadline is treated as expired so a connection times out
+    /// instead of panicking under `panic = "abort"`.
+    #[tokio::test]
+    async fn test_witness_missing_deadline_is_timeout() {
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut missing: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+        assert!(
+            deadline_expired(&mut missing, &mut cx),
+            "a missing read/write deadline must fail closed as expired"
+        );
+
+        let mut present: Option<Pin<Box<tokio::time::Sleep>>> =
+            Some(Box::pin(tokio::time::sleep(Duration::from_secs(60))));
+        assert!(
+            !deadline_expired(&mut present, &mut cx),
+            "an initialized deadline must keep polling as pending"
+        );
     }
 }

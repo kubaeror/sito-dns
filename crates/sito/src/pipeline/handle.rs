@@ -161,7 +161,14 @@ impl QueryHandler for DnsPipeline {
         // The client must signal DNSSEC awareness (DO bit or AD bit) before we
         // may assert AD on the response (RFC 6840 section 5.7). The shared
         // response shaper enforces this from the query itself.
-        let first_query = query.queries.first().expect("validated single question");
+        // The `queries.len() != 1` FORMERR path above returns for every other
+        // count, so this is a stage-order invariant rather than a reachable
+        // state. Keep it as a fail-closed drop instead of `expect`: under
+        // `panic = "abort"` an invariant drift must not abort the server.
+        let Some(first_query) = query.queries.first() else {
+            warn!("Query passed validation without a question; dropping");
+            return None;
+        };
         let qname = first_query.name().clone();
         let qtype = first_query.query_type();
         // ASCII/punycode form: parental/service lists, safe-search and

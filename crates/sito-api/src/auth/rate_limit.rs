@@ -108,25 +108,19 @@ impl BucketMap {
 
 /// Borrows an existing bucket or inserts a fresh one.
 ///
-/// The `get_mut` fast path avoids allocating a `String` on every request; the
-/// key is only cloned when a bucket is first created.
+/// Uses the entry API so a missing bucket can never hit a panicking
+/// `get_mut(..).expect(..)`. This path runs on API authentication requests,
+/// not per DNS query, so the one `String` key allocation per charge is
+/// acceptable for the no-panic guarantee.
 fn charge_map<'a>(
     buckets: &'a mut HashMap<String, Bucket>,
     key: &str,
     now: Instant,
 ) -> &'a mut Bucket {
-    if !buckets.contains_key(key) {
-        buckets.insert(
-            key.to_string(),
-            Bucket {
-                window_start: now,
-                count: 0,
-            },
-        );
-    }
-    buckets
-        .get_mut(key)
-        .expect("bucket was just inserted or already existed")
+    buckets.entry(key.to_string()).or_insert(Bucket {
+        window_start: now,
+        count: 0,
+    })
 }
 
 /// Bounded per-account fixed-window limiter.
@@ -337,5 +331,28 @@ mod tests {
             len <= MAX_API_RATE_BUCKETS,
             "bucket table must stay bounded, got {len}"
         );
+    }
+
+    /// The first charge for a key is the only reachable "missing bucket"
+    /// state. It must insert and return the same bucket on the next charge
+    /// without a panic (the old `get_mut(..).expect(..)` did not, if the
+    /// invariant ever drifted).
+    #[test]
+    fn test_charge_map_first_charge_creates_and_reuses_the_bucket() {
+        let mut buckets = HashMap::new();
+        let now = Instant::now();
+
+        let first = charge_map(&mut buckets, "alice", now);
+        first.count = 1;
+        let second = charge_map(&mut buckets, "alice", now + Duration::from_secs(1));
+        second.count += 1;
+
+        let bucket = buckets.get("alice").expect("bucket must exist");
+        assert_eq!(bucket.count, 2);
+        assert_eq!(
+            bucket.window_start, now,
+            "reusing a bucket must not reset its fixed window"
+        );
+        assert_eq!(buckets.len(), 1);
     }
 }

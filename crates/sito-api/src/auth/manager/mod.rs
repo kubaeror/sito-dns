@@ -360,6 +360,8 @@ pub enum AuthStorageError {
         #[source]
         source: std::io::Error,
     },
+    #[error("Failed to hash the bootstrap admin password: {reason}")]
+    PasswordHash { reason: String },
     #[error(
         "TOTP key file '{key_path}' is missing but '{users_path}' contains encrypted TOTP secrets. Restore '{key_path}' from the same backup as 'users.toml'; restoring only one is a lockout. Refusing to start to avoid silently disabling 2FA."
     )]
@@ -420,11 +422,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A fixed Argon2 hash used to keep the unknown-username login path as
 /// expensive as the wrong-password path (prevents user enumeration).
+///
+/// The lazily generated hash keeps the work factor current. If Argon2 cannot
+/// generate it (a broken OS RNG or an invalid parameter constant), the fixed
+/// production-parameter hash keeps the unknown-user path just as expensive
+/// instead of aborting the process. The fallback is not a credential: no
+/// account can authenticate against it.
 fn dummy_password_hash() -> &'static str {
+    const FALLBACK: &str = "$argon2id$v=19$m=65536,t=3,p=4$aNHTB22WO3lzKnsWrV3RBg$t5dUDXCuCR1+MYcidHGAcv9o9HPrtNw7qRyrEUZjIFU";
     static DUMMY: OnceLock<String> = OnceLock::new();
     DUMMY.get_or_init(|| {
         let secret = format!("sito-dummy-{}", rand::random::<u64>());
-        hash_password(&secret).expect("valid dummy password hash")
+        hash_password(&secret).unwrap_or_else(|error| {
+            tracing::error!(
+                error = %error,
+                "Failed to generate the dummy password hash; using the fixed Argon2id fallback"
+            );
+            FALLBACK.to_string()
+        })
     })
 }
 

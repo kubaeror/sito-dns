@@ -993,6 +993,29 @@ fn select_challenge_type(
     }
 }
 
+/// The challenge types this deployment can actually answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChallengeAction {
+    TlsAlpn01,
+    Http01,
+}
+
+/// Maps an ACME challenge type to a local responder action.
+///
+/// `select_challenge_type` only returns the two supported variants, but
+/// `ChallengeType` is a non-exhaustive foreign enum. An unsupported value
+/// (for example DNS-01, or a future CA extension) is a typed error that the
+/// caller fails the order with, not a process-aborting `unreachable!`.
+fn challenge_action(challenge_type: ChallengeType) -> Result<ChallengeAction, String> {
+    match challenge_type {
+        ChallengeType::TlsAlpn01 => Ok(ChallengeAction::TlsAlpn01),
+        ChallengeType::Http01 => Ok(ChallengeAction::Http01),
+        other => Err(format!(
+            "unsupported ACME challenge type selected: {other:?}"
+        )),
+    }
+}
+
 /// RAII cleanup for challenge state registered during an ACME order.
 ///
 /// Ensures TLS-ALPN-01 and HTTP-01 challenge material is removed even when
@@ -1138,8 +1161,9 @@ pub async fn obtain_or_renew_certificate_for_transports(
                         format!("No supported challenge type available for domain '{domain}'")
                     })?;
 
-            match selected_challenge {
-                ChallengeType::TlsAlpn01 => {
+            let action = challenge_action(selected_challenge)?;
+            match action {
+                ChallengeAction::TlsAlpn01 => {
                     let mgr = managers.doh.as_ref().ok_or_else(|| {
                         "TLS-ALPN-01 selected but no DoH TLS manager is available".to_string()
                     })?;
@@ -1163,7 +1187,7 @@ pub async fn obtain_or_renew_certificate_for_transports(
                         .map_err(|e| format!("Failed to set TLS-ALPN-01 challenge ready: {e}"))?;
                     debug!("Registered TLS-ALPN-01 challenge for {}", domain);
                 }
-                ChallengeType::Http01 => {
+                ChallengeAction::Http01 => {
                     let challenges_map = http01_challenges.ok_or_else(|| {
                         "HTTP-01 selected but no challenge store is available".to_string()
                     })?;
@@ -1183,7 +1207,6 @@ pub async fn obtain_or_renew_certificate_for_transports(
                         .map_err(|e| format!("Failed to set HTTP-01 challenge ready: {e}"))?;
                     debug!("Registered HTTP-01 challenge for {}", domain);
                 }
-                _ => unreachable!(),
             }
         }
     }
@@ -1684,6 +1707,27 @@ mod tests {
         assert_eq!(
             select_challenge_type(false, true, AcmeChallengeOptions::default()),
             None
+        );
+    }
+
+    /// An ACME challenge type this deployment cannot answer must become a
+    /// typed error instead of a wildcard `unreachable!`.
+    #[test]
+    fn test_acme_unknown_challenge_is_error() {
+        let err = challenge_action(ChallengeType::Dns01)
+            .expect_err("DNS-01 has no challenge responder in this build");
+        assert!(
+            err.contains("unsupported ACME challenge type"),
+            "unexpected error: {err}"
+        );
+
+        assert_eq!(
+            challenge_action(ChallengeType::Http01),
+            Ok(ChallengeAction::Http01)
+        );
+        assert_eq!(
+            challenge_action(ChallengeType::TlsAlpn01),
+            Ok(ChallengeAction::TlsAlpn01)
         );
     }
 

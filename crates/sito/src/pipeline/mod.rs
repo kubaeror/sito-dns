@@ -59,6 +59,10 @@ pub struct DnsPipeline {
     scoped_upstreams: Arc<ArcSwap<HashMap<String, Arc<UpstreamManager>>>>,
     /// Bounded/sampled logging for denied DNS client ACL decisions.
     acl_log: acl::AclLogSampler,
+    /// Test-only failpoint: after `prepare_filtering` runs, clear the prepared
+    /// cache state so tests can prove the stage-order invariant fails closed.
+    #[cfg(test)]
+    pub(super) force_missing_cache_preparation: std::sync::atomic::AtomicBool,
 }
 
 mod acl;
