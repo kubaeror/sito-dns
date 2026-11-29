@@ -326,8 +326,9 @@ trade-offs.
 startup before persisting. Unknown keys and tables are rejected; v1 documents
 are rejected with the migration command. Restart-only writes return `409` and
 persist nothing. Restore archives are decompression-capped, unknown metadata
-versions are rejected, and `config.toml` is written atomically with mode
-`0600`. OpenAPI paths, methods, tags and security schemes match the router.
+versions are rejected, and `config.toml` is written atomically; new files are
+created `0600`, while config auto-migration preserves the original
+owner/mode/xattrs (a legacy `0644` config stays `0644`). OpenAPI paths, methods, tags and security schemes match the router.
 `/metrics` requires Viewer-or-higher authentication by default. `/health` is
 generic; detailed reasons are on authenticated status endpoints.
 
@@ -746,7 +747,7 @@ FFI exists outside the five scopes above.
 
 | Secret / file | Control | Evidence |
 |---|---|---|
-| `config.toml` | Atomic temp file created `0600` at open (`OpenOptionsExt::mode`), so never group/world-readable even before content; fsync, rename; HA tokens not world-readable | `sito-api::config_writer`, `test_config_temp_file_is_0600_from_creation` |
+| `config.toml` | Atomic temp file created `0600` at open (`OpenOptionsExt::mode`), so never group/world-readable even before content; fsync, rename; HA tokens not world-readable. Config auto-migration preserves the original owner/mode/xattrs, so a pre-existing legacy `0644` config is not silently tightened | `sito-api::config_writer`, `test_config_temp_file_is_0600_from_creation` |
 | `users.toml` | Atomic rewrite temp created `0600` at open; TOTP secrets sealed with `totp.key`; legacy plaintext migrated on load; sanitized recovery backup `0600` | `test_users_file_encrypts_totp_secret`, `test_users_temp_file_is_0600_from_creation`, `test_plaintext_totp_secret_migrates_on_load`, `test_reset_admin_backup_seals_legacy_plaintext` |
 | `totp.key` | Created `0600` at open with `create_new`; wider modes repaired | `test_totp_key_file_is_0600`, `test_key_file_created_0600_and_repaired` |
 | HA signing key | `0600`, created with mode at open; wider modes repaired | `crates/sito-ha/src/crypto/signing.rs` tests |

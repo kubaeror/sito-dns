@@ -49,8 +49,10 @@ pub async fn slave_read_only_middleware(
     let is_slave =
         ctx.config.load().server.role == "slave" && !ctx.ha_write_gate.is_effective_master();
     let path = request.uri().path();
-    // Login/logout/reauth must stay reachable on a read-only node; account,
-    // token, TOTP-enable and password mutations are gated like config writes.
+    // Login/logout/reauth must stay reachable on a read-only node. The
+    // `/api/v2/auth*` and `/auth*` trees are likewise not blocked by the HA
+    // gate; their handlers still enforce RBAC/CSRF and the auth manager's own
+    // rules (the accepted R-6 auth-drift residual).
     let auth_allowed = matches!(
         path,
         "/api/v2/auth/login"
