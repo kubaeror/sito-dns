@@ -16,8 +16,9 @@ use tar::{Archive, Builder, Header};
 
 use crate::auth::rbac::RequireAdmin;
 use crate::config_apply::{
-    ApplyHooks, apply_and_persist_config, apply_full_config, filter_apply_for,
-    restart_required_field_names,
+    ApplyHooks, apply_and_persist_config, apply_and_persist_config_locked,
+    apply_full_config_locked, ensure_no_restart_required, ensure_slave_shared_config_unchanged,
+    filter_apply_for, restart_required_field_names, validate_full_config,
 };
 use crate::error::ProblemDetails;
 use crate::models::{
@@ -258,6 +259,10 @@ pub async fn update_config(
     Extension(hooks): Extension<ApplyHooks>,
     Json(req): Json<UpdateConfigRequest>,
 ) -> Result<Json<ConfigUpdateResponse>, ProblemDetails> {
+    // Read, unmask, parse and apply while holding the same lock: a concurrent
+    // writer could otherwise persist a newer document between this read and
+    // the apply, and this handler would overwrite it with a stale snapshot.
+    let _apply_guard = ctx.lock_config_apply().await;
     let current_toml = tokio::fs::read_to_string(&ctx.config_path)
         .await
         .unwrap_or_default();
@@ -270,8 +275,15 @@ pub async fn update_config(
         .map_err(|e| ProblemDetails::bad_request(format!("Configuration error: {e}")))?;
 
     let previous = (**ctx.config.load()).clone();
+    // Same pre-checks and precedence as `apply_and_persist_config`: validate
+    // the candidate, then the shared (slave) boundary, then restart-only
+    // fields, all under the lock so none can race a concurrent writer.
+    validate_full_config(&parsed)?;
+    ensure_slave_shared_config_unchanged(&ctx, &previous, &parsed)?;
+    ensure_no_restart_required(&previous, &parsed)?;
     let filter_apply = filter_apply_for(&previous, &parsed);
-    let report = apply_and_persist_config(&ctx, &parsed, filter_apply, hooks.as_dyn()).await?;
+    let report =
+        apply_and_persist_config_locked(&ctx, &parsed, filter_apply, hooks.as_dyn()).await?;
 
     Ok(Json(ConfigUpdateResponse {
         message: "Configuration successfully updated".to_string(),
@@ -549,6 +561,261 @@ token = "ha-token"
             "the rejected configuration must not be persisted"
         );
         assert_eq!(ctx.config.load().upstream.servers, vec!["1.1.1.1"]);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Test apply hooks whose `commit` parks until released, so the lock scope
+    /// of a handler can be observed between stages without timing sleeps.
+    #[cfg(feature = "ha")]
+    struct BlockingCommitHooks {
+        entered: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    #[cfg(feature = "ha")]
+    impl crate::config_apply::ConfigApplyHooks for BlockingCommitHooks {
+        fn prepare<'a>(
+            &'a self,
+            cfg: &'a Config,
+            _clients: &'a sito_clients::ClientsConfig,
+        ) -> crate::config_apply::PrepareFuture<'a> {
+            Box::pin(async move {
+                Ok(crate::config_apply::PreparedHooks {
+                    dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
+                    commit: Box::new(()),
+                })
+            })
+        }
+
+        fn commit(
+            &self,
+            _prepared: crate::config_apply::PreparedHooks,
+        ) -> crate::config_apply::ApplyFuture<'_> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(())
+            })
+        }
+    }
+
+    /// S3: `reload_config` must hold the apply lock from the file read through
+    /// the HA publish and any oversized-bundle rollback. A blocking apply hook
+    /// proves the guard is held while the reload is parked after the initial
+    /// read; a second barrier parks publish entry, so the lock check happens
+    /// exactly in the window the old code released it.
+    #[cfg(feature = "ha")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reload_holds_apply_lock_across_publish_and_rollback() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_lock");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let original = (**ctx.config.load()).clone();
+        tokio::fs::write(&ctx.config_path, toml::to_string_pretty(&original).unwrap())
+            .await
+            .unwrap();
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let hooks = ApplyHooks::new(std::sync::Arc::new(BlockingCommitHooks {
+            entered: entered.clone(),
+            release: release.clone(),
+        }));
+
+        let mut reloaded = original.clone();
+        reloaded.dns.cache.min_ttl = original.dns.cache.min_ttl.saturating_add(5);
+        let reload_document = toml::to_string_pretty(&reloaded).unwrap();
+        tokio::fs::write(&ctx.config_path, &reload_document)
+            .await
+            .unwrap();
+
+        // Put a coordinator in the promoted-master slot (the effective-master
+        // path) and hold its mutex so `publish_bundle` parks at entry. Holding
+        // it before the reload starts makes "apply finished, publish not yet
+        // done" an observable state instead of a scheduling race.
+        let coordinator = sito_ha::MasterCoordinator::new(
+            "reload-lock-test".to_string(),
+            0,
+            std::sync::Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        );
+        *ctx.promoted_master_coordinator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(coordinator);
+        let coordinator_gate = ctx.promoted_master_coordinator.clone();
+        let (gate_held_tx, gate_held_rx) = tokio::sync::oneshot::channel();
+        let (gate_release_tx, gate_release_rx) = std::sync::mpsc::channel::<()>();
+        let gate_blocker = tokio::task::spawn_blocking(move || {
+            let _guard = coordinator_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = gate_held_tx.send(());
+            let _ = gate_release_rx.recv();
+        });
+        gate_held_rx.await.expect("publish gate must be held");
+
+        let reload_ctx = ctx.clone();
+        let reload = tokio::spawn(async move {
+            reload_config(admin(), State(reload_ctx), Extension(hooks)).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("reload must reach the commit stage");
+        assert!(
+            ctx.apply_lock.try_lock().is_err(),
+            "reload must hold the apply lock while applying"
+        );
+
+        release.notify_one();
+
+        // The apply has completed once the guard is obtainable. Pre-fix the
+        // guard is released before publish; post-fix publish still holds it.
+        let acquired_while_publishing =
+            tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                loop {
+                    match ctx.apply_lock.try_lock() {
+                        Ok(guard) => break Some(guard),
+                        Err(_) => tokio::task::yield_now().await,
+                    }
+                }
+            })
+            .await;
+        let leaked_guard = match acquired_while_publishing {
+            Ok(guard) => guard,
+            Err(_) => None,
+        };
+        assert!(
+            leaked_guard.is_none(),
+            "reload must hold the apply lock across the HA publish and rollback"
+        );
+        drop(leaked_guard);
+
+        // A concurrent full-config write must not read the file or apply while
+        // the reload still owns the lock.
+        let mut update_candidate = reloaded.clone();
+        update_candidate.upstream.servers = vec!["9.9.9.9".to_string()];
+        let update_document = toml::to_string_pretty(&update_candidate).unwrap();
+        let request_document = update_document.clone();
+        let update_ctx = ctx.clone();
+        let update = tokio::spawn(async move {
+            update_config(
+                admin(),
+                State(update_ctx),
+                Extension(ApplyHooks::default()),
+                Json(UpdateConfigRequest {
+                    config_toml: request_document,
+                }),
+            )
+            .await
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !update.is_finished(),
+            "a concurrent update_config must not read/apply until the reload returns"
+        );
+
+        gate_release_tx.send(()).expect("release the publish gate");
+        gate_blocker.await.expect("gate blocker must finish");
+
+        let Json(_) = tokio::time::timeout(std::time::Duration::from_secs(5), reload)
+            .await
+            .expect("reload must complete after the publish gate is released")
+            .expect("reload task must not panic")
+            .expect("reload must succeed");
+        let Json(_) = tokio::time::timeout(std::time::Duration::from_secs(5), update)
+            .await
+            .expect("update must complete after the reload releases the lock")
+            .expect("update task must not panic")
+            .expect("update must succeed");
+        assert_eq!(
+            ctx.config.load().upstream.servers,
+            vec!["9.9.9.9".to_string()],
+            "the queued update must apply after the reload returns"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            update_document
+        );
+        assert!(
+            ctx.apply_lock.try_lock().is_ok(),
+            "the apply lock must be released after both writes complete"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The oversized `/config/reload` rollback leaves the rejected document on
+    /// disk. The post-rollback republish must therefore be refused by the B2
+    /// bundle-equality guard (file document != restored live config); this
+    /// pins that fail-closed interaction so nobody relaxes the guard to make
+    /// the republish "succeed".
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_reload_oversized_rollback_keeps_bundle_equality_guard() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_oversized");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "reload-oversized-test".to_string(),
+            0,
+            std::sync::Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+
+        let original = (**ctx.config.load()).clone();
+        let mut oversized = original.clone();
+        // `server.instance_name` is stripped by the HA sanitizer, so make the
+        // document large with a field that survives sanitization and does not
+        // affect the apply stages.
+        oversized.server.data_dir =
+            std::path::PathBuf::from(format!("/tmp/{}", "x".repeat(1_100_000)));
+        let oversized_document = toml::to_string_pretty(&oversized).unwrap();
+        assert!(
+            oversized_document.len() > 1024 * 1024,
+            "the oversized fixture must exceed the 1 MiB replication limit"
+        );
+        tokio::fs::write(&ctx.config_path, &oversized_document)
+            .await
+            .unwrap();
+
+        let err = reload_config(
+            admin(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+        )
+        .await
+        .expect_err("an unreplicable document must be rejected");
+        assert_eq!(err.status, 400, "{err:?}");
+        assert!(
+            err.detail.contains("replication limit"),
+            "the error must explain the replication limit: {err:?}"
+        );
+        assert_eq!(
+            **ctx.config.load(),
+            original,
+            "the live configuration must be rolled back"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            oversized_document,
+            "reload must not rewrite the operator's file"
+        );
+
+        let publish_err = ctx
+            .publish_bundle()
+            .await
+            .expect_err("the post-rollback republish must fail closed");
+        assert!(
+            publish_err
+                .to_string()
+                .contains("does not match the running configuration"),
+            "the B2 equality guard must reject the divergent republish: {publish_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1100,6 +1367,17 @@ laptop = "node-secret"
 }
 
 /// Reload configuration from disk without server restart.
+// The apply lock is held from the file read through the apply, the HA publish
+// and any oversized-bundle rollback, so a concurrent writer cannot read a
+// stale document or persist between those steps.
+//
+// Oversized-bundle rollback is deliberately fail-closed: the rejected document
+// stays on disk (this endpoint does not rewrite an operator file), so the
+// post-rollback republish reads the rejected document while the live config is
+// the previous one. The HA bundle-equality guard rejects that mismatched
+// publish; it is logged and the handler still returns the 400 that the live
+// configuration was restored. `test_reload_oversized_rollback_keeps_bundle_equality_guard`
+// pins this interaction.
 #[utoipa::path(
     post,
     path = "/api/v2/config/reload",
@@ -1118,6 +1396,9 @@ pub async fn reload_config(
     State(ctx): State<ServerContext>,
     Extension(hooks): Extension<ApplyHooks>,
 ) -> Result<Json<ConfigUpdateResponse>, ProblemDetails> {
+    // The lock spans read, apply, publish and rollback: a concurrent writer
+    // must not read an older document or persist between those steps.
+    let _apply_guard = ctx.lock_config_apply().await;
     let raw = tokio::fs::read_to_string(&ctx.config_path)
         .await
         .map_err(|e| ProblemDetails::internal_error(format!("Failed to read config file: {e}")))?;
@@ -1128,23 +1409,28 @@ pub async fn reload_config(
     // Same deep validation and apply routine as every other write path.
     let previous = (**ctx.config.load()).clone();
     let filter_apply = filter_apply_for(&previous, &parsed);
-    let report = apply_full_config(&ctx, &parsed, filter_apply, hooks.as_dyn()).await?;
-    let mut report = report;
+    let mut report = apply_full_config_locked(&ctx, &parsed, filter_apply, hooks.as_dyn()).await?;
     let (publish_result, retry_delay) = ctx.publish_bundle_with_retry().await;
     match publish_result {
         Ok(sito_ha_types::PublishOutcome::TooLarge { bytes, limit }) => {
             // The document is already on disk; refuse to serve an
             // unreplicable configuration and roll the live apply back.
-            if let Err(e) = apply_full_config(&ctx, &previous, filter_apply, hooks.as_dyn()).await {
+            if let Err(e) =
+                apply_full_config_locked(&ctx, &previous, filter_apply, hooks.as_dyn()).await
+            {
                 tracing::error!(
                     error = %e.detail,
                     "Failed to roll back an oversized HA reload"
                 );
             }
             if let Err(e) = ctx.publish_bundle().await {
+                // Expected while the rejected document remains on disk: the
+                // B2 bundle-equality guard refuses a document that differs
+                // from the restored live config. Keep the rollback fail-closed;
+                // do not relax that guard to make this republish succeed.
                 tracing::warn!(
                     error = %e,
-                    "Failed to republish the restored configuration after an oversized HA reload"
+                    "Restored the previous configuration after an oversized HA reload, but the rejected document on disk differs from it; the post-rollback republish is refused by the bundle-equality guard"
                 );
             }
             return Err(ProblemDetails::bad_request(format!(

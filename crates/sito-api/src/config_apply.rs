@@ -306,7 +306,7 @@ struct StagedApply {
 /// fallible commit step is the hook-owned listener rebind, which runs before
 /// the runtime snapshot store; a failure there leaves the previous generation
 /// (`ctx.runtime.snapshot()`) untouched.
-async fn apply_full_config_locked(
+pub(crate) async fn apply_full_config_locked(
     ctx: &ServerContext,
     candidate: &Config,
     filter_apply: FilterApply,
