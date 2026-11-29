@@ -36,7 +36,7 @@ point-in-time audits remain historical and are not rewritten.
 | Secrets/unsafe/FFI | Key/state/cert/token modes, no private-key/token logging, five production unsafe modules and the advisory suppressions reviewed (§5, §6, §11). |
 | Supply chain/release | `cargo deny check` green; SHA-pinned actions, digest-pinned bases, SBOM/provenance/image-signature gates and the release-bound catalog pin reviewed. |
 | 2.0.0 security decision | **No security fix is required before the final tag.** The DNAME residual and the accepted operational/supply-chain residuals have owners and review dates in §13. |
-| Current tree `9d78f47` | **Review update pending T15.** The implementation evidence for the post-review controls is recorded, but this document's sign-off applies only to `39ba6da`. |
+| Final post-T17 SHA | **Review update pending T15.** The implementation evidence for the post-review controls is recorded, but this document's sign-off applies only to `39ba6da`; the current feature tree is `9d78f47`. |
 
 No open P0. The only open P1 is R-1 (DNAME), accepted because the
 validate/strict path fails closed; the other P1 findings remain closed.

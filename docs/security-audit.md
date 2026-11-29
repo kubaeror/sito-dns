@@ -6,7 +6,7 @@
 release-manager steps (H10), not a code change.
 **Current tree:** `9d78f47` (T0–T13/T16/T11 merged). This document describes
 what was reviewed at `39ba6da`; it is **not** a security sign-off on `9d78f47`.
-The H4 review update against the current tree is pending T15. Delivered
+The H4 review update against the final post-T17 SHA is pending T15. Delivered
 implementation evidence for R-6/R-14/R-16/R-18/R-20 was added after that review
 and is labeled where it appears.
 **Reviewer:** security reviewer (H4), read-only review of the implementation,
@@ -172,7 +172,7 @@ Results are recorded in the [review §12](phase3-security-review.md#12-verificat
 with the expected `advisory-not-detected` warning for the two reviewed
 suppressions. The historical H1 24-hour fuzz campaign is green at `39ba6da`
 (run 45922217501, 25/25 fuzz jobs, zero crash artifacts); it must be re-run on
-`9d78f47`. The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host
+the final post-T17 SHA (T15 records). The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host
 shutdown after about 8 minutes and is not a continuous soak; a fresh final soak
 starts on the final post-T17 code SHA, with T15 recording the exact start and
 window. The H3 DNAME
