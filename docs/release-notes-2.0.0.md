@@ -50,6 +50,16 @@ published stable line remains **1.9.5** until that tag is published.
   `promotion` status, bounded-label metrics/audit events and the local
   `confirm-promotion`/`clear-fence` CLI. Offline Ed25519 signing-key rotation
   and term-only witness recovery are documented in the HA runbook.
+- Opt-in HA automatic distribution (ADR-0010 update): phase 1
+  (`state_distribution = "public_artifacts"`) sends the candidate the signed
+  public state projection plus public certificate/CA material over the
+  authenticated replication channel and stages the leaf for the future server
+  role; the operator still provisions the master TLS private key and points the
+  promoted listener at the staged certificate. Phase 2 (`"encrypted_key"`) adds
+  the age/X25519-encrypted Ed25519 signing-key envelope addressed to the
+  candidate's operator-provisioned `distribution_recipient`, with a `0600`
+  identity file on the candidate and `revoked_distribution_recipients` for
+  rotation. Both are disabled by default (`"manual"`).
 - Self-service password/2FA for every role; session-bound re-authentication for
   sensitive Admin mutations; bounded Argon2 work; account-wide authenticated
   API rate limits.
@@ -177,7 +187,8 @@ rollback procedure.
 The hand-off for the current tree is recorded in
 [`docs/release-verification.md`](release-verification.md) and the
 [claim matrix](2.0-claim-matrix.md). Historical evidence is labeled; no
-current-SHA gate is claimed green before T15 records it.
+current-SHA gate is claimed green before T15 records it; H3/H6 are
+acceptance/static rows and B6 is pre-HA-only delivered evidence.
 
 | Evidence | Status |
 |---|---|

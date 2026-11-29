@@ -307,7 +307,7 @@ schema also fails the fixture test.
   `ha.promotion.candidate_node_id` names the single authorized recipient and
   `ha.promotion.candidate_fingerprint` binds that id to the candidate's
   authenticated mTLS client certificate. See
-  [`docs/configuration-reference.md` §12](configuration-reference.md#12-stats--metrics-and-query-logging).
+  [`docs/configuration-reference.md` §13](configuration-reference.md#13-ha--high-availability-masterslave-replication).
 - `/api/v1` and its compatibility facade are absent: 2.0 removed v1, and
   `/api/v2` is the only administrative API, including
   `/api/v2/config/restart-required`.

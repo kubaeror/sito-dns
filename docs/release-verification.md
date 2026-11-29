@@ -12,9 +12,12 @@ commands and expected output. Releases are triggered by pushing a `v*` tag;
 
 The runtime/evidence SHA for this release is `9d78f47` (integration HEAD after
 T0–T13/T16/T11; code freeze for the new feature set). The final tag candidate
-adds a docs-only commit. **No current-SHA gate below is claimed green yet**:
-T15 runs and records them. Evidence recorded at `39ba6da`/`a8ac3a3`/`ec66274`
-is **historical** for the pre-deferred tree and is retained only as background.
+adds a docs-only commit. **Rerun-dependent current-SHA gates below are pending
+T15**: T15 runs and records them. Evidence recorded at
+`39ba6da`/`a8ac3a3`/`ec66274` is **historical** for the pre-deferred tree and is
+retained only as background. H3 (acceptance) and H6 (static version truth) are
+acceptance/status rows, and B6 is pre-HA-only delivered evidence, so they are not
+rerun gates.
 
 | Evidence | Status on `9d78f47` | Record |
 |---|---|---|
@@ -33,9 +36,10 @@ is **historical** for the pre-deferred tree and is retained only as background.
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** | produced only by the tagged `docker-build-push` job (H10); no 2.0 image is published |
 | `latest` pointer | **UNCHANGED — `v1.9.5`** | no `v2.0.0` tag exists and `latest` is still `v1.9.5`; only the final tag may move it |
 
-Do not mark H1/H2/H4/H7/H8/installer/archive/bench, the CI full gate, H10, the
-tag-time E4/E5 hosted runs, image publication/signature or the `latest` move as
-complete until T15/their transcripts are recorded here.
+Do not mark H1/H2/H4/H7/H8/installer/archive/root-gated HA local Gate 11/bench,
+the CI full gate, H10, the tag-time E4/E5 hosted runs, image
+publication/signature or the `latest` move as complete until T15/their
+transcripts are recorded here.
 
 ## Release gate order
 
@@ -702,8 +706,8 @@ is attached.
 ## Capacity evidence (B6)
 
 The R-19 1M-row/90-day retention, clear and anonymize capacity tests are gated
-(`#[ignore]`d) release evidence, not default CI. Re-run on the final integrated
-2.0.0 tree at `84eb87a` on 2026-11-28:
+(`#[ignore]`d) release evidence, not default CI. Re-run on the integrated
+2.0.0 tree at `84eb87a` on 2026-11-28 (before the HA-only T10b/T11 merges):
 
 ```bash
 cargo test -p sito-stats --all-features --lib db::capacity_tests \

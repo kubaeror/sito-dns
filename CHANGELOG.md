@@ -67,10 +67,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Final 2.0.0 operator documentation truth pass: added
   [2.0.0 release notes](docs/release-notes-2.0.0.md), indexed BC-11 (stats
   schema/PII migration) and BC-12 (fresh-install default-deny ACL), refreshed
-  the claim matrix and migration/config/installation truth, and recorded the
-  green H1 24-hour fuzz run (45922217501). The H2 7-day soak is still in
-  progress and the `v2.0.0` tag/publication (H10) has not run; this changelog
-  does not claim either.
+  the claim matrix and migration/config/installation truth, and labeled the
+  historical H1 24-hour fuzz run at `39ba6da` (run 45922217501, five shards ×
+  17,280 s, 25/25 jobs; the current-tree H1 rerun is pending T15). The final H2
+  soak runs on runtime image `sito-soak:9d78f47` (built from `9d78f47`) in
+  container `sito-soak-9d78f47`, started `2026-11-28T21:35:50Z`; the accepted
+  minimum is 3 days (due `2026-12-01T21:35Z`) and the target is 7 days
+  (`2026-12-05T21:35Z`). It is monitored by systemd with evidence in
+  `/home/ubuntu/sito-soak/evidence/soak.csv`; T15 records the final transcript.
+  The `v2.0.0` tag/publication (H10) has not run; this changelog does not claim
+  either.
 
 ---
 
