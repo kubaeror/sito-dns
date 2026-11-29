@@ -1006,6 +1006,77 @@ async fn test_group_only_filter_configuration_resolves_end_to_end() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
+/// B1: a client that opted out of the global upstreams must never fall back
+/// to them. During a config apply the client policy can observe a generation
+/// whose scoped manager map has no entry for the key; that must fail closed
+/// instead of silently resolving through the global upstreams.
+#[tokio::test]
+async fn test_scoped_client_with_missing_generation_map_servfails_without_global_upstream() {
+    use sito_clients::{ClientEntryConfig, ClientsConfig};
+    use sito_upstream::{BootstrapResolver, UpstreamManager};
+    use std::sync::atomic::Ordering;
+
+    let (mock_addr, calls) = spawn_mock_upstream(None).await;
+    let mut config = Config::default();
+    config.dns.dnssec.validate = false;
+    config.filtering.enabled = false;
+    config.filtering.fail_closed = false;
+    config.filtering.lists.clear();
+    config.filtering.custom_rules.clear();
+    config.upstream.servers = vec![mock_addr.to_string()];
+
+    let mut clients = ClientsConfig::default();
+    clients.entries.push(ClientEntryConfig {
+        name: "scoped".to_string(),
+        ids: vec!["127.0.0.1".to_string()],
+        group: "default".to_string(),
+        ignore_query_log: false,
+        ignore_stats: false,
+        use_global_upstreams: false,
+        upstreams: Some(vec!["192.0.2.53".to_string()]),
+        upstream_weights: Default::default(),
+        trusted: false,
+    });
+
+    let bootstrap = BootstrapResolver::new(vec![], std::time::Duration::from_millis(500));
+    let upstream = std::sync::Arc::new(
+        UpstreamManager::from_config(&config.upstream, &bootstrap)
+            .await
+            .unwrap(),
+    );
+    let validator = sito_dnssec::DnssecValidator::from_config(&config.dns.dnssec);
+    // The scoped map is deliberately empty: no manager was published for the
+    // client's upstream key in this generation.
+    let (pipeline, temp_dir) =
+        build_test_pipeline_with_clients(config, upstream, validator, clients).await;
+
+    let resp = pipeline
+        .handle(
+            rewrite_query("scoped-missing.example.", RecordType::A),
+            ClientContext::new("127.0.0.1".parse().unwrap()),
+        )
+        .await
+        .expect("a fail-closed SERVFAIL is still a response");
+
+    assert_eq!(
+        resp.metadata.response_code,
+        ResponseCode::ServFail,
+        "a scoped client with no manager must fail closed"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the global upstream must not answer for a scoped client"
+    );
+    assert_eq!(
+        pipeline.cache.weighted_size(),
+        0,
+        "a failed-closed query must not populate the cache"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
 /// Deferred D3: a CNAME target blocked by a global standard rule stays
 /// blocked when the client's group has a `$dnsrewrite` for the same
 /// target. The rewrite cannot be applied to an already-resolved CNAME

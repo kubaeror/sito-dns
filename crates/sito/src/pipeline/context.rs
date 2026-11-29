@@ -22,6 +22,12 @@ pub(super) struct PipelineContext<'a> {
 
     pub(super) effective_upstream: Arc<UpstreamManager>,
     pub(super) cache_enabled: bool,
+    /// The client opted out of the global upstreams but this generation's
+    /// scoped map has no manager for its key. Set during a config apply when
+    /// the client policy and the scoped map are observed from different
+    /// generations; the query must fail closed rather than fall back to the
+    /// global upstreams.
+    pub(super) upstream_scope_missing: bool,
 
     pub(super) cache_policy_epoch: Option<sito_cache::CachePolicyEpoch>,
     pub(super) cache_filter_epoch: Option<u64>,
@@ -77,8 +83,13 @@ impl<'a> PipelineContext<'a> {
         let effective_upstream = scoped_upstream
             .clone()
             .unwrap_or_else(|| Arc::clone(&pipeline.upstream));
+        // A scoped client whose manager is missing from this generation must
+        // not silently use the global upstreams (policy bypass during a
+        // config apply). `use_global_upstreams = true` clients are unaffected.
+        let upstream_scope_missing = !policy.use_global_upstreams && scoped_upstream.is_none();
         // Answers from per-client upstreams must not be shared via the global cache.
-        let cache_enabled = config.dns.cache.enabled && scoped_upstream.is_none();
+        let cache_enabled =
+            config.dns.cache.enabled && scoped_upstream.is_none() && !upstream_scope_missing;
         Self {
             pipeline,
             query,
@@ -92,6 +103,7 @@ impl<'a> PipelineContext<'a> {
             start,
             effective_upstream,
             cache_enabled,
+            upstream_scope_missing,
             cache_policy_epoch: None,
             cache_filter_epoch: None,
             dnssec_mode: sito_dnssec::DnssecMode::Disabled,
@@ -123,6 +135,16 @@ impl<'a> PipelineContext<'a> {
         // Only standard queries can be resolved/filtered/cached here.
         if query.metadata.op_code != OpCode::Query {
             return QueryOutcome::notimp(query, self.domain_str.clone(), self.qtype);
+        }
+        // A scoped client whose generation has no manager must fail closed
+        // before any filter/cache/upstream stage so it cannot leak to the
+        // global upstreams or read a global cache entry.
+        if self.upstream_scope_missing {
+            debug!(
+                domain = %self.domain_str,
+                "No scoped upstream manager for this client's generation; failing closed"
+            );
+            return QueryOutcome::servfail(&self.query, self.domain_str.clone(), self.qtype);
         }
         if let Some(outcome) = self.prepare_filtering() {
             return outcome;
