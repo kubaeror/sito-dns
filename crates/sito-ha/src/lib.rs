@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod distribution;
 pub mod error;
 pub mod master;
+mod private_file;
 pub mod promotion;
 pub mod protocol;
 pub mod readiness;

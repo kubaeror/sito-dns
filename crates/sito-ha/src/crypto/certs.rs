@@ -619,36 +619,10 @@ fn repair_private_key_permissions(path: &Path) -> Result<(), HaError> {
 }
 
 fn write_private_key_file(path: &Path, content: &str) -> Result<(), HaError> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // The mode is applied at creation time so the private key is never
-        // observable with wider permissions (no write-then-chmod window).
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)?;
-    }
-
-    // Repair a pre-existing file created outside this code path.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        if perms.mode() & 0o777 != 0o600 {
-            perms.set_mode(0o600);
-            std::fs::set_permissions(path, perms)?;
-        }
-    }
+    // The new file is created 0600 and atomically renamed over the target, so
+    // the key is never observable with wider permissions, even when replacing
+    // a pre-existing file.
+    crate::private_file::write_private_atomic(path, content.as_bytes(), 0o600)?;
     Ok(())
 }
 
@@ -705,6 +679,44 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_private_key_write_refuses_symlink_target() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sito_ha_cert_symlink_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.key");
+        std::fs::write(&victim, b"victim-key").unwrap();
+        let key_path = dir.join("master.key");
+        std::os::unix::fs::symlink(&victim, &key_path).unwrap();
+
+        let error = write_private_key_file(&key_path, "new-key-pem")
+            .expect_err("a symlink private-key target must be refused");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-key");
+        assert!(
+            std::fs::symlink_metadata(&key_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        std::fs::remove_file(&key_path).unwrap();
+        write_private_key_file(&key_path, "new-key-pem").unwrap();
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"new-key-pem");
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

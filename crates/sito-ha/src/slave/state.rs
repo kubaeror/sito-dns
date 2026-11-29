@@ -226,12 +226,14 @@ impl SlaveStatusTracker {
             let payload = serde_json::to_vec_pretty(&watermark).map_err(|e| {
                 HaError::Serialization(format!("Failed to serialize HA watermark: {e}"))
             })?;
-            Self::write_private_atomic(&path, &payload).map_err(|e| HaError::Validation {
-                field: "ha_watermark".to_string(),
-                reason: format!(
-                    "Failed to persist the fork latch at {}: {e}",
-                    path.display()
-                ),
+            crate::private_file::write_private_atomic(&path, &payload, 0o600).map_err(|e| {
+                HaError::Validation {
+                    field: "ha_watermark".to_string(),
+                    reason: format!(
+                        "Failed to persist the fork latch at {}: {e}",
+                        path.display()
+                    ),
+                }
             })?;
         }
 
@@ -329,12 +331,14 @@ impl SlaveStatusTracker {
             let payload = serde_json::to_vec_pretty(&watermark).map_err(|e| {
                 HaError::Serialization(format!("Failed to serialize HA watermark: {e}"))
             })?;
-            Self::write_private_atomic(&path, &payload).map_err(|e| HaError::Validation {
-                field: "ha_watermark".to_string(),
-                reason: format!(
-                    "Failed to persist applied watermark {}: {e}",
-                    path.display()
-                ),
+            crate::private_file::write_private_atomic(&path, &payload, 0o600).map_err(|e| {
+                HaError::Validation {
+                    field: "ha_watermark".to_string(),
+                    reason: format!(
+                        "Failed to persist applied watermark {}: {e}",
+                        path.display()
+                    ),
+                }
             })?;
         }
 
@@ -403,39 +407,6 @@ impl SlaveStatusTracker {
             || self
                 .get_watermark()
                 .is_some_and(|watermark| watermark.applied_config_digest.is_none())
-    }
-
-    /// Writes `payload` to `path` atomically (0600 temp file, fsync, rename).
-    fn write_private_atomic(path: &std::path::Path, payload: &[u8]) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tmp");
-        #[cfg(unix)]
-        {
-            use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(payload)?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::Write as _;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
-            file.write_all(payload)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)
     }
 
     pub fn get_state(&self) -> SlaveState {
@@ -703,6 +674,37 @@ mod tests {
         assert_eq!(watermark.term, 0);
         assert_eq!(watermark.payload_hash, "abc123");
         assert!(watermark.timestamp > 0);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_watermark_write_refuses_symlink_and_preserves_victim() {
+        let path = temp_path("symlink");
+        let tracker = SlaveStatusTracker::new("slave-1".to_string(), 0, None)
+            .with_watermark_path(path.clone())
+            .unwrap();
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let victim = parent.join("victim.toml");
+        std::fs::write(&victim, b"victim-bytes").unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+
+        let error = tracker
+            .persist_watermark(5, 0, "abc123")
+            .expect_err("a symlink watermark target must be refused");
+        assert!(
+            matches!(error, HaError::Validation { ref field, .. } if field == "ha_watermark"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-bytes");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

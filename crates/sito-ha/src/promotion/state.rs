@@ -16,7 +16,6 @@
 //!   record match decides whether it was published; the pending version is
 //!   reused, never skipped.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use sito_ha_types::bundle::ConfigBundle;
@@ -348,57 +347,10 @@ impl PromotionBookkeeping {
     }
 }
 
-/// Writes `payload` to `path` atomically (0600 temp file, fsync, rename, and a
-/// directory fsync when supported).
+/// Writes `payload` to `path` atomically through the shared private-file
+/// writer (0600 temp file, fsync, rename, directory fsync).
 pub(crate) fn write_atomic_private(path: &Path, payload: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = tmp_path(path);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        // Best effort: the rename is already atomic. A directory fsync keeps
-        // the new name durable across a power loss on filesystems that need it.
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if extension.is_empty() {
-        extension = "tmp".to_string();
-    } else {
-        extension.push_str(".tmp");
-    }
-    path.with_extension(extension)
+    crate::private_file::write_private_atomic(path, payload, 0o600)
 }
 
 /// Data-directory integrity check used after a fence-marker write failure.
