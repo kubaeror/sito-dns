@@ -7,12 +7,12 @@ been created).
 (the final 2.0.0 runtime tree, T0–T17/H4).** The `v2.0.0` tag is not created
 and no 2.0.0 stable artifact is published by this document. Evidence recorded at
 `39ba6da`/`a8ac3a3`/`ec66274` is **historical** for the pre-deferred tree and is
-labeled as such below. The final gates (CI full, H1 fuzz,
-H7/H8/installer/archive/root-HA E2E and bench) are **pending T15** on
-the final post-T17 code SHA; the H4 update was delivered at `a9b0928`; the
-fresh H2 soak also starts on that SHA and is
-recorded by T15. The
-tagged release workflow and `latest` move are the H10 step. The
+labeled as such below. Final-gate evidence was recorded on `a9b0928` (CI and
+docs/release tree `5838efc`): CI, the local full gate, installer/migration/
+archive/Docker E2E, the local root-gated HA lane, the thresholded benchmark and
+the H4 update are delivered; **only H1 and H2 remain in progress**. The
+`v2.0.0` tag, the tagged release workflow and the `latest` move are the H10
+step. The
 published stable line remains **1.9.5** until that tag is published.
 
 - **Source:** `v2.0.0` (tag pending; workspace reports `2.0.0`)
@@ -189,27 +189,28 @@ rollback procedure.
 
 The hand-off for the current tree is recorded in
 [`docs/release-verification.md`](release-verification.md) and the
-[claim matrix](2.0-claim-matrix.md). Historical evidence is labeled; no
-final-gate evidence is claimed green before T15 records it; H3/H6 are
+[claim matrix](2.0-claim-matrix.md). Historical evidence is labeled; the
+final-gate evidence is recorded in the table below; H3/H6 are
 acceptance/static rows and B6 is pre-HA-only delivered evidence.
 
 | Evidence | Status |
 |---|---|
-| Final CI full gate (final post-T17 SHA; all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** — must be re-run on the final post-T17 SHA |
+| Final CI full gate (all-features/default/no-HA, fmt, clippy, deny, docs) | **DELIVERED — `5838efc`** — [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) **SUCCESS**, all jobs green |
+| Local full gate on runtime `a9b0928` | **DELIVERED** — fmt/size/clippy/all-features/default/no-HA/deny all green; **134 suites, 5,499 passed / 0 failed / 12 ignored** |
 | Historical pre-deferred workspace gate at `ec66274` | **HISTORICAL** — runtime `39ba6da`, version `a8ac3a3`; all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**. Not evidence for `a9b0928` |
-| H1 24-hour fuzz | **PENDING on the final post-T17 SHA** — historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), 25/25 jobs, 17,281 s per shard, zero crash artifacts); must be re-run |
-| H2 7-day live soak | **PENDING — T15** — the 2026-11-28 `9d78f47` attempt was interrupted by a host shutdown after ~8 minutes (not a continuous soak); a fresh final soak starts on the final post-T17 code SHA, with T15 recording the exact start/window |
+| H1 24-hour fuzz | **IN PROGRESS** — [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` is still running (5 shards × 17,280 s); historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), 25/25 jobs, zero crash artifacts) |
+| H2 7-day live soak | **IN PROGRESS** — final Coolify runtime `a9b0928`, container `2ba128ae142d...`, deployment `aanqyqmh2m0gdveeraiod1xs`, start `2026-11-29T13:51:15Z`; 3-day due `2026-12-02T13:52Z`, 7-day target `2026-12-06T13:52Z`; evidence `/home/ubuntu/sito-soak/evidence/{soak.csv,soak-start.txt}`; not passed |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** — P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 |
-| H4 security review | **DELIVERED at `a9b0928`** — historical sign-off at `39ba6da` (docs `6ebabbc`) recorded no open P0 and only R-1 DNAME as an accepted P1; the final update at `a9b0928` fixed the Important finding in `78fc832` and has no open Critical/Important |
-| H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); OpenAPI snapshot test is re-run in CI |
-| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **PENDING — T15** — historical results were green on the pre-deferred tree only |
-| Root-gated HA ownership | **PENDING — T15** — historical local lane passed exactly 1 test; the final local/hosted run on the final post-T17 SHA is still required |
-| Thresholded benchmark gate | **PENDING — T15** — one comparison on the final post-T17 SHA; historical [run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503) on `119e98b` |
+| H4 security review | **DELIVERED at `a9b0928`** — no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; no open Critical/Important; R-1 DNAME the only accepted P1 |
+| H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); OpenAPI snapshot test passed in CI run 46269898964 |
+| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **DELIVERED — `a9b0928`** — installer `installer E2E OK`; migration `PASS: 1.9.5 data-dir migration and rollback acceptance`; archived installer PASS; Docker `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)` |
+| Root-gated HA ownership | **DELIVERED locally at `a9b0928`** — `sudo -E ... bash scripts/test-ha-ownership-root.sh` passed exactly 1 test; GitHub-hosted E5 run remains H10 |
+| Thresholded benchmark gate | **DELIVERED — `a9b0928`** — [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) SUCCESS, 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance`, one documented `+100%` noise entry |
 | H10 tagged release workflow | **PENDING — not run** — no `v2.0.0` tag, no stable 2.0 image/release, `latest` still 1.9.5 |
 | E4 per-architecture image scan | **Implemented and policy-tested; tag-time run pending** — the real scan runs in the tagged `docker-build-push` job (H10) |
-| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** — the hosted run is required on the final commit (H10) |
+| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** — the hosted run is required at tag time (H10) |
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** — produced only by the tagged `docker-build-push` job (H10) |
-| OpenAPI snapshot | `docs/openapi.json` reports `info.version = 2.0.0`; the contract/snapshot test is run on the final post-T17 SHA as part of T15 |
+| OpenAPI snapshot | `docs/openapi.json` reports `info.version = 2.0.0`; the contract/snapshot test passed in CI run 46269898964 on `5838efc` |
 | Docs truth checks | Internal link check (84 files), config reference (199 keys), 12 BC IDs, 823 test-matrix names and the catalog check pass on this tree |
 
 A crash or timeout in H1/H2, a red current-tree gate or H10 release workflow, a
@@ -260,13 +261,14 @@ rows pass.
   lock file in the data directory (`UpdateLock::acquire`), and both the API and
   CLI `apply_update` acquire it before network work. A concurrent apply gets
   `UpdateInProgress`/`409`; the CLI is serialized against a running server.
-- **H1, the fresh H2 soak and the current-SHA gates are pending T15.** The historical H1 run
-  covers `39ba6da` only. The 2026-11-28 H2 attempt on `9d78f47` was interrupted
-  by a host shutdown after about 8 minutes and is not a continuous soak; its
-  CSV will be superseded by a fresh run that starts on the final post-T17 code
-  SHA and is recorded by T15. This
-  note does not claim a clean soak, the `v2.0.0` tag, the published image, or
-  the tagged release workflow.
+- **H1 and the final H2 soak are still in progress.** The other final gates
+  (CI, local full gate, installer, H7/H8/upgrade/rollback, archived installer,
+  local root-gated HA, benchmark and H4) are delivered on `a9b0928`/
+  `5838efc`. H1 run 46267500028 is still running; the final Coolify H2 soak
+  started `2026-11-29T13:51:15Z` on `a9b0928` and is not passed. The historical
+  2026-11-28 `9d78f47` attempt was interrupted after about 8 minutes and is not
+  a continuous soak. This note does not claim a clean soak, the `v2.0.0` tag,
+  the published image, or the tagged release workflow.
 
 ## Monitoring
 

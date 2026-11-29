@@ -11,33 +11,32 @@ commands and expected output. Releases are triggered by pushing a `v*` tag;
 ## Current 2.0.0 tree evidence status (`a9b0928`)
 
 The current runtime tree is `a9b0928` (final 2.0.0 runtime tree, T0–T17/H4;
-docs/hygiene commits follow). Gate evidence below is **pending T15 on the
-final post-T17 SHA**;
-the historical evidence at `39ba6da`/`a8ac3a3`/`ec66274` is retained only as
+docs/hygiene commits follow; release/docs tree `5838efc`). Final-gate evidence
+was recorded on `a9b0928`/`5838efc`; **only H1 and H2 remain in progress**. The
+historical evidence at `39ba6da`/`a8ac3a3`/`ec66274` is retained only as
 background. H3 (acceptance) and H6 (static version truth) are
 acceptance/status rows, and B6 is pre-HA-only delivered evidence, so they are not
 rerun gates.
 
 | Evidence | Status (final gate target) | Record |
 |---|---|---|
-| CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** | must be re-run on the final post-T17 SHA; the historical pre-deferred gate at `ec66274` is not evidence for this tree |
-| H1 24-hour fuzz | **PENDING — T15** | must be re-run on the final post-T17 SHA; historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), see below) |
-| H2 live soak | **PENDING — T15** | the 2026-11-28 `9d78f47` attempt was interrupted by a host shutdown after ~8 minutes and is not a continuous soak; a fresh final soak starts on the final post-T17 code SHA, with T15 recording the exact start/window |
-| H4 security review update | **DELIVERED at `a9b0928`** | historical review at `39ba6da` (docs `6ebabbc`); final update at `a9b0928` with the fixed Important `78fc832`, no open Critical/Important, and R-1 DNAME still the only accepted P1 |
-| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **PENDING — T15** | must be re-run on the final post-T17 SHA; historical results are in the sections below |
-| Thresholded benchmark | **PENDING — T15** | one comparison on the final post-T17 SHA; historical run on `119e98b` |
+| CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **DELIVERED — `5838efc`** | [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc`: **SUCCESS**, all jobs green; local full gate on runtime `a9b0928` also green (134 suites, 5,499 passed / 0 failed / 12 ignored) |
+| H1 24-hour fuzz | **IN PROGRESS** | [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928`: 5 shards × 17,280 s still running; not green yet |
+| H2 live soak | **IN PROGRESS** | final Coolify runtime `a9b0928`, container `2ba128ae142d...`, deployment `aanqyqmh2m0gdveeraiod1xs`, start `2026-11-29T13:51:15Z`; 3-day due `2026-12-02T13:52Z`, 7-day target `2026-12-06T13:52Z`; not passed |
+| H4 security review update | **DELIVERED at `a9b0928`** | final review: no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; no open Critical/Important; R-1 DNAME still the only accepted P1 |
+| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **DELIVERED — `a9b0928`** | installer, 1.9.5 migration/rollback, archived installer, Docker upgrade/rollback and the local root-gated HA lane all passed; commands/results below |
+| Thresholded benchmark | **DELIVERED — `a9b0928`** | [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) on `a9b0928`: SUCCESS, 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance` |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** | P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 or a hickory upgrade |
 | B6 1M-row/90-day capacity (R-19) | **DELIVERED at `84eb87a`** | 4 gated tests passed on the integrated tree before the HA-only T10b/T11 merges; exact samples in [Capacity evidence](#capacity-evidence-b6) |
-| H6 version bump | **GREEN — `2.0.0`** | workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); the OpenAPI snapshot test is re-run as part of CI on the final post-T17 SHA |
+| H6 version bump | **GREEN — `2.0.0`** | workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); the OpenAPI snapshot test passed in CI run 46269898964 on `5838efc` |
 | H10 tagged release workflow | **PENDING — not run** | no `v2.0.0` tag has been pushed; the tagged `release.yml` run has not happened |
 | E4 per-architecture image scan | **Implemented; tag-time run pending** | workflow and policy test are in the tree; the real scan runs in the tagged `docker-build-push` job (H10) |
-| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** | `ha-ownership.yml` and its fail-closed policy test are in the tree; the final local/hosted run on the final post-T17 SHA is T15/H10 |
+| E5 root-gated HA ownership lane | **Local lane delivered; GitHub-hosted run pending** | local root lane passed at `a9b0928`; `ha-ownership.yml` and its fail-closed policy test are in the tree and the hosted run remains H10 |
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** | produced only by the tagged `docker-build-push` job (H10); no 2.0 image is published |
 | `latest` pointer | **UNCHANGED — `v1.9.5`** | no `v2.0.0` tag exists and `latest` is still `v1.9.5`; only the final tag may move it |
 
-Do not mark H1/H2/H7/H8/installer/archive/root-gated HA local Gate 11/bench,
-the CI full gate, H10, the tag-time E4/E5 hosted runs, image
-publication/signature or the `latest` move as complete until T15/their
+Do not mark H1/H2, H10, the tag-time E4/E5 hosted runs, image
+publication/signature or the `latest` move as complete until their
 transcripts are recorded here.
 
 ## Release gate order
@@ -137,16 +136,16 @@ release evidence rather than redefining their internals.
 
 **Historical only.** The results in this table were recorded on
 `39ba6da`/`a8ac3a3`/`ec66274`, before T0–T13/T16/T11 changed the tree. They are
-not evidence for the current feature tree; T15 re-runs gates 3–8, 11–13, 15
-and 17 on the final post-T17 SHA. Rows 1, 2, 9, 10 and 14 are tag-push checks
-produced only by the
+not evidence for the current feature tree. The final re-runs of gates 3–8,
+11–13, 15 and 17 on `a9b0928` (docs `5838efc`) are recorded in the next
+subsection. Rows 1, 2, 9, 10 and 14 are tag-push checks produced only by the
 tagged run and remain pending with H10.
 
 | # | Gate | Recorded evidence (historical) |
 |---|------|-------------------|
 | 3 | All-features and default test suites | Historical frozen gate at `ec66274`: all-features 65 suites **2,469 passed / 0 failed / 5 ignored**, default **2,229 / 0 / 5**, no-HA `sito-api` **371 passed**. Runtime code `39ba6da`; version bump `a8ac3a3`; later `119e98b` is benchmark policy only. |
 | 4 | Dependency policy | Historical `cargo deny check` clean: `advisories ok, bans ok, licenses ok, sources ok`, with only the expected `advisory-not-detected` warning for the two reviewed suppressions. |
-| 5 | Docs truth | Historical: link, config-reference, migration, test-matrix and catalog checks plus their self-tests passed on that tree; re-run on the final post-T17 SHA. |
+| 5 | Docs truth | Historical: link, config-reference, migration, test-matrix and catalog checks plus their self-tests passed on that tree; final re-run is green in the table above. |
 | 6 | Installer E2E | `bash contrib/tests/test-installer.sh` PASS (`installer E2E OK`). |
 | 7 | 1.9.5 → 2.0 migration and rollback | `scripts/test-migration-1.9.5.sh` PASS; transcript reported `sito 2.0.0` and `/api/v2/status version=2.0.0`. The rc.2 → 2.0.0 → rc.2 Docker run also passed. |
 | 7b | Archived installer E2E | Real archived 1.9.5 installer run PASS, ending `PASS: real archived 1.9.5 installer upgrade, migration and rollback`. |
@@ -157,6 +156,27 @@ tagged run and remain pending with H10.
 | 15 | Security review | Historical H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. Final H4 update delivered at `a9b0928` with the fixed Important `78fc832` and no open Critical/Important. |
 | 16 | `latest` still on 1.9.5 | No `v2.0.0` tag exists and `latest` remains `v1.9.5`. The final digest/latest-release comparison is still required immediately before tagging. |
 | 17 | Catalog release-bound integrity | `python3 scripts/generate-catalog.py --check` passes; catalog-focused tests and the CI catalog check are green. |
+
+### Final pre-tag gate evidence (`5838efc`, runtime `a9b0928`)
+
+**Final gate run.** The local full gate on `a9b0928` and CI on the docs/release
+tree `5838efc` are green; only H1 and H2 remain in progress.
+
+| # | Gate | Command / run | Result on the final tree |
+|---|------|---------------|--------------------------|
+| 2 | Release branch and checks | [CI run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc` | **SUCCESS**, all jobs green |
+| 3 | All-features and default test suites | local: fmt, size, clippy `-D warnings`, `cargo test --workspace --all-features --locked`, default `cargo test --workspace --locked`, no-HA `sito-api`; plus CI run above | all green: **134 suites, 5,499 passed / 0 failed / 12 ignored** |
+| 4 | Dependency policy | `cargo deny check` | green (`advisories`, `bans`, `licenses`, `sources` ok, only the reviewed advisory-suppression warning) |
+| 5 | Docs truth | docs lane in CI run 46269898964; local link/config/migration/test-matrix/catalog checks | green |
+| 6 | Installer E2E | `bash contrib/tests/test-installer.sh` | PASS — `installer E2E OK` |
+| 7 | 1.9.5 → 2.0 migration and rollback | `SITO_OLD_BIN=/tmp/opencode/sito-1.9.5/target/debug/sito SITO_NEW_BIN=$PWD/target/debug/sito bash scripts/test-migration-1.9.5.sh` | PASS — `PASS: 1.9.5 data-dir migration and rollback acceptance` |
+| 7b | Archived installer E2E | `SITO_NEW_BIN=$PWD/target/debug/sito SITO_ARCHIVE_E2E=1 bash scripts/test-installer-archive-1.9.5.sh` | PASS — `PASS: real archived 1.9.5 installer upgrade, migration and rollback` |
+| 8 | Docker upgrade E2E | `bash scripts/test-docker-upgrade.sh` | PASS — `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)`, including no-config-migrate fail-closed, DB-only migrate, conflicting-switch fail-closed, auto config+DB migration and rollback |
+| 11 | Root-gated HA ownership (local) | `sudo -E env PATH=... CARGO_HOME=... RUSTUP_HOME=... bash scripts/test-ha-ownership-root.sh` | PASS — exactly `running 1 test` / `test result: ok. 1 passed` (`test_m8_root_owned_key_chown_activates_ha`); GitHub-hosted E5 remains H10 |
+| 12 | 24-hour fuzz | [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` | **IN PROGRESS** — 5 shards × 17,280 s; do not mark green |
+| 13 | Thresholded benchmark | [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) on `a9b0928` | **SUCCESS** — 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance`, one documented `+100%` noise entry |
+| 15 | Security review | final H4 review on `a9b0928`; whole-branch review | no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; no open Critical/Important; R-1 DNAME the only accepted P1. Whole-branch review: Important CI allowlist site fixed `61dd0e8`, release-tree identities fixed `5838efc`, no open Important |
+| 17 | Catalog release-bound integrity | `python3 scripts/generate-catalog.py --check`; CI run above | green |
 
 ### Catalog release-bound integrity (F2e)
 
@@ -423,8 +443,8 @@ ignored, as documented in the workflow.
 
 ## Upgrade, installer and Docker E2E
 
-Four real upgrade paths must be green on the final post-T17 code SHA
-(T15 records it; the final docs tag adds no runtime code). The installer
+Four real upgrade paths are green on the final runtime tree `a9b0928`
+(docs/release tree `5838efc`; the docs tag adds no runtime code). The installer
 and migration scripts are owned by E1/E2; this checklist records their
 evidence.
 
@@ -516,9 +536,23 @@ evidence.
 A failed or missing transcript blocks the release. Record the command, commit
 SHA, date and transcript path for all four runs.
 
+**Final recorded results (`a9b0928`, docs `5838efc`).** All four lanes passed:
+
+- Installer E2E: `bash contrib/tests/test-installer.sh` → `installer E2E OK`.
+- H7 binary migration and rollback:
+  `SITO_OLD_BIN=/tmp/opencode/sito-1.9.5/target/debug/sito SITO_NEW_BIN=$PWD/target/debug/sito bash scripts/test-migration-1.9.5.sh`
+  → `PASS: 1.9.5 data-dir migration and rollback acceptance`.
+- Archived installer E2E:
+  `SITO_NEW_BIN=$PWD/target/debug/sito SITO_ARCHIVE_E2E=1 bash scripts/test-installer-archive-1.9.5.sh`
+  → `PASS: real archived 1.9.5 installer upgrade, migration and rollback`.
+- H8 Docker upgrade E2E: `bash scripts/test-docker-upgrade.sh` →
+  `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)`, including
+  no-config-migrate fail-closed, DB-only migrate, conflicting-switch
+  fail-closed, auto config+DB migration and rollback.
+
 **Historical recorded results (pre-deferred tree, 2026-11-27/28).** All four
-lanes were green on that earlier candidate; they must be re-run on the final
-post-T17 SHA for the release (T15):
+lanes were green on that earlier candidate; the final results above supersede
+them for the 2.0.0 release.
 
 - Installer E2E: `bash contrib/tests/test-installer.sh` → `installer E2E OK`.
 - H7 binary migration and rollback: `scripts/test-migration-1.9.5.sh` → PASS;
@@ -622,12 +656,18 @@ A red or missing run blocks the 2.0 release. Locally the same check is
 `sudo bash scripts/test-ha-ownership-root.sh`; the workflow itself cannot be
 executed without a root-capable runner.
 
-**Recorded local result (2026-11-27).** `sudo bash
+**Recorded local result (2026-11-27, historical).** `sudo bash
 scripts/test-ha-ownership-root.sh` passed with exactly `running 1 test` and
 `test result: ok. 1 passed` for `test_m8_root_owned_key_chown_activates_ha`
 (target `/tmp/sito-root-target`). Dispatching `ha-ownership.yml` on GitHub
 returns 404 until the workflow is on `main`, so the hosted E5 run remains
 pending and is H10 evidence; the local lane is the current Gate 11 evidence.
+
+**Final local result (`a9b0928`, docs `5838efc`).** `sudo -E env PATH=...
+CARGO_HOME=... RUSTUP_HOME=... bash scripts/test-ha-ownership-root.sh` passed
+with exactly `running 1 test` / `test result: ok. 1 passed` for
+`test_m8_root_owned_key_chown_activates_ha`. The GitHub-hosted E5 run remains
+tag-time H10 evidence.
 
 ## Fuzz evidence (24-hour release checklist)
 
@@ -663,6 +703,12 @@ A crash or timeout is a release blocker. Save the input and add it as a
 `seed-*` file only after the defect is fixed. `fuzz/README.md` documents the
 targets, corpus, dictionaries and exact local commands.
 
+**Current H1 run (in progress).** [Run
+46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on
+`a9b0928` is still running (5 shards × 17,280 s). Do not mark H1 green or
+attach crash-free evidence until all five targets complete and `fuzz/artifacts/`
+is empty.
+
 ### Recorded H1 result (2026-11-27 historical)
 
 **Historical only — not evidence for the final tree.** H1 ran on the pre-deferred
@@ -683,24 +729,27 @@ artifacts**. Shard-0 corpus and coverage:
 ## Soak evidence (7-day live soak, H2)
 
 H2 is a live runtime soak, separate from the gated B6 1M-row/90-day database
-capacity test. It runs the final runtime image on a local host and probes DNS
+capacity test. It runs the final runtime on Coolify and probes DNS
 rewrite, `/health`, memory/CPU, restarts and error logs every 60 s.
 
-**Status: PENDING — the 2026-11-28 attempt is invalid; a fresh final soak
-starts on the final post-T17 code SHA.**
+**Status: IN PROGRESS — final Coolify runtime soak on `a9b0928`; not passed.**
 
+- Current run: container `2ba128ae142d...`, deployment
+  `aanqyqmh2m0gdveeraiod1xs`, started `2026-11-29T13:51:15Z`. Probes run every
+  60 s (DNS rewrite and HTTP `/health`, plus the soak monitor's memory/CPU,
+  restart and error checks). The 3-day due is `2026-12-02T13:52Z`; the 7-day
+  target is `2026-12-06T13:52Z`.
+- Evidence: `/home/ubuntu/sito-soak/evidence/soak.csv` and
+  `/home/ubuntu/sito-soak/evidence/soak-start.txt`. The Docker container name
+  identifies the Coolify deployment; do not treat the earlier `9d78f47` local
+  image as this run.
 - The 2026-11-28 attempt on runtime image `sito-soak:9d78f47` (container
   `sito-soak-9d78f47`) started `2026-11-28T21:35:50Z` and was **interrupted by
   a host shutdown after about 8 minutes**
   (`FinishedAt=2026-11-28T21:43:25Z`). The container restarted at
   `2026-11-29T11:24:21Z`, but `soak.csv` has a gap from
-  `2026-11-28T22:43:18+01:00` to `2026-11-29T12:24:22+01:00`, so this is **not
-  a continuous soak**.
-- Evidence `/home/ubuntu/sito-soak/evidence/soak.csv` is that interrupted
-  attempt and will be superseded. No 3-day or 7-day due date is claimed.
-- T15 starts a fresh final soak on the final post-T17 code SHA and records the
-  exact start, final window, image digest/ID, restart count, probe success rate
-  and memory trend in the release checklist.
+  `2026-11-28T22:43:18+01:00` to `2026-11-29T12:24:22+01:00`, so it is **not
+  a continuous soak** and is historical only.
 
 Pass condition: the container stays healthy with no unexpected restart, the DNS
 rewrite and `/health` probes keep succeeding, and the CSV shows no sustained
@@ -778,6 +827,13 @@ above the tolerance fails the job (after one retry) and blocks the release
 until it is fixed or explicitly re-baselined on GitHub-hosted `ubuntu-24.04`
 with a reviewed reason. The checklist records the baseline environment.
 
+**Final recorded result (`a9b0928`).** [Run
+46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096)
+passed on **attempt 1** with `all benchmarks are within tolerance`: 34
+benchmarks measured, `BENCH_TOLERANCE=0.50`, and the documented `+100%` noise
+entry for `metrics_contended::observe_query_duration_4_threads`. The job
+completed successfully.
+
 **Historical recorded result (2026-11-27; pre-deferred tree).** [Run
 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503)
 on `119e98b` passed on **attempt 1** with `all benchmarks are within tolerance`:
@@ -787,8 +843,8 @@ baseline was generated by GitHub-hosted [run
 45992573047](https://github.com/kubaeror/sito-dns/actions/runs/45992573047).
 The benchmark policy is fixed by `7cb9775` (retry-once), `ec66274` (noise
 allowance and refreshed baseline) and `119e98b` (runner-variance tolerance);
-those commits do not change runtime code. T15 must run one comparison on the
-final post-T17 SHA.
+those commits do not change runtime code. The final comparison above on
+`a9b0928` supersedes this historical run.
 
 ## Docs and migration evidence
 
@@ -846,18 +902,21 @@ at `39ba6da` (docs commit `6ebabbc`): no open P0 and only R-1 (DNAME) accepted a
 an open P1 with owner DNSSEC maintainer and a 2027-01-31 review date.
 `cargo deny check` was clean. The H3 DNAME acceptance, H6 version bump, H7/H8
 upgrade E2E, installer and archived-installer E2E, local Gate 11 root lane and
-the thresholded benchmark gate were green on that earlier tree and must be
-re-run on the final post-T17 code SHA. The H1 fuzz, the fresh H2 soak
-(starting on the final post-T17 code SHA) and the H10 tag-time
+the thresholded benchmark gate were green on that earlier tree and were
+re-run green on `a9b0928` as recorded above. The H1 fuzz, the H2 soak
+(in progress on `a9b0928`) and the H10 tag-time
 E4/E5/image-signature/live-smoke runs remain pending.
 
 **Final H4 update (delivered at `a9b0928`).** The review of the final runtime
-tree found no open Critical or Important finding after the Important fix in
-`78fc832` (HA distribution backup temp/restore hardening: unique
+tree found no Critical finding and one Important (predictable HA distribution
+backup temp), fixed in `78fc832` (unique
 `O_CREAT|O_EXCL|O_NOFOLLOW` same-directory temp, `0600` verification, atomic
-rename, and `O_NOFOLLOW` owner-only restore). The historical `39ba6da` verdict
+rename, and `O_NOFOLLOW` owner-only restore). No Critical or Important remains
+open. The historical `39ba6da` verdict
 and its H3/H6/H10 distinctions above are retained; R-1 DNAME remains the only
-accepted open P1, and the H1/H2/E2E/bench gates remain pending T15.
+accepted open P1, the whole-branch review's Important CI allowlist site was
+fixed in `61dd0e8` and the release-tree identities in `5838efc`, and only
+H1/H2 remain in progress.
 
 An open P0, an unowned P1, or a claim that no longer matches the tree blocks the
 release.

@@ -34,8 +34,12 @@ Current performance gates:
   compile workload. See [docs/ci.md](ci.md#load-robust-compile-timing).
 - The historical H1 24-hour fuzz run is recorded green at `39ba6da`, and the
   historical 2.0.0 thresholded comparison is green on `119e98b` (run
-  45998874503, 34 benchmarks, attempt 1). Both must be re-run on the current
-  tree (T15). The nightly gate remains active. See
+  45998874503, 34 benchmarks, attempt 1). On the final runtime `a9b0928` the
+  thresholded comparison passed ([run
+  46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096),
+  34 benchmarks, attempt 1); the final H1 run ([run
+  46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028))
+  is still in progress. The nightly gate remains active. See
   [docs/release-verification.md](release-verification.md#fuzz-evidence-24-hour-release-checklist)
   and the [benchmark evidence](release-verification.md#benchmark-evidence-thresholded-gate).
 

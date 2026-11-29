@@ -144,8 +144,11 @@ all-features/all-targets
 **2,469 passed / 0 failed / 5 ignored**), `cargo test --workspace --locked`
 (**2,229 passed / 0 failed / 5 ignored**), `cargo deny check`, catalog check,
 and the docs/config/migration/test-matrix/fuzz/bench checks. That evidence is
-historical and not valid for the final tree; T15 re-runs the gate on the final
-post-T17 SHA. This review
+historical. The final gate on `a9b0928` was green: fmt, size, clippy
+`-D warnings`, all-features/default/no-HA suites, `cargo deny check` — **134
+suites, 5,499 passed / 0 failed / 12 ignored**, and CI
+[run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964)
+on `5838efc` was SUCCESS. This review
 did not rerun the full workspace suite; it reran the focused checks below on
 `39ba6da`.
 
@@ -171,15 +174,17 @@ Results are recorded in the [review §12](phase3-security-review.md#12-verificat
 `cargo deny check` reported `advisories ok, bans ok, licenses ok, sources ok`,
 with the expected `advisory-not-detected` warning for the two reviewed
 suppressions. The historical H1 24-hour fuzz campaign is green at `39ba6da`
-(run 45922217501, 25/25 fuzz jobs, zero crash artifacts); it must be re-run on
-the final post-T17 SHA (T15 records). The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host
-shutdown after about 8 minutes and is not a continuous soak; a fresh final soak
-starts on the final post-T17 code SHA, with T15 recording the exact start and
-window. The H3 DNAME
+(run 45922217501, 25/25 fuzz jobs, zero crash artifacts); the final H1 run
+([46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028))
+is in progress on `a9b0928` and is not green yet. The final H2 soak is also in
+progress on `a9b0928` (started `2026-11-29T13:51:15Z`); the 2026-11-28
+`sito-soak:9d78f47` attempt was interrupted after about 8 minutes and is
+historical only. The H3 DNAME
 acceptance, H6 version bump, H7/H8 upgrade E2E, installer and archived-installer
 E2E, local Gate 11 root lane and the thresholded benchmark gate (run 45998874503
-on `119e98b`, attempt 1) were green on the pre-deferred tree and are re-run by
-T15 on the final post-T17 SHA.
+on `119e98b`, attempt 1) were green on the pre-deferred tree and were re-run
+green on `a9b0928` (installer, H7/H8, archive, root lane; benchmark run
+46267502096).
 
 ---
 
@@ -275,12 +280,13 @@ T15 on the final post-T17 SHA.
   release baseline stores 50% because shared runner hosts varied by 20–35%;
   the default is 10%, with one retry). The checker fails closed on an
   environment mismatch. The historical 2.0.0 release comparison passed on
-  `119e98b` (run 45998874503, 34 benchmarks, attempt 1); T15 runs the
-  final-tree comparison on the final post-T17 SHA.
+  `119e98b` (run 45998874503, 34 benchmarks, attempt 1); the final-tree
+  comparison passed on `a9b0928` (run 46267502096, 34 benchmarks, attempt 1,
+  `all benchmarks are within tolerance`).
 * The H1 24-hour fuzz campaign (five targets × five shards × 17,280 s) was green
   historically at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash
-  artifacts). The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host
-  shutdown after about 8 minutes and is not a continuous soak; its CSV will be
-  superseded by a fresh run on the final post-T17 code SHA. T15 re-runs H1 and
-  starts/records the final soak, and this review does not claim a completed soak
-  before the accepted window is recorded.
+  artifacts). The final H1 run ([46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028))
+  is in progress on `a9b0928`. The final H2 soak is also in progress on
+  `a9b0928` (started `2026-11-29T13:51:15Z`); the 2026-11-28 `sito-soak:9d78f47`
+  attempt was interrupted after about 8 minutes and is historical only. This
+  review does not claim a completed soak before the accepted window is recorded.

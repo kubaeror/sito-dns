@@ -526,10 +526,11 @@ These checks were green in the historical gate; H4 reran the catalog check and
 **Residual risk.** Image scanning fails only on **fixed** HIGH/CRITICAL
 findings; unfixed findings are reported but do not block (R-4). The historical
 H1 24-hour fuzz campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz
-jobs, zero crash artifacts). The 2026-11-28 H2 attempt on `9d78f47` was
-interrupted by a host shutdown after about 8 minutes and is not a continuous
-soak; a fresh final soak starts on the final post-T17 code SHA, with T15
-recording the exact start and window. H1 is re-run by T15 (R-2). The
+jobs, zero crash artifacts). A fresh H1 run ([46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028))
+is in progress on `a9b0928` and is not green yet. The final H2 soak is also in
+progress on `a9b0928` (started `2026-11-29T13:51:15Z`); the 2026-11-28
+`sito-soak:9d78f47` attempt was interrupted after about 8 minutes and is
+historical only. H1 is re-run by T15 (R-2). The
 GitHub-hosted E4 scan and E5
 root lane remain tag-time H10 evidence; the local Gate 11 root lane is green
 (see [release verification § HA ownership](release-verification.md#ha-certificate-ownership-evidence-root-gated-lane)).
@@ -937,9 +938,22 @@ all-features/all-targets `-D warnings`; `cargo test --workspace
 `cargo test --workspace --locked` **2,229 passed / 0 failed / 5 ignored**;
 `cargo deny check`; catalog check and the
 docs/config/migration/test-matrix/fuzz/bench checks. H4 did not rerun the full
-workspace suite. None of this is evidence for the final tree; T15 re-runs the
-gate on the final post-T17 SHA. The final H4 update at `a9b0928` was delivered
-with the fixed Important `78fc832` and no open Critical/Important.
+workspace suite. None of this is evidence for the final tree. The final H4
+update at `a9b0928` was delivered with the fixed Important `78fc832` and no
+open Critical/Important.
+
+**Final gate run (`a9b0928`, CI/docs tree `5838efc`).** Local full gate on
+`a9b0928`: fmt, size, clippy `-D warnings`, all-features/default/no-HA suites
+and `cargo deny check` all green — **134 suites, 5,499 passed / 0 failed /
+12 ignored**. CI [run
+46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on
+`5838efc` was **SUCCESS** with all jobs green. Installer, H7 migration/
+rollback, archived installer, H8 Docker upgrade/rollback, the local root-gated
+HA lane and the benchmark ([run
+46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096),
+34 measured, attempt 1) all passed. Only H1 ([run
+46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028))
+and the final H2 soak remain in progress.
 
 Historical post-review release gates (not rerun by H4): H3 DNAME acceptance
 (`test_dname_unknown_rdata_fails_closed` rerun ok), H6 version (`a8ac3a3`,
@@ -948,9 +962,10 @@ Historical post-review release gates (not rerun by H4): H3 DNAME acceptance
 (`sito:1.9.5 → sito:2.0.0 → rollback`), installer E2E, archived-installer E2E,
 the local Gate 11 root lane (exactly one passing
 `test_m8_root_owned_key_chown_activates_ha`) and the thresholded benchmark
-comparison (run 45998874503 on `119e98b`, 34 benchmarks, attempt 1). T15 re-runs
-H1, H7/H8, installer/archive, root HA and bench on the final post-T17 code
-SHA; the fresh H2 soak starts on that SHA and T15 records the exact start/window.
+comparison (run 45998874503 on `119e98b`, 34 benchmarks, attempt 1). The final
+re-runs of H3/H6/H7/H8/installer/archive/root HA/bench on `a9b0928`/`5838efc`
+are recorded in the [release verification](release-verification.md#final-pre-tag-gate-evidence-5838efc-runtime-a9b0928);
+H1 and H2 remain in progress on `a9b0928`.
 H10, the GitHub-hosted E4/E5 runs and the image signature/live smoke remain
 pending.
 
@@ -994,7 +1009,7 @@ Focused H4/H5 reruns:
 | ID | Residual | Severity | Disposition |
 |---|---|---|---|
 | R-1 | DNAME decoded as `RData::Unknown`; validate/strict returns SERVFAIL, log-only returns AD=0 | P1 (availability/compatibility) | **Open P1, accepted for 2.0.0**; fail-closed test required; owner DNSSEC maintainer; re-review by 2027-01-31 or hickory upgrade |
-| R-2 | Historical H1 evidence only: the 24-hour campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts) and does not cover the T10b/T11 changes. The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host shutdown after about 8 minutes (not a continuous soak); its CSV will be superseded. A fresh final soak starts on the final post-T17 code SHA; T15 records the exact start/window and re-runs H1 | Release evidence | Historical H1 closed on its SHA; H1 on the final post-T17 SHA and the fresh final H2 soak are pending T15; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
+| R-2 | Historical H1 evidence only: the 24-hour campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts) and does not cover the T10b/T11 changes. A final H1 run ([46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028)) is in progress on `a9b0928` (5 shards × 17,280 s). The final H2 soak is also in progress on `a9b0928` (started `2026-11-29T13:51:15Z`); the 2026-11-28 `9d78f47` attempt was interrupted and is historical only | Release evidence | Historical H1 closed on its SHA; H1 and the final H2 soak are in progress on `a9b0928`; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
 | R-3 | Installer/container `config.toml` auto-migration is **delivered**, not deferred: both paths run the shared migration before the database migration/start (v2 no-op; v1/unversioned gets a 0600 `.v1.bak` preserving owner/mode/xattrs and a `check-config`-validated replacement; failure restores the original; `--no-config-migrate`/`SITO_NO_CONFIG_MIGRATE=1` fails closed). Residual: the tagged release-profile image E2E (H10) remains; this tree's evidence is a local candidate binary on Ubuntu and distroless `cc-debian13` runtime images plus static release checks | Migration scope | Delivered; residual is H10 image E2E only; owner ops; the manual `sito config migrate` command remains the documented fallback |
 | R-4 | Image scan fails only on **fixed** HIGH/CRITICAL findings and depends on the scanner/runner | Release evidence | Accepted; owner release manager; unfixed findings are visible but non-blocking |
 | R-5 | DNS ACL typed default is `allow`; only fresh wizard installs write `deny`; `dns.bind` defaults to wildcard | Exposure | Accepted compatibility trade-off; owner security reviewer; firewall/bind restriction is defense in depth |
