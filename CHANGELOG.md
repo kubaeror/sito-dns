@@ -69,14 +69,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   schema/PII migration) and BC-12 (fresh-install default-deny ACL), refreshed
   the claim matrix and migration/config/installation truth, and labeled the
   historical H1 24-hour fuzz run at `39ba6da` (run 45922217501, five shards ×
-  17,280 s, 25/25 jobs; the current-tree H1 rerun is pending T15). The final H2
-  soak runs on runtime image `sito-soak:9d78f47` (built from `9d78f47`) in
-  container `sito-soak-9d78f47`, started `2026-11-28T21:35:50Z`; the accepted
-  minimum is 3 days (due `2026-12-01T21:35Z`) and the target is 7 days
-  (`2026-12-05T21:35Z`). It is monitored by systemd with evidence in
-  `/home/ubuntu/sito-soak/evidence/soak.csv`; T15 records the final transcript.
-  The `v2.0.0` tag/publication (H10) has not run; this changelog does not claim
-  either.
+  17,280 s, 25/25 jobs; the current-tree H1 rerun is pending T15). The
+  2026-11-28 H2 attempt on runtime image `sito-soak:9d78f47` (container
+  `sito-soak-9d78f47`) started `2026-11-28T21:35:50Z` and was **interrupted by
+  a host shutdown after about 8 minutes** (`FinishedAt=2026-11-28T21:43:25Z`).
+  The container restarted at `2026-11-29T11:24:21Z`, but the evidence has a gap
+  from `2026-11-28T22:43:18+01:00` to `2026-11-29T12:24:22+01:00`, so this is
+  not a continuous soak; the CSV is that interrupted attempt and will be
+  superseded. A fresh final soak starts on the final post-T17 code SHA; T15
+  records the exact start and final window, and no due date is claimed until
+  then. The `v2.0.0` tag/publication (H10) has not run; this changelog does not
+  claim either.
 
 ---
 

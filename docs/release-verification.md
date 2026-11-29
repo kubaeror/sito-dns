@@ -23,7 +23,7 @@ rerun gates.
 |---|---|---|
 | CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** | must be re-run on `9d78f47`; the historical pre-deferred gate at `ec66274` is not evidence for this tree |
 | H1 24-hour fuzz | **PENDING — T15** | must be re-run on `9d78f47`; historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), see below) |
-| H2 live soak | **PENDING — T15** | restart on the `9d78f47` runtime image; the historical `39ba6da` run is superseded |
+| H2 live soak | **PENDING — T15** | the 2026-11-28 `9d78f47` attempt was interrupted by a host shutdown after ~8 minutes and is not a continuous soak; a fresh final soak starts on the final post-T17 code SHA, with T15 recording the exact start/window |
 | H4 security review update | **PENDING — T15** | historical review at `39ba6da` (docs `6ebabbc`); an update against `9d78f47` is required |
 | H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **PENDING — T15** | must be re-run on `9d78f47`; historical results are in the sections below |
 | Thresholded benchmark | **PENDING — T15** | one comparison on `9d78f47`; historical run on `119e98b` |
@@ -686,22 +686,27 @@ H2 is a live runtime soak, separate from the gated B6 1M-row/90-day database
 capacity test. It runs the final runtime image on a local host and probes DNS
 rewrite, `/health`, memory/CPU, restarts and error logs every 60 s.
 
-**Status on `9d78f47`: PENDING — not passed.** T15 starts the soak on the
-`9d78f47` runtime image and records the window, image digest/ID, restart count,
-probe success rate and memory trend in the release checklist.
+**Status: PENDING — the 2026-11-28 attempt is invalid; a fresh final soak
+starts on the final post-T17 code SHA.**
 
-- Historical run (superseded): started `2026-11-27T10:38+01:00` on
-  `sito-soak:39ba6da` (container `sito-soak-39ba6da`), last seen 458/458 probes
-  healthy, 0 error lines, 0 restarts. That image predates T10b/T11.
-- Acceptance: the operator selected the **3-day minimum**; the target is 7 days.
-- Evidence for the final run must be attached; the historical CSV at
-  `/home/ubuntu/sito-soak/evidence/soak.csv` is not current-tree evidence.
+- The 2026-11-28 attempt on runtime image `sito-soak:9d78f47` (container
+  `sito-soak-9d78f47`) started `2026-11-28T21:35:50Z` and was **interrupted by
+  a host shutdown after about 8 minutes**
+  (`FinishedAt=2026-11-28T21:43:25Z`). The container restarted at
+  `2026-11-29T11:24:21Z`, but `soak.csv` has a gap from
+  `2026-11-28T22:43:18+01:00` to `2026-11-29T12:24:22+01:00`, so this is **not
+  a continuous soak**.
+- Evidence `/home/ubuntu/sito-soak/evidence/soak.csv` is that interrupted
+  attempt and will be superseded. No 3-day or 7-day due date is claimed.
+- T15 starts a fresh final soak on the final post-T17 code SHA and records the
+  exact start, final window, image digest/ID, restart count, probe success rate
+  and memory trend in the release checklist.
 
 Pass condition: the container stays healthy with no unexpected restart, the DNS
 rewrite and `/health` probes keep succeeding, and the CSV shows no sustained
 memory growth or error burst across the accepted window. Do not mark H2
-complete or claim a clean soak before the accepted window ends and the evidence
-is attached.
+complete or claim a clean soak before the new run's accepted window ends and the
+evidence is attached.
 
 ## Capacity evidence (B6)
 

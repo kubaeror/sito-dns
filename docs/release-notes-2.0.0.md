@@ -195,7 +195,7 @@ acceptance/static rows and B6 is pre-HA-only delivered evidence.
 | Current-tree CI full gate at `9d78f47` (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** — must be re-run on this tree |
 | Historical pre-deferred workspace gate at `ec66274` | **HISTORICAL** — runtime `39ba6da`, version `a8ac3a3`; all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**. Not evidence for `9d78f47` |
 | H1 24-hour fuzz | **PENDING on `9d78f47`** — historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), 25/25 jobs, 17,281 s per shard, zero crash artifacts); must be re-run |
-| H2 7-day live soak | **PENDING — T15** — restart on the `9d78f47` runtime image; a historical `39ba6da` run was superseded |
+| H2 7-day live soak | **PENDING — T15** — the 2026-11-28 `9d78f47` attempt was interrupted by a host shutdown after ~8 minutes (not a continuous soak); a fresh final soak starts on the final post-T17 code SHA, with T15 recording the exact start/window |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** — P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 |
 | H4 security review | **PENDING update on `9d78f47`** — historical sign-off at `39ba6da` (docs `6ebabbc`) recorded no open P0 and only R-1 DNAME as an accepted P1 |
 | H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); OpenAPI snapshot test is re-run in CI |
@@ -258,9 +258,11 @@ rows pass.
   CLI `apply_update` acquire it before network work. A concurrent apply gets
   `UpdateInProgress`/`409`; the CLI is serialized against a running server.
 - **H1/H2 and the current-SHA gates are pending T15.** The historical H1 run
-  and the historical `39ba6da` soak are not evidence for `9d78f47`. This note
-  does not claim a clean soak, the `v2.0.0` tag, the published image, or the
-  tagged release workflow.
+  covers `39ba6da` only. The 2026-11-28 H2 attempt on `9d78f47` was interrupted
+  by a host shutdown after about 8 minutes and is not a continuous soak; its
+  CSV will be superseded by a fresh run on the final post-T17 code SHA. This
+  note does not claim a clean soak, the `v2.0.0` tag, the published image, or
+  the tagged release workflow.
 
 ## Monitoring
 

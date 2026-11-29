@@ -171,8 +171,10 @@ Results are recorded in the [review §12](phase3-security-review.md#12-verificat
 with the expected `advisory-not-detected` warning for the two reviewed
 suppressions. The historical H1 24-hour fuzz campaign is green at `39ba6da`
 (run 45922217501, 25/25 fuzz jobs, zero crash artifacts); it must be re-run on
-`9d78f47`. The historical H2 soak ran on the `39ba6da` image and is superseded;
-the final soak is pending. The H3 DNAME
+`9d78f47`. The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host
+shutdown after about 8 minutes and is not a continuous soak; a fresh final soak
+starts on the final post-T17 code SHA, with T15 recording the exact start and
+window. The H3 DNAME
 acceptance, H6 version bump, H7/H8 upgrade E2E, installer and archived-installer
 E2E, local Gate 11 root lane and the thresholded benchmark gate (run 45998874503
 on `119e98b`, attempt 1) were green on the pre-deferred tree and are re-run by
@@ -276,7 +278,8 @@ T15 on `9d78f47`.
   current-tree comparison.
 * The H1 24-hour fuzz campaign (five targets × five shards × 17,280 s) was green
   historically at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash
-  artifacts). The H2 historical run started on `sito-soak:39ba6da` and is
-  superseded. Neither is current-tree evidence: T15 re-runs H1 and H2 on
-  `9d78f47`, and this review does not claim a completed soak before the accepted
-  window is recorded.
+  artifacts). The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host
+  shutdown after about 8 minutes and is not a continuous soak; its CSV will be
+  superseded by a fresh run on the final post-T17 code SHA. T15 re-runs H1 and
+  starts/records the final soak, and this review does not claim a completed soak
+  before the accepted window is recorded.

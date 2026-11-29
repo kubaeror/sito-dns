@@ -524,8 +524,10 @@ These checks were green in the historical gate; H4 reran the catalog check and
 **Residual risk.** Image scanning fails only on **fixed** HIGH/CRITICAL
 findings; unfixed findings are reported but do not block (R-4). The historical
 H1 24-hour fuzz campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz
-jobs, zero crash artifacts), and the historical H2 soak ran on the `39ba6da`
-image. Both are superseded for `9d78f47` and re-run by T15 (R-2). The
+jobs, zero crash artifacts). The 2026-11-28 H2 attempt on `9d78f47` was
+interrupted by a host shutdown after about 8 minutes and is not a continuous
+soak; a fresh final soak starts on the final post-T17 code SHA, with T15
+recording the exact start and window. H1 is re-run by T15 (R-2). The
 GitHub-hosted E4 scan and E5
 root lane remain tag-time H10 evidence; the local Gate 11 root lane is green
 (see [release verification § HA ownership](release-verification.md#ha-certificate-ownership-evidence-root-gated-lane)).
@@ -987,7 +989,7 @@ Focused H4/H5 reruns:
 | ID | Residual | Severity | Disposition |
 |---|---|---|---|
 | R-1 | DNAME decoded as `RData::Unknown`; validate/strict returns SERVFAIL, log-only returns AD=0 | P1 (availability/compatibility) | **Open P1, accepted for 2.0.0**; fail-closed test required; owner DNSSEC maintainer; re-review by 2027-01-31 or hickory upgrade |
-| R-2 | Historical evidence only: the H1 24-hour fuzz campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts), and the historical H2 run started on `sito-soak:39ba6da`. Neither covers the T10b/T11 changes. H1 and H2 must be re-run on `9d78f47` by T15 | Release evidence | Historical H1 closed on its SHA; current H1/H2 pending T15; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
+| R-2 | Historical H1 evidence only: the 24-hour campaign was green at `39ba6da` (run 45922217501, 25/25 fuzz jobs, 17,281 s per shard, zero crash artifacts) and does not cover the T10b/T11 changes. The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host shutdown after about 8 minutes (not a continuous soak); its CSV will be superseded. A fresh final soak starts on the final post-T17 code SHA; T15 records the exact start/window and re-runs H1 | Release evidence | Historical H1 closed on its SHA; current H1/H2 pending T15; owner release manager; do not claim a clean soak until the accepted window and transcript are recorded |
 | R-3 | Installer/container `config.toml` auto-migration is **delivered**, not deferred: both paths run the shared migration before the database migration/start (v2 no-op; v1/unversioned gets a 0600 `.v1.bak` preserving owner/mode/xattrs and a `check-config`-validated replacement; failure restores the original; `--no-config-migrate`/`SITO_NO_CONFIG_MIGRATE=1` fails closed). Residual: the tagged release-profile image E2E (H10) remains; this tree's evidence is a local candidate binary on Ubuntu and distroless `cc-debian13` runtime images plus static release checks | Migration scope | Delivered; residual is H10 image E2E only; owner ops; the manual `sito config migrate` command remains the documented fallback |
 | R-4 | Image scan fails only on **fixed** HIGH/CRITICAL findings and depends on the scanner/runner | Release evidence | Accepted; owner release manager; unfixed findings are visible but non-blocking |
 | R-5 | DNS ACL typed default is `allow`; only fresh wizard installs write `deny`; `dns.bind` defaults to wildcard | Exposure | Accepted compatibility trade-off; owner security reviewer; firewall/bind restriction is defense in depth |
