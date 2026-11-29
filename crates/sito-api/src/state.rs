@@ -845,13 +845,17 @@ impl ServerContext {
         };
         // Defense in depth: refuse to broadcast a bundle that embeds a known
         // secret in plaintext. Keep the parsed HA config alive so its token can
-        // be borrowed for the builder's final-bundle scan.
-        let ha_cfg = sito_ha::config_from_unvalidated(&config).ok();
-        let known_secrets: Vec<&str> = ha_cfg
-            .as_ref()
-            .and_then(|ha| ha.slave_token.as_deref())
-            .into_iter()
-            .collect();
+        // be borrowed for the builder's final-bundle scan. An unparseable
+        // `[ha]` section must fail the publish: silently skipping the scan
+        // would broadcast a bundle without the token redaction check.
+        let ha_cfg = sito_ha::config_from_unvalidated(&config).map_err(|e| match e {
+            HaError::Validation { field, reason } => HaError::Validation {
+                field,
+                reason: format!("{reason} (source: '{}')", self.config_path.display()),
+            },
+            other => other,
+        })?;
+        let known_secrets: Vec<&str> = ha_cfg.slave_token.as_deref().into_iter().collect();
 
         let new_version = coordinator
             .get_current_version()
@@ -1096,6 +1100,49 @@ mod tests {
             second_report.retry_at.is_none(),
             "REST retry_at must be omitted while the existing loop owns the schedule"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// An unparseable `[ha]` section must fail the publish: skipping the
+    /// known-secret scan because the section could not be parsed would let the
+    /// slave token travel unredacted.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_publish_bundle_propagates_unparseable_ha_section() {
+        let temp_dir = crate::test_support::temp_dir("sito_ha_bad_section_publish");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "bad-ha-section-test".to_string(),
+            0,
+            Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        let mut config = (*ctx.config.load_full()).clone();
+        config.server.role = "master".to_string();
+        // Syntactically valid TOML that fails the typed `[ha]` parse.
+        config.ha = Some(
+            toml::from_str("replication_port = \"not-a-port\"")
+                .expect("syntactically valid [ha] table"),
+        );
+        ctx.set_config(config);
+
+        let err = ctx
+            .publish_bundle()
+            .await
+            .expect_err("an unparseable [ha] section must fail the publish");
+        match err {
+            HaError::Validation { field, reason } => {
+                assert_eq!(field, "ha");
+                assert!(
+                    reason.contains("Failed to parse [ha]"),
+                    "the error must name the [ha] parse failure: {reason}"
+                );
+            }
+            other => panic!("expected an [ha] validation error, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

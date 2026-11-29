@@ -90,6 +90,32 @@ pub fn build_config_bundle(
     term: u64,
     known_secrets: &[&str],
 ) -> Result<ConfigBundle, HaError> {
+    if raw_toml.trim().is_empty() {
+        return Err(HaError::Validation {
+            field: "config_toml".to_string(),
+            reason:
+                "Refusing to publish an empty HA bundle; check the configuration before retrying"
+                    .to_string(),
+        });
+    }
+    // The bundle is assembled from the live structured configuration and the
+    // document on disk. If those describe different configurations (a stale
+    // file, a concurrent edit, or a caller pairing mismatched inputs), the
+    // slave would receive structured fields that contradict its TOML. Fail
+    // closed instead of publishing a self-inconsistent bundle.
+    let parsed_toml = Config::from_toml_str(raw_toml).map_err(|e| HaError::Validation {
+        field: "config_toml".to_string(),
+        reason: format!("Failed to parse the configuration document for HA publication: {e}"),
+    })?;
+    if parsed_toml != *config {
+        return Err(HaError::Validation {
+            field: "config_toml".to_string(),
+            reason: "The configuration document does not match the running configuration; \
+                     refusing to publish a divergent HA bundle"
+                .to_string(),
+        });
+    }
+
     let sanitized_toml = sanitize_config_for_bundle(raw_toml)?;
     if sanitized_toml.trim().is_empty() {
         return Err(HaError::Validation {
@@ -1514,9 +1540,9 @@ slave_token = "cluster-token-value"
             refresh_hours: Some(12),
         }];
         config.filtering.custom_rules = vec!["||custom.example^".to_string()];
-        config.rewrites = Some(
-            toml::from_str("[rewrite]\nexample = \"target.example\"").expect("rewrites table"),
-        );
+        config.rewrites = Some(toml::Value::Table(
+            toml::from_str("auto_ptr = true\nttl = 60\nentries = []\n").expect("rewrites table"),
+        ));
         let raw = toml::to_string_pretty(&config).expect("serialize config");
 
         let bundle = build_config_bundle(&config, &raw, 1, 0, &[]).expect("build the bundle");
@@ -1580,6 +1606,36 @@ ids = ["10.0.0.5"]
     }
 
     #[test]
+    fn test_bundle_rejects_raw_toml_that_differs_from_live_config() {
+        let mut config_a = sito_core::config::Config::default();
+        config_a.server.role = "master".to_string();
+        config_a.filtering.custom_rules = vec!["||ads.example^".to_string()];
+        let toml_a = toml::to_string_pretty(&config_a).expect("serialize config A");
+
+        // The live config moved on but the document on disk did not: the bundle
+        // must not pair the new structured fields with the old TOML.
+        let mut live_b = config_a.clone();
+        live_b
+            .filtering
+            .custom_rules
+            .push("||tracker.example^".to_string());
+
+        let err = build_config_bundle(&live_b, &toml_a, 1, 0, &[])
+            .expect_err("a stale document must not be published");
+
+        match err {
+            HaError::Validation { field, reason } => {
+                assert_eq!(field, "config_toml");
+                assert!(
+                    reason.contains("does not match"),
+                    "reason must explain the mismatch: {reason}"
+                );
+            }
+            other => panic!("expected a config_toml validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn build_config_bundle_rejects_an_empty_document() {
         let config = sito_core::config::Config::default();
 
@@ -1600,14 +1656,15 @@ ids = ["10.0.0.5"]
 
     #[test]
     fn build_config_bundle_scans_the_final_bundle_json_for_secrets() {
-        // The secret is only in the structured `custom_rules` field, not in the
-        // raw TOML: scanning the final bundle JSON is what must catch it.
-        let raw = "config_version = 2\n[server]\nrole = \"master\"\n";
-        let mut config =
-            sito_core::config::Config::from_toml_str(raw).expect("valid master config");
+        // The secret is carried in the structured `custom_rules` field. The
+        // document and the live config agree (required by the consistency
+        // guard); the final bundle JSON scan must still catch the material.
+        let mut config = sito_core::config::Config::default();
+        config.server.role = "master".to_string();
         config.filtering.custom_rules = vec!["secret-in-custom-rules-1234".to_string()];
+        let raw = toml::to_string_pretty(&config).expect("serialize the master config");
 
-        let err = build_config_bundle(&config, raw, 1, 0, &["secret-in-custom-rules-1234"])
+        let err = build_config_bundle(&config, &raw, 1, 0, &["secret-in-custom-rules-1234"])
             .expect_err("a known secret in the final bundle must fail the build");
 
         assert!(
