@@ -245,7 +245,7 @@ impl SlaveDistribution {
         // middle of an install: restore every backup before re-verifying and
         // retrying, so a partial write is never treated as installed.
         if runtime.pending_path().exists() {
-            runtime.restore_incomplete_install()?;
+            runtime.restore_incomplete_install();
             match runtime.load_pending() {
                 Ok(Some(_)) => runtime.set_phase(InstallPhase::Pending),
                 Ok(None) => {}
@@ -278,14 +278,21 @@ impl SlaveDistribution {
         paths
     }
 
-    fn restore_incomplete_install(&self) -> Result<(), DistributionError> {
+    fn restore_incomplete_install(&self) {
         for path in self.install_artifact_paths() {
             let backup = backup_path(&path);
-            if backup.exists() {
-                std::fs::rename(&backup, &path).map_err(Self::io)?;
+            if !backup.exists() {
+                continue;
+            }
+            if let Err(error) = restore_secure_backup(&path, &backup) {
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    error = %error,
+                    "Refusing to restore an insecure or incomplete distribution backup; the pending offer will be re-verified"
+                );
             }
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -1571,13 +1578,12 @@ impl BackupEntry {
     /// previous version. A live file whose backup failed is left untouched.
     fn restore(&self) {
         if self.created {
-            if self.backup.exists()
-                && let Err(error) = std::fs::rename(&self.backup, &self.path)
-            {
+            if let Err(error) = restore_secure_backup(&self.path, &self.backup) {
                 tracing::warn!(
                     path = %self.path.display(),
+                    backup = %self.backup.display(),
                     error = %error,
-                    "Failed to restore a distribution backup"
+                    "Refusing to restore an insecure or incomplete distribution backup"
                 );
             }
         } else if !self.existed
@@ -1656,47 +1662,129 @@ fn write_signing_key_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copies `from` to `to` through a same-directory `0600` temporary and an
-/// atomic rename. A partial copy never becomes a restore source and a failed
-/// copy never truncates an existing complete backup.
+/// Copies `from` to `to` through a unique same-directory `0600` temporary and
+/// an atomic rename. The temporary is created with `O_EXCL|O_NOFOLLOW|0600`,
+/// so a pre-planted file or symlink cannot be reused, followed or truncated. A
+/// partial copy never becomes a restore source and a failed copy never
+/// truncates an existing complete backup.
 fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = unique_temp_path(to);
+    copy_private_via(from, to, &tmp)
+}
+
+/// Test seam allowing a caller to force the temporary path (for `O_EXCL` and
+/// symlink-planting tests).
+#[cfg(test)]
+pub(crate) fn copy_private_with_temp(from: &Path, to: &Path, tmp: &Path) -> std::io::Result<()> {
+    copy_private_via(from, to, tmp)
+}
+
+fn copy_private_via(from: &Path, to: &Path, tmp: &Path) -> std::io::Result<()> {
     let bytes = std::fs::read(from)?;
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = sibling_temp_path(to);
+    let mut created = false;
     let write_result = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {
             use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt as _;
+            use std::os::unix::fs::PermissionsExt as _;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
-                .open(&tmp)?;
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(tmp)?;
+            created = true;
+            // `mode` is subject to umask and an existing file is impossible
+            // with `create_new`; verify and tighten the open handle anyway.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "distribution backup temporary is not a 0600 regular file",
+                ));
+            }
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
         #[cfg(not(unix))]
         {
             use std::io::Write as _;
-            let mut file = std::fs::File::create(&tmp)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp)?;
+            created = true;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        std::fs::rename(&tmp, to)
+        std::fs::rename(tmp, to)?;
+        enforce_secure_backup(to)
     })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if write_result.is_err() && created {
+        let _ = std::fs::remove_file(tmp);
     }
     write_result
 }
 
-fn sibling_temp_path(path: &Path) -> PathBuf {
+/// Verifies a completed backup is a regular `0600` file that was not replaced
+/// by a symlink. Returns the file unchanged when secure.
+pub(crate) fn enforce_secure_backup(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "distribution backup is not a regular owner-only file",
+            ));
+        }
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o600);
+        file.set_permissions(permissions)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "distribution backup is not a regular file",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Restores a complete backup without following a planted symlink and ensures
+/// the live file is a `0600` regular file.
+pub(crate) fn restore_secure_backup(path: &Path, backup: &Path) -> std::io::Result<()> {
+    enforce_secure_backup(backup)?;
+    std::fs::rename(backup, path)?;
+    enforce_secure_backup(path)
+}
+
+fn unique_temp_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    name.push(format!(
+        ".tmp.{}.{nanos}.{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     path.with_file_name(name)
 }
 

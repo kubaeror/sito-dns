@@ -1454,11 +1454,13 @@ Revocation:
 An install is transactional: before any live write the candidate backs up
 `ha_state.toml`, `ha_signing.key`, the distribution metadata and the staged
 certificate set with the `.distribution.bak` suffix. Each backup is written to a
-`0600` same-directory temporary and atomically renamed, so a failed copy never
-truncates a live key or leaves a partial backup. If any write fails, only
-completed backups are restored, the pending offer is consumed, and the candidate
-stays read-only. A cold restart also restores complete `.distribution.bak` files
-before re-verifying a surviving pending offer.
+unique, unpredictable same-directory temp opened with `O_CREAT|O_EXCL` (never
+reusing a planted file), `O_NOFOLLOW` and mode `0600`, then fsynced and
+atomically renamed, so a failed copy never truncates a live key, follows a
+symlink or leaves a partial backup. If any write fails, only completed backups
+are restored, the pending offer is consumed, and the candidate stays read-only.
+A cold restart also restores complete `.distribution.bak` files before
+re-verifying a surviving pending offer.
 
 After a **successful** install the complete backups are moved to
 `<data_dir>/ha_distribution.previous/<timestamp>-<nonce>/` (directory mode
