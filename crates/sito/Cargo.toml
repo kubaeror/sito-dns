@@ -45,6 +45,9 @@ age.workspace = true
 async-trait.workspace = true
 # Real DoH ACL/XFF regression test.
 reqwest = { workspace = true, features = ["http2"] }
+# Enable the DNSSEC signer helpers for `cargo test -p sito`; release builds
+# never compile the `test-util` feature.
+sito-dnssec = { workspace = true, features = ["test-util"] }
 # Enable the cache's test-only accessors for `cargo test -p sito` without
 # exposing them in a normal build.
 sito-cache = { workspace = true, features = ["test-hooks"] }
