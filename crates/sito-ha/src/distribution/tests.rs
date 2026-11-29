@@ -2509,11 +2509,14 @@ fn key_backup_copy_failure_never_touches_the_live_key() {
         "a failed key backup must never truncate or replace the live key"
     );
     assert!(
-        !fixture
-            .candidate_dir
-            .join("ha_signing.key.distribution.bak.tmp")
-            .exists(),
-        "a failed atomic backup must remove its partial temp file"
+        std::fs::read_dir(&fixture.candidate_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("ha_signing.key.distribution.bak.tmp.")),
+        "a failed atomic backup must remove its unique temp file"
     );
     assert_eq!(
         fixture.slave.phase(),
@@ -2746,4 +2749,234 @@ fn key_and_identity_never_appear_in_captured_logs() {
             || logs.contains("ha.state_distribution.verified"),
         "the expected audit event was not captured: {logs}"
     );
+}
+
+#[test]
+fn predictable_backup_temp_is_ignored_and_planted_file_is_untouched() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = phase2_fixture("temp-plant");
+    let recipient = fixture.identity.to_public().to_string();
+    let (first, payload, envelope) = phase2_offer(
+        &fixture,
+        3,
+        1,
+        "d-temp-plant-1",
+        &fixture.key,
+        &recipient,
+        "e-temp-plant-1",
+    );
+    install_envelope(&fixture, &first, &payload, &envelope);
+    let first_key = std::fs::read(fixture.candidate_dir.join("ha_signing.key")).unwrap();
+
+    let backup = fixture
+        .candidate_dir
+        .join("ha_signing.key.distribution.bak");
+    let predictable = fixture
+        .candidate_dir
+        .join("ha_signing.key.distribution.bak.tmp");
+    std::fs::write(&predictable, b"PLANTED-NOT-A-KEY").unwrap();
+    std::fs::set_permissions(&predictable, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let next_key = Ed25519SigningKey::generate().unwrap();
+    let (second, payload2, envelope2) = phase2_offer(
+        &fixture,
+        4,
+        2,
+        "d-temp-plant-2",
+        &next_key,
+        &recipient,
+        "e-temp-plant-2",
+    );
+    install_envelope(&fixture, &second, &payload2, &envelope2);
+
+    // The old predictable path is never opened, truncated or renamed.
+    assert_eq!(std::fs::read(&predictable).unwrap(), b"PLANTED-NOT-A-KEY");
+    assert_eq!(
+        std::fs::metadata(&predictable)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        std::fs::read(fixture.candidate_dir.join("ha_signing.key")).unwrap(),
+        next_key.pkcs8_bytes()
+    );
+
+    // The retained backup is a 0600 regular file with the previous key.
+    let previous = only_previous_backup_dir(&fixture.candidate_dir);
+    let retained = previous.join("ha_signing.key.distribution.bak");
+    assert_eq!(std::fs::read(&retained).unwrap(), first_key);
+    assert_eq!(
+        std::fs::metadata(&retained).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!backup.exists());
+}
+
+#[test]
+fn forced_temp_file_and_symlink_are_rejected_without_following() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "sito_dist_forced_temp_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source");
+    std::fs::write(&source, b"SECRET-SOURCE").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let target = dir.join("target.bak");
+
+    // A pre-planted 0644 regular file at the chosen temp path fails `O_EXCL`
+    // and is not truncated.
+    let planted = dir.join("chosen.tmp");
+    std::fs::write(&planted, b"PLANTED").unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        crate::distribution::slave::copy_private_with_temp(&source, &target, &planted).is_err()
+    );
+    assert_eq!(std::fs::read(&planted).unwrap(), b"PLANTED");
+    assert!(!target.exists());
+
+    // A pre-planted symlink at the chosen temp path fails closed and never
+    // follows to the victim.
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"VICTIM-MUST-NOT-CHANGE").unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = dir.join("chosen-symlink.tmp");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    assert!(crate::distribution::slave::copy_private_with_temp(&source, &target, &link).is_err());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"VICTIM-MUST-NOT-CHANGE");
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn planted_symlinks_at_temp_and_backup_paths_are_replaced_safely() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = phase2_fixture("symlink-plant");
+    let recipient = fixture.identity.to_public().to_string();
+    let (first, payload, envelope) = phase2_offer(
+        &fixture,
+        3,
+        1,
+        "d-symlink-1",
+        &fixture.key,
+        &recipient,
+        "e-symlink-1",
+    );
+    install_envelope(&fixture, &first, &payload, &envelope);
+    let first_key = std::fs::read(fixture.candidate_dir.join("ha_signing.key")).unwrap();
+
+    let victim_a = fixture.candidate_dir.join("victim-temp");
+    let victim_b = fixture.candidate_dir.join("victim-backup");
+    std::fs::write(&victim_a, b"VICTIM-A").unwrap();
+    std::fs::write(&victim_b, b"VICTIM-B").unwrap();
+    let predictable = fixture
+        .candidate_dir
+        .join("ha_signing.key.distribution.bak.tmp");
+    let backup = fixture
+        .candidate_dir
+        .join("ha_signing.key.distribution.bak");
+    std::os::unix::fs::symlink(&victim_a, &predictable).unwrap();
+    std::os::unix::fs::symlink(&victim_b, &backup).unwrap();
+
+    let next_key = Ed25519SigningKey::generate().unwrap();
+    let (second, payload2, envelope2) = phase2_offer(
+        &fixture,
+        4,
+        2,
+        "d-symlink-2",
+        &next_key,
+        &recipient,
+        "e-symlink-2",
+    );
+    install_envelope(&fixture, &second, &payload2, &envelope2);
+
+    assert_eq!(std::fs::read(&victim_a).unwrap(), b"VICTIM-A");
+    assert_eq!(std::fs::read(&victim_b).unwrap(), b"VICTIM-B");
+    assert_eq!(
+        std::fs::read(fixture.candidate_dir.join("ha_signing.key")).unwrap(),
+        next_key.pkcs8_bytes()
+    );
+    let previous = only_previous_backup_dir(&fixture.candidate_dir);
+    let retained = previous.join("ha_signing.key.distribution.bak");
+    assert!(
+        std::fs::symlink_metadata(&retained)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(std::fs::read(&retained).unwrap(), first_key);
+    assert_eq!(
+        std::fs::metadata(&retained).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn restore_refuses_planted_symlink_and_wider_backup() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "sito_dist_restore_secure_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let live = dir.join("ha_signing.key");
+    let next_key = Ed25519SigningKey::generate().unwrap();
+    std::fs::write(&live, next_key.pkcs8_bytes()).unwrap();
+    std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let backup = dir.join("ha_signing.key.distribution.bak");
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"VICTIM").unwrap();
+    std::os::unix::fs::symlink(&victim, &backup).unwrap();
+
+    assert!(
+        crate::distribution::slave::restore_secure_backup(&live, &backup).is_err(),
+        "a planted backup symlink must be refused"
+    );
+    assert_eq!(std::fs::read(&live).unwrap(), next_key.pkcs8_bytes());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"VICTIM");
+
+    // A wider-than-0600 backup is refused and the live key is untouched.
+    std::fs::remove_file(&backup).unwrap();
+    let previous_key = Ed25519SigningKey::generate().unwrap();
+    std::fs::write(&backup, previous_key.pkcs8_bytes()).unwrap();
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        crate::distribution::slave::restore_secure_backup(&live, &backup).is_err(),
+        "a 0644 backup must be refused"
+    );
+    assert_eq!(std::fs::read(&live).unwrap(), next_key.pkcs8_bytes());
+
+    // A secure 0600 backup restores and the live file is 0600.
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::distribution::slave::restore_secure_backup(&live, &backup).unwrap();
+    assert_eq!(std::fs::read(&live).unwrap(), previous_key.pkcs8_bytes());
+    assert_eq!(
+        std::fs::metadata(&live).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn only_previous_backup_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let mut dirs = std::fs::read_dir(data_dir.join("ha_distribution.previous"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    dirs.sort();
+    assert_eq!(
+        dirs.len(),
+        1,
+        "expected exactly one retained backup directory"
+    );
+    dirs.remove(0)
 }
