@@ -1429,6 +1429,7 @@ async fn test_configured_doq_bind_failure_is_visible() {
     let error = start_dns_listeners(
         &config,
         pipeline,
+        &shutdown_tx,
         shutdown_rx,
         None,
         None,
@@ -1481,6 +1482,7 @@ async fn test_doh_alt_svc_not_advertised_when_doh3_fails() {
     let error = start_dns_listeners(
         &config,
         pipeline,
+        &shutdown_tx,
         shutdown_rx,
         None,
         Some(doh_acceptor),
@@ -1511,6 +1513,88 @@ async fn test_doh_alt_svc_not_advertised_when_doh3_fails() {
 
     let _ = shutdown_tx.send(true);
     drop(occupied);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// S1: a rebind that fails after the new generation partially bound its DNS
+/// listeners must stop and drain those tasks before restoring the previous
+/// generation. Otherwise the orphaned UDP/TCP tasks keep holding the attempted
+/// DNS port that the operator was told was not applied.
+#[tokio::test]
+async fn test_partial_listener_start_cleans_up_before_revert() {
+    let dir = std::env::temp_dir().join(format!(
+        "sito_listener_partial_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+
+    let mut initial = Config::default();
+    initial.dns.bind = vec![std::net::Ipv4Addr::LOCALHOST.into()];
+    initial.dns.dot_port = 0;
+    initial.dns.doh_port = 0;
+    initial.dns.doq_port = 0;
+    initial.dns.doh3_port = 0;
+    let mut initial_lease = sito_test_support::reserve_tcp_udp_port().expect("reserve DNS port");
+    initial.dns.port = initial_lease.port();
+    initial_lease.release_sockets();
+
+    let pipeline = listener_test_pipeline(&initial, &dir).await;
+    let rate_limiters = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let acceptors = ListenerAcceptors {
+        dot: None,
+        doh: None,
+        doq: None,
+        doh3: None,
+        acme_challenges: AcmeChallengeAvailability::default(),
+    };
+    let mut manager =
+        DnsListenerManager::start(&initial, pipeline.clone(), acceptors, rate_limiters.clone())
+            .await
+            .expect("the initial listener generation must start");
+
+    // Hold the DoT port that the new generation will try to bind. UDP and TCP
+    // for the new DNS port bind first, so the rebind fails only after leaving
+    // a partially started generation behind.
+    let occupied_dot = sito_test_support::reserve_port().expect("reserve the occupied DoT port");
+    let mut attempted_lease =
+        sito_test_support::reserve_tcp_udp_port().expect("reserve the attempted DNS port");
+    let attempted_port = attempted_lease.port();
+    attempted_lease.release_sockets();
+
+    let mut rebind = initial.clone();
+    rebind.dns.port = attempted_port;
+    rebind.dns.dot_port = occupied_dot.port();
+    let dot_acceptor = listener_test_acceptors(vec![b"dot".to_vec()], &dir.join("dot"));
+    let rebind_acceptors = ListenerAcceptors {
+        dot: Some(dot_acceptor),
+        doh: None,
+        doq: None,
+        doh3: None,
+        acme_challenges: AcmeChallengeAvailability::default(),
+    };
+
+    manager
+        .restart(&rebind, pipeline, rebind_acceptors, rate_limiters)
+        .await
+        .expect_err("the occupied DoT port must fail the rebind");
+
+    // The partially started generation must be fully drained before `restart`
+    // returns: the attempted DNS port is immediately bindable again.
+    let probe = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, attempted_port))
+        .await
+        .expect("the attempted DNS port must be free after the partial start is cleaned up");
+    drop(probe);
+
+    // The revert restored the previous generation, which is the only task set
+    // left serving DNS.
+    assert!(
+        manager.is_running(),
+        "the reverted listener generation must be running"
+    );
+    assert_eq!(manager.plan.port, initial.dns.port);
+
+    manager.stop().await;
+    drop(occupied_dot);
     let _ = std::fs::remove_dir_all(dir);
 }
 

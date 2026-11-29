@@ -71,6 +71,7 @@ impl DnsListenerManager {
         let (handles, limiters) = start_dns_listeners(
             config,
             pipeline,
+            &shutdown_tx,
             shutdown_rx,
             acceptors.dot,
             acceptors.doh,
@@ -168,6 +169,7 @@ impl DnsListenerManager {
 pub(super) async fn start_dns_listeners(
     config: &Config,
     pipeline: Arc<DnsPipeline>,
+    shutdown_tx: &watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     dot_acceptor_mgr: Option<TlsAcceptorManager>,
     doh_acceptor_mgr: Option<TlsAcceptorManager>,
@@ -178,8 +180,52 @@ pub(super) async fn start_dns_listeners(
     Vec<tokio::task::JoinHandle<()>>,
     Vec<Arc<sito_transport::RateLimiter>>,
 )> {
-    let worker_count = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let mut handles = Vec::new();
+    match start_dns_listeners_inner(
+        config,
+        pipeline,
+        shutdown_rx,
+        dot_acceptor_mgr,
+        doh_acceptor_mgr,
+        doq_acceptor_mgr,
+        doh3_acceptor_mgr,
+        acme_challenges,
+        &mut handles,
+    )
+    .await
+    {
+        Ok(rate_limiters) => Ok((handles, rate_limiters)),
+        Err(e) => {
+            // A partially bound generation must not outlive the failed start.
+            // Signal shutdown and wait for every already-spawned task to drop
+            // its sockets, so a revert can immediately rebind the previous
+            // plan and the attempted ports are not leaked to orphan tasks.
+            let _ = shutdown_tx.send(true);
+            for handle in handles.drain(..) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Binds one listener generation into `handles`.
+///
+/// The caller owns the handle vector so a failure part-way through the bind
+/// loop leaves every already-started task reachable for draining.
+#[allow(clippy::too_many_arguments)]
+async fn start_dns_listeners_inner(
+    config: &Config,
+    pipeline: Arc<DnsPipeline>,
+    shutdown_rx: watch::Receiver<bool>,
+    dot_acceptor_mgr: Option<TlsAcceptorManager>,
+    doh_acceptor_mgr: Option<TlsAcceptorManager>,
+    doq_acceptor_mgr: Option<TlsAcceptorManager>,
+    doh3_acceptor_mgr: Option<TlsAcceptorManager>,
+    acme_challenges: AcmeChallengeAvailability,
+    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> anyhow::Result<Vec<Arc<sito_transport::RateLimiter>>> {
+    let worker_count = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     // No TLS-ALPN-01 until a 443 DoH listener actually binds in this pass.
     acme_challenges.set_tls_alpn_available(false);
     let mut doh_443_bound = false;
@@ -343,7 +389,7 @@ pub(super) async fn start_dns_listeners(
         doh_443_bound,
     );
 
-    Ok((handles, rate_limiters))
+    Ok(rate_limiters)
 }
 
 pub(super) async fn wait_for_shutdown_signal(
