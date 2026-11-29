@@ -829,6 +829,10 @@ token = "ha-token"
     /// authoritative, hot fields apply, and restart-only values keep their
     /// previous runtime values until the process restarts. They are not
     /// HA-published because this node has not activated them.
+    ///
+    /// The HA lane changes `server.role` as well; a no-HA binary cannot load a
+    /// `role = "slave"` file at all, so that lane changes
+    /// `server.instance_name` instead (still restart-only).
     #[tokio::test]
     async fn test_reload_preserves_restart_only_fields_in_live_config() {
         let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_restart_only");
@@ -840,7 +844,14 @@ token = "ha-token"
         ctx.set_config(previous.clone());
 
         let mut from_file = previous.clone();
-        from_file.server.role = "slave".to_string();
+        #[cfg(feature = "ha")]
+        {
+            from_file.server.role = "slave".to_string();
+        }
+        #[cfg(not(feature = "ha"))]
+        {
+            from_file.server.instance_name = "reload-preserved".to_string();
+        }
         from_file.server.data_dir = std::path::PathBuf::from("/srv/sito-next");
         let document = toml::to_string_pretty(&from_file).unwrap();
         tokio::fs::write(&ctx.config_path, &document).await.unwrap();
@@ -865,23 +876,31 @@ token = "ha-token"
         .await
         .expect("a restart-only reload must return 200");
 
-        assert_eq!(
-            response.restart_required,
-            vec!["server.role".to_string(), "server.data_dir".to_string()]
-        );
+        let mut expected_restart = vec!["server.data_dir".to_string()];
+        #[cfg(feature = "ha")]
+        expected_restart.insert(0, "server.role".to_string());
+        #[cfg(not(feature = "ha"))]
+        expected_restart.insert(0, "server.instance_name".to_string());
+        assert_eq!(response.restart_required, expected_restart);
         let live = ctx.config.load();
+        #[cfg(feature = "ha")]
         assert_eq!(
             live.server.role, "master",
             "server.role must not take effect before a restart"
+        );
+        #[cfg(not(feature = "ha"))]
+        assert_eq!(
+            live.server.instance_name, previous.server.instance_name,
+            "server.instance_name must not take effect before a restart"
         );
         assert_eq!(
             live.server.data_dir, previous.server.data_dir,
             "server.data_dir must not take effect before a restart"
         );
         assert_eq!(
-            ctx.runtime.snapshot().config.server.role,
-            "master",
-            "the published runtime generation must not carry the new role"
+            ctx.runtime.snapshot().config.server.data_dir,
+            previous.server.data_dir,
+            "the published runtime generation must not carry the new data_dir"
         );
         assert_eq!(
             tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
@@ -896,7 +915,7 @@ token = "ha-token"
             publish
                 .error
                 .as_deref()
-                .is_some_and(|error| error.contains("server.role")),
+                .is_some_and(|error| error.contains("server.data_dir")),
             "the report must name the unpublishable fields: {publish:?}"
         );
         #[cfg(feature = "ha")]
@@ -982,6 +1001,59 @@ token = "ha-token"
             response.ha_publish.is_none(),
             "no coordinator exists in a no-HA build"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// An invalid value in a restart-only field must be rejected by the same
+    /// deep validation as every other write path. Preserving the previous
+    /// value for the runtime must not hide a file that would fail at the next
+    /// process restart.
+    ///
+    /// `web.port = 0` is caught by `Config::from_toml_str` itself; the invalid
+    /// `[ha]` case exercises the dependent-crate validation that only the
+    /// shared `validate_full_config` path adds.
+    #[tokio::test]
+    async fn test_reload_rejects_invalid_restart_only_value() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_invalid_restart");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let original = (**ctx.config.load()).clone();
+
+        let mut documents = Vec::new();
+        let mut invalid_web = original.clone();
+        invalid_web.upstream.servers = vec!["9.9.9.9".to_string()];
+        invalid_web.web = Some(toml::from_str("port = 0").unwrap());
+        documents.push(toml::to_string_pretty(&invalid_web).unwrap());
+
+        let mut invalid_ha = original.clone();
+        invalid_ha.upstream.servers = vec!["9.9.9.9".to_string()];
+        invalid_ha.ha = Some(toml::from_str("replication_port = 8953").unwrap());
+        documents.push(toml::to_string_pretty(&invalid_ha).unwrap());
+
+        for invalid_document in documents {
+            tokio::fs::write(&ctx.config_path, &invalid_document)
+                .await
+                .unwrap();
+
+            let err = reload_config(
+                admin(),
+                State(ctx.clone()),
+                Extension(ApplyHooks::default()),
+            )
+            .await
+            .expect_err("an invalid restart-only value must be rejected");
+            assert_eq!(err.status, 400, "{err:?}");
+            assert_eq!(
+                **ctx.config.load(),
+                original,
+                "the rejected document must not change the live runtime"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+                invalid_document,
+                "the handler must not rewrite the operator's file"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1546,6 +1618,10 @@ laptop = "node-secret"
 // `not_published` HA report instead. A hot-only reload keeps the normal
 // publish/oversized-rollback path.
 //
+// The whole document is deep-validated first, including restart-only fields,
+// so an invalid file is rejected with 400 even though its restart-only values
+// are not applied live.
+//
 // The apply lock is held from the file read through the apply, the HA publish
 // and any oversized-bundle rollback, so a concurrent writer cannot read a
 // stale document or persist between those steps.
@@ -1584,6 +1660,11 @@ pub async fn reload_config(
 
     let parsed = Config::from_toml_str(&raw)
         .map_err(|e| ProblemDetails::bad_request(format!("Invalid configuration on disk: {e}")))?;
+    // Validate the whole authoritative document with the same shared validator
+    // as every other write path. The runtime apply below validates only the
+    // preserved candidate, so without this check an invalid restart-only value
+    // could return 200 and fail only at the next process restart.
+    validate_full_config(&parsed)?;
 
     // Same deep validation and apply routine as every other write path, but
     // only the hot portion of the document may enter the live runtime. The
