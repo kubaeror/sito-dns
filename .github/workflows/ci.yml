@@ -437,6 +437,8 @@ jobs:
             scripts/verify-release-gate.sh \
             scripts/test-verify-release-gate.sh \
             scripts/test-release-workflow.sh \
+            scripts/check-release-features.sh \
+            scripts/test-release-features.sh \
             scripts/test-sqlite-advisory-pin.sh \
             scripts/test-compose-defaults.sh \
             scripts/test-systemd-hardening.sh \
@@ -461,6 +463,7 @@ jobs:
           bash scripts/test-release-attestation-gate.sh
           bash scripts/test-verify-release-gate.sh
           bash scripts/test-release-workflow.sh
+          bash scripts/test-release-features.sh
           bash scripts/test-ha-ownership-workflow.sh
           bash scripts/test-sqlite-advisory-pin.sh
       - name: Compile the CI usage helper

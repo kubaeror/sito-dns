@@ -11,13 +11,17 @@ croner = "4.0.2"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 sito-core.workspace = true
 arc-swap.workspace = true
 blake3.workspace = true
+
+[dev-dependencies]
+# Config parsing tests build TOML fixtures; the runtime config loader lives in
+# `sito`, so this crate only needs the parser in tests.
+toml = { workspace = true }
 
 [lints]
 workspace = true

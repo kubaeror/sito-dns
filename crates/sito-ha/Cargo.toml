@@ -15,7 +15,6 @@ sito-runtime.workspace = true
 sito-stats.workspace = true
 sito-ha-types.workspace = true
 
-arc-swap.workspace = true
 age.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -40,6 +39,9 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# The in-crate integration tests build `ArcSwap`-backed runtime snapshots; the
+# library itself only consumes the `sito-runtime` handles.
+arc-swap.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 sito-test-support.workspace = true
 tracing-subscriber.workspace = true

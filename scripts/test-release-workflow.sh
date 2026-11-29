@@ -303,6 +303,13 @@ expect_match "${CI_DOC}" 'scans each promised platform' "docs/ci.md documents th
 # checked by the fuzz-specific policy test.
 python3 "${ROOT}/scripts/test-fuzz-workflow.py"
 
+# The archives and the image must use the same optional feature set. The
+# checker is tested separately (with negative fixtures) by
+# scripts/test-release-features.sh.
+if ! bash "${ROOT}/scripts/check-release-features.sh"; then
+    failures=$((failures + 1))
+fi
+
 if [ "${failures}" -ne 0 ]; then
     echo "${failures} release workflow check(s) failed" >&2
     exit 1
