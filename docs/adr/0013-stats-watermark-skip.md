@@ -1,7 +1,10 @@
 # ADR-0013: Dirty/Reopen Hour Guard for Retention
 
-* **Status:** Accepted for 2.0.0, flag-gated (`stats.watermark_skip = false`);
-  design, not yet implemented. **No performance benefit is claimed.**
+* **Status:** Accepted and implemented in 2.0.0, flag-gated
+  (`stats.watermark_skip = false` by default). The implemented guard is
+  conservative: it skips a closed hour only when it is not dirty and has no
+  detailed rows, discovery is unchanged, and `stats_watermark` is never read
+  to skip rows. **No performance benefit is claimed.**
 * **Date:** 2026-11-28
 * **Updated:** 2026-11-28 after second design review
 * **Deciders:** sito core team

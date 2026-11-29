@@ -4,9 +4,9 @@
 (`39ba6da`, 2026-11-27)
 **Workspace version:** `2.0.0`; the `v2.0.0` tag and publication are the
 release-manager steps (H10), not a code change.
-**Current tree:** `9d78f47` (T0–T13/T16/T11 merged). This document describes
-what was reviewed at `39ba6da`; it is **not** a security sign-off on `9d78f47`.
-The H4 review update against the final post-T17 SHA is pending T15. Delivered
+**Current tree:** `a9b0928` (final 2.0.0 runtime tree, T0–T17/H4). This document describes
+what was reviewed at `39ba6da`; the H4 update at `a9b0928` was delivered with
+the fixed Important `78fc832` and no open Critical/Important. Delivered
 implementation evidence for R-6/R-14/R-16/R-18/R-20 was added after that review
 and is labeled where it appears.
 **Reviewer:** security reviewer (H4), read-only review of the implementation,

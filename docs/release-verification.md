@@ -8,11 +8,11 @@ candidate at which it must be green; the sections after it hold the exact
 commands and expected output. Releases are triggered by pushing a `v*` tag;
 `workflow_dispatch` publishing is intentionally not supported.
 
-## Current 2.0.0 tree evidence status (`9d78f47`)
+## Current 2.0.0 tree evidence status (`a9b0928`)
 
-The current feature tree is `9d78f47` (integration HEAD after
-T0–T13/T16/T11; code freeze for the new feature set). The final tag candidate
-includes T17. Gate evidence below is **pending T15 on the final post-T17 SHA**;
+The current runtime tree is `a9b0928` (final 2.0.0 runtime tree, T0–T17/H4;
+docs/hygiene commits follow). Gate evidence below is **pending T15 on the
+final post-T17 SHA**;
 the historical evidence at `39ba6da`/`a8ac3a3`/`ec66274` is retained only as
 background. H3 (acceptance) and H6 (static version truth) are
 acceptance/status rows, and B6 is pre-HA-only delivered evidence, so they are not
@@ -23,7 +23,7 @@ rerun gates.
 | CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** | must be re-run on the final post-T17 SHA; the historical pre-deferred gate at `ec66274` is not evidence for this tree |
 | H1 24-hour fuzz | **PENDING — T15** | must be re-run on the final post-T17 SHA; historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), see below) |
 | H2 live soak | **PENDING — T15** | the 2026-11-28 `9d78f47` attempt was interrupted by a host shutdown after ~8 minutes and is not a continuous soak; a fresh final soak starts on the final post-T17 code SHA, with T15 recording the exact start/window |
-| H4 security review update | **PENDING — T15** | historical review at `39ba6da` (docs `6ebabbc`); an update against the final post-T17 SHA is required |
+| H4 security review update | **DELIVERED at `a9b0928`** | historical review at `39ba6da` (docs `6ebabbc`); final update at `a9b0928` with the fixed Important `78fc832`, no open Critical/Important, and R-1 DNAME still the only accepted P1 |
 | H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **PENDING — T15** | must be re-run on the final post-T17 SHA; historical results are in the sections below |
 | Thresholded benchmark | **PENDING — T15** | one comparison on the final post-T17 SHA; historical run on `119e98b` |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** | P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 or a hickory upgrade |
@@ -35,7 +35,7 @@ rerun gates.
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** | produced only by the tagged `docker-build-push` job (H10); no 2.0 image is published |
 | `latest` pointer | **UNCHANGED — `v1.9.5`** | no `v2.0.0` tag exists and `latest` is still `v1.9.5`; only the final tag may move it |
 
-Do not mark H1/H2/H4/H7/H8/installer/archive/root-gated HA local Gate 11/bench,
+Do not mark H1/H2/H7/H8/installer/archive/root-gated HA local Gate 11/bench,
 the CI full gate, H10, the tag-time E4/E5 hosted runs, image
 publication/signature or the `latest` move as complete until T15/their
 transcripts are recorded here.
@@ -154,7 +154,7 @@ tagged run and remain pending with H10.
 | 11 | Root-gated HA ownership (local) | `sudo bash scripts/test-ha-ownership-root.sh` PASS with exactly `running 1 test` / `test result: ok. 1 passed` for `test_m8_root_owned_key_chown_activates_ha`. The GitHub-hosted E5 lane is still pending. |
 | 12 | 24-hour fuzz | [Run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501) on `39ba6da`: 25/25 fuzz jobs success, 17,281 s per shard, zero crash artifacts. |
 | 13 | Thresholded benchmark | [Run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503) on `119e98b`: 34 benchmarks, 50% tolerance, `+100%` noise for one contended benchmark, attempt 1 passed `all benchmarks are within tolerance`; baseline run 45992573047. |
-| 15 | Security review | Historical H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. The update on the final post-T17 SHA is pending T15. |
+| 15 | Security review | Historical H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. Final H4 update delivered at `a9b0928` with the fixed Important `78fc832` and no open Critical/Important. |
 | 16 | `latest` still on 1.9.5 | No `v2.0.0` tag exists and `latest` remains `v1.9.5`. The final digest/latest-release comparison is still required immediately before tagging. |
 | 17 | Catalog release-bound integrity | `python3 scripts/generate-catalog.py --check` passes; catalog-focused tests and the CI catalog check are green. |
 
@@ -818,8 +818,8 @@ output with the release checklist, alongside the fuzz and benchmark evidence.
 The final tag requires a security review of the final tree. The historical H4
 review at `39ba6da` is recorded in
 [`docs/phase3-security-review.md`](phase3-security-review.md); it is not a
-sign-off on the current feature tree. T15 updates it on the final post-T17 SHA.
-Before tagging:
+sign-off on the current feature tree. The final H4 update was delivered at
+`a9b0928`. Before tagging:
 
 ```bash
 python3 scripts/check_test_matrix.py
@@ -847,9 +847,17 @@ an open P1 with owner DNSSEC maintainer and a 2027-01-31 review date.
 `cargo deny check` was clean. The H3 DNAME acceptance, H6 version bump, H7/H8
 upgrade E2E, installer and archived-installer E2E, local Gate 11 root lane and
 the thresholded benchmark gate were green on that earlier tree and must be
-re-run on the final post-T17 code SHA. The H4 update, H1 fuzz, the fresh H2 soak
+re-run on the final post-T17 code SHA. The H1 fuzz, the fresh H2 soak
 (starting on the final post-T17 code SHA) and the H10 tag-time
 E4/E5/image-signature/live-smoke runs remain pending.
+
+**Final H4 update (delivered at `a9b0928`).** The review of the final runtime
+tree found no open Critical or Important finding after the Important fix in
+`78fc832` (HA distribution backup temp/restore hardening: unique
+`O_CREAT|O_EXCL|O_NOFOLLOW` same-directory temp, `0600` verification, atomic
+rename, and `O_NOFOLLOW` owner-only restore). The historical `39ba6da` verdict
+and its H3/H6/H10 distinctions above are retained; R-1 DNAME remains the only
+accepted open P1, and the H1/H2/E2E/bench gates remain pending T15.
 
 An open P0, an unowned P1, or a claim that no longer matches the tree blocks the
 release.

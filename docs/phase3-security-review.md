@@ -4,9 +4,10 @@
 **Commit:** `39ba6da71f1068dd7da2ebf339909328bff2df26` (`39ba6da`)
 **Scope:** pre-deferred 2.0.0 release tree on `feat/2.0.0` (workspace version
 `2.0.0`; the `v2.0.0` tag and publication are release-manager steps);
-read-only code and release-configuration review. This is **not** a sign-off on
-the current tree `9d78f47` (T0–T13/T16/T11 merged): the H4 review update on the
-final post-T17 code SHA is pending T15. Delivered implementation evidence added after this
+read-only code and release-configuration review. This document's historical
+sign-off applies to `39ba6da`; the final runtime tree is `a9b0928` (T0–T17/H4),
+and the H4 update at `a9b0928` was delivered with the fixed Important `78fc832`
+and no open Critical/Important. Delivered implementation evidence added after this
 review (R-6/R-14/R-16/R-18/R-20, R-3) is marked in the residual register.
 **Companion documents:** [security audit and threat model](security-audit.md),
 [P0/P1 test matrix](audit6-test-matrix.md), [2.0 claim matrix](2.0-claim-matrix.md),
@@ -36,7 +37,7 @@ point-in-time audits remain historical and are not rewritten.
 | Secrets/unsafe/FFI | Key/state/cert/token modes, no private-key/token logging, five production unsafe modules and the advisory suppressions reviewed (§5, §6, §11). |
 | Supply chain/release | `cargo deny check` green; SHA-pinned actions, digest-pinned bases, SBOM/provenance/image-signature gates and the release-bound catalog pin reviewed. |
 | 2.0.0 security decision | **No security fix is required before the final tag.** The DNAME residual and the accepted operational/supply-chain residuals have owners and review dates in §13. |
-| Final post-T17 SHA | **Review update pending T15.** The implementation evidence for the post-review controls is recorded, but this document's sign-off applies only to `39ba6da`; the current feature tree is `9d78f47`. |
+| Final post-T17 SHA | **Delivered at `a9b0928`.** Final H4 update with the fixed Important `78fc832` and no open Critical/Important; the historical sign-off remains `39ba6da`, and R-1 DNAME remains the only accepted open P1. |
 
 No open P0. The only open P1 is R-1 (DNAME), accepted because the
 validate/strict path fails closed; the other P1 findings remain closed.
@@ -937,7 +938,8 @@ all-features/all-targets `-D warnings`; `cargo test --workspace
 `cargo deny check`; catalog check and the
 docs/config/migration/test-matrix/fuzz/bench checks. H4 did not rerun the full
 workspace suite. None of this is evidence for the final tree; T15 re-runs the
-gate and the H4 update on the final post-T17 SHA.
+gate on the final post-T17 SHA. The final H4 update at `a9b0928` was delivered
+with the fixed Important `78fc832` and no open Critical/Important.
 
 Historical post-review release gates (not rerun by H4): H3 DNAME acceptance
 (`test_dname_unknown_rdata_fails_closed` rerun ok), H6 version (`a8ac3a3`,
@@ -947,7 +949,7 @@ Historical post-review release gates (not rerun by H4): H3 DNAME acceptance
 the local Gate 11 root lane (exactly one passing
 `test_m8_root_owned_key_chown_activates_ha`) and the thresholded benchmark
 comparison (run 45998874503 on `119e98b`, 34 benchmarks, attempt 1). T15 re-runs
-H1, H4, H7/H8, installer/archive, root HA and bench on the final post-T17 code
+H1, H7/H8, installer/archive, root HA and bench on the final post-T17 code
 SHA; the fresh H2 soak starts on that SHA and T15 records the exact start/window.
 H10, the GitHub-hosted E4/E5 runs and the image signature/live smoke remain
 pending.

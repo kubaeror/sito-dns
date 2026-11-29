@@ -3,13 +3,14 @@
 **Target release:** `2.0.0` (release date pending; the `v2.0.0` tag has not
 been created).
 
-**Status: final release-notes text for the 2.0.0 feature set at `9d78f47`
-(the integrated tree after T0–T13/T16/T11).** The `v2.0.0` tag is not created
+**Status: final release-notes text for the 2.0.0 feature set at `a9b0928`
+(the final 2.0.0 runtime tree, T0–T17/H4).** The `v2.0.0` tag is not created
 and no 2.0.0 stable artifact is published by this document. Evidence recorded at
 `39ba6da`/`a8ac3a3`/`ec66274` is **historical** for the pre-deferred tree and is
-labeled as such below. The final gates (CI full, H1 fuzz, H4 review
-update, H7/H8/installer/archive/root-HA E2E and bench) are **pending T15** on
-the final post-T17 code SHA; the fresh H2 soak also starts on that SHA and is
+labeled as such below. The final gates (CI full, H1 fuzz,
+H7/H8/installer/archive/root-HA E2E and bench) are **pending T15** on
+the final post-T17 code SHA; the H4 update was delivered at `a9b0928`; the
+fresh H2 soak also starts on that SHA and is
 recorded by T15. The
 tagged release workflow and `latest` move are the H10 step. The
 published stable line remains **1.9.5** until that tag is published.
@@ -195,11 +196,11 @@ acceptance/static rows and B6 is pre-HA-only delivered evidence.
 | Evidence | Status |
 |---|---|
 | Final CI full gate (final post-T17 SHA; all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** — must be re-run on the final post-T17 SHA |
-| Historical pre-deferred workspace gate at `ec66274` | **HISTORICAL** — runtime `39ba6da`, version `a8ac3a3`; all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**. Not evidence for `9d78f47` |
+| Historical pre-deferred workspace gate at `ec66274` | **HISTORICAL** — runtime `39ba6da`, version `a8ac3a3`; all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**. Not evidence for `a9b0928` |
 | H1 24-hour fuzz | **PENDING on the final post-T17 SHA** — historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), 25/25 jobs, 17,281 s per shard, zero crash artifacts); must be re-run |
 | H2 7-day live soak | **PENDING — T15** — the 2026-11-28 `9d78f47` attempt was interrupted by a host shutdown after ~8 minutes (not a continuous soak); a fresh final soak starts on the final post-T17 code SHA, with T15 recording the exact start/window |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** — P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 |
-| H4 security review | **PENDING update on the final post-T17 SHA** — historical sign-off at `39ba6da` (docs `6ebabbc`) recorded no open P0 and only R-1 DNAME as an accepted P1 |
+| H4 security review | **DELIVERED at `a9b0928`** — historical sign-off at `39ba6da` (docs `6ebabbc`) recorded no open P0 and only R-1 DNAME as an accepted P1; the final update at `a9b0928` fixed the Important finding in `78fc832` and has no open Critical/Important |
 | H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); OpenAPI snapshot test is re-run in CI |
 | H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **PENDING — T15** — historical results were green on the pre-deferred tree only |
 | Root-gated HA ownership | **PENDING — T15** — historical local lane passed exactly 1 test; the final local/hosted run on the final post-T17 SHA is still required |

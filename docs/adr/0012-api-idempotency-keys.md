@@ -1,6 +1,6 @@
 # ADR-0012: API Idempotency Keys
 
-* **Status:** Accepted for 2.0.0 (design; not yet implemented)
+* **Status:** Accepted and implemented in 2.0.0 (delivered in the 2.0.0 runtime tree; see the claim matrix and named tests)
 * **Date:** 2026-11-28
 * **Deciders:** sito core team
 * **Consulted:** API/UI review, security review, HA/operations review, 2.0 release planning

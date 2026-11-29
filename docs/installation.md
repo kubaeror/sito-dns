@@ -2,14 +2,15 @@
 
 This guide covers deploying **sito** on Linux hosts using the automated one-line installer, manual systemd service configuration, Docker, or Docker Compose.
 
-> **Development status:** the `main` line is the **2.0.0 tree at `9d78f47`**
-> (integrated feature set after T0–T13/T16/T11; the workspace version is
+> **Development status:** the `main` line is the **2.0.0 tree at `a9b0928`**
+> (final 2.0.0 runtime tree, T0–T17/H4; the workspace version is
 > `2.0.0`). The published stable
 > release remains **1.9.5**,
 > and the pinned examples below intentionally target it. The `v2.0.0` tag and
 > publication (H10) are pending; prerelease/2.0 builds are not stable artifacts.
-> The CI/fuzz/review/upgrade/bench gates are pending T15 on the final post-T17
-> SHA, and the fresh final H2 soak also starts on that SHA; the
+> The CI/fuzz/upgrade/bench gates are pending T15 on the final post-T17
+> SHA (the H4 security review update was delivered at `a9b0928` with no open
+> Critical/Important), and the fresh final H2 soak also starts on that SHA; the
 > claim matrix labels historical evidence separately. The only deferred scope is
 > maintained external parental/service data, per the
 > [2.0 claim matrix](2.0-claim-matrix.md).

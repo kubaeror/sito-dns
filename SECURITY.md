@@ -11,7 +11,7 @@ We release security patches and vulnerability fixes for the **current minor rele
 | Release Line | Supported Status | Notes |
 |---|---|---|
 | `1.9.x` (1.9.5 stable) | :white_check_mark: Supported | Published stable release; security fixes and critical backports |
-| `2.0.0` (release candidate, tag pending) | :construction: Release candidate | The current tree is `9d78f47`; the workspace version is `2.0.0` and the `v2.0.0` tag/release workflow (H10) is pending. The historical Phase 3 review at `39ba6da` is recorded, but the H4 security review update and the H1/E2E/bench gates are **pending T15 on the final post-T17 SHA**, and the fresh final H2 soak also starts on that SHA. Not a published stable artifact until that tag/release workflow completes. Security reports are triaged against this line. |
+| `2.0.0` (release candidate, tag pending) | :construction: Release candidate | The current tree is `a9b0928`; the workspace version is `2.0.0` and the `v2.0.0` tag/release workflow (H10) is pending. The historical Phase 3 review at `39ba6da` is recorded, and the H4 security review update was delivered at `a9b0928` with no open Critical/Important; the H1/E2E/bench gates are **pending T15 on the final post-T17 SHA**, and the fresh final H2 soak also starts on that SHA. Not a published stable artifact until that tag/release workflow completes. Security reports are triaged against this line. |
 | Prior minor release (`1.8.x`) | :white_check_mark: Supported | Critical security fixes only |
 | Older releases | :x: Unsupported | Upgrade recommended |
 
