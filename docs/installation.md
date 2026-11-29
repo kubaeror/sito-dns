@@ -8,8 +8,8 @@ This guide covers deploying **sito** on Linux hosts using the automated one-line
 > release remains **1.9.5**,
 > and the pinned examples below intentionally target it. The `v2.0.0` tag and
 > publication (H10) are pending; prerelease/2.0 builds are not stable artifacts.
-> The current-tree CI/fuzz/review/upgrade/bench gates are pending T15, and the
-> fresh final H2 soak starts on the final post-T17 code SHA; the
+> The CI/fuzz/review/upgrade/bench gates are pending T15 on the final post-T17
+> SHA, and the fresh final H2 soak also starts on that SHA; the
 > claim matrix labels historical evidence separately. The only deferred scope is
 > maintained external parental/service data, per the
 > [2.0 claim matrix](2.0-claim-matrix.md).

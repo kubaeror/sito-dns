@@ -144,7 +144,8 @@ all-features/all-targets
 **2,469 passed / 0 failed / 5 ignored**), `cargo test --workspace --locked`
 (**2,229 passed / 0 failed / 5 ignored**), `cargo deny check`, catalog check,
 and the docs/config/migration/test-matrix/fuzz/bench checks. That evidence is
-historical and not valid for `9d78f47`; T15 re-runs the gate there. This review
+historical and not valid for the final tree; T15 re-runs the gate on the final
+post-T17 SHA. This review
 did not rerun the full workspace suite; it reran the focused checks below on
 `39ba6da`.
 
@@ -178,7 +179,7 @@ window. The H3 DNAME
 acceptance, H6 version bump, H7/H8 upgrade E2E, installer and archived-installer
 E2E, local Gate 11 root lane and the thresholded benchmark gate (run 45998874503
 on `119e98b`, attempt 1) were green on the pre-deferred tree and are re-run by
-T15 on `9d78f47`.
+T15 on the final post-T17 SHA.
 
 ---
 
@@ -275,7 +276,7 @@ T15 on `9d78f47`.
   the default is 10%, with one retry). The checker fails closed on an
   environment mismatch. The historical 2.0.0 release comparison passed on
   `119e98b` (run 45998874503, 34 benchmarks, attempt 1); T15 runs the
-  current-tree comparison.
+  final-tree comparison on the final post-T17 SHA.
 * The H1 24-hour fuzz campaign (five targets × five shards × 17,280 s) was green
   historically at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash
   artifacts). The 2026-11-28 H2 attempt on `9d78f47` was interrupted by a host

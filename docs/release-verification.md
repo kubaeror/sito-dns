@@ -10,30 +10,28 @@ commands and expected output. Releases are triggered by pushing a `v*` tag;
 
 ## Current 2.0.0 tree evidence status (`9d78f47`)
 
-The runtime/evidence SHA for this release is `9d78f47` (integration HEAD after
+The current feature tree is `9d78f47` (integration HEAD after
 T0–T13/T16/T11; code freeze for the new feature set). The final tag candidate
-adds a docs-only commit. **Rerun-dependent gates below are pending T15** (the
-fresh H2 soak starts on the final post-T17 code SHA): T15 runs and records
-them. Evidence recorded at
-`39ba6da`/`a8ac3a3`/`ec66274` is **historical** for the pre-deferred tree and is
-retained only as background. H3 (acceptance) and H6 (static version truth) are
+includes T17. Gate evidence below is **pending T15 on the final post-T17 SHA**;
+the historical evidence at `39ba6da`/`a8ac3a3`/`ec66274` is retained only as
+background. H3 (acceptance) and H6 (static version truth) are
 acceptance/status rows, and B6 is pre-HA-only delivered evidence, so they are not
 rerun gates.
 
-| Evidence | Status on `9d78f47` | Record |
+| Evidence | Status (final gate target) | Record |
 |---|---|---|
-| CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** | must be re-run on `9d78f47`; the historical pre-deferred gate at `ec66274` is not evidence for this tree |
-| H1 24-hour fuzz | **PENDING — T15** | must be re-run on `9d78f47`; historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), see below) |
+| CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — T15** | must be re-run on the final post-T17 SHA; the historical pre-deferred gate at `ec66274` is not evidence for this tree |
+| H1 24-hour fuzz | **PENDING — T15** | must be re-run on the final post-T17 SHA; historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), see below) |
 | H2 live soak | **PENDING — T15** | the 2026-11-28 `9d78f47` attempt was interrupted by a host shutdown after ~8 minutes and is not a continuous soak; a fresh final soak starts on the final post-T17 code SHA, with T15 recording the exact start/window |
-| H4 security review update | **PENDING — T15** | historical review at `39ba6da` (docs `6ebabbc`); an update against `9d78f47` is required |
-| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **PENDING — T15** | must be re-run on `9d78f47`; historical results are in the sections below |
-| Thresholded benchmark | **PENDING — T15** | one comparison on `9d78f47`; historical run on `119e98b` |
+| H4 security review update | **PENDING — T15** | historical review at `39ba6da` (docs `6ebabbc`); an update against the final post-T17 SHA is required |
+| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **PENDING — T15** | must be re-run on the final post-T17 SHA; historical results are in the sections below |
+| Thresholded benchmark | **PENDING — T15** | one comparison on the final post-T17 SHA; historical run on `119e98b` |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** | P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 or a hickory upgrade |
 | B6 1M-row/90-day capacity (R-19) | **DELIVERED at `84eb87a`** | 4 gated tests passed on the integrated tree before the HA-only T10b/T11 merges; exact samples in [Capacity evidence](#capacity-evidence-b6) |
-| H6 version bump | **GREEN — `2.0.0`** | workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); the OpenAPI snapshot test is re-run as part of CI on the current SHA |
+| H6 version bump | **GREEN — `2.0.0`** | workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); the OpenAPI snapshot test is re-run as part of CI on the final post-T17 SHA |
 | H10 tagged release workflow | **PENDING — not run** | no `v2.0.0` tag has been pushed; the tagged `release.yml` run has not happened |
 | E4 per-architecture image scan | **Implemented; tag-time run pending** | workflow and policy test are in the tree; the real scan runs in the tagged `docker-build-push` job (H10) |
-| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** | `ha-ownership.yml` and its fail-closed policy test are in the tree; the final local/hosted run on `9d78f47` is T15/H10 |
+| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** | `ha-ownership.yml` and its fail-closed policy test are in the tree; the final local/hosted run on the final post-T17 SHA is T15/H10 |
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** | produced only by the tagged `docker-build-push` job (H10); no 2.0 image is published |
 | `latest` pointer | **UNCHANGED — `v1.9.5`** | no `v2.0.0` tag exists and `latest` is still `v1.9.5`; only the final tag may move it |
 
@@ -139,15 +137,16 @@ release evidence rather than redefining their internals.
 
 **Historical only.** The results in this table were recorded on
 `39ba6da`/`a8ac3a3`/`ec66274`, before T0–T13/T16/T11 changed the tree. They are
-not evidence for `9d78f47`; T15 re-runs gates 3–8, 11–13, 15 and 17 on the
-current SHA. Rows 1, 2, 9, 10 and 14 are tag-push checks produced only by the
+not evidence for the current feature tree; T15 re-runs gates 3–8, 11–13, 15
+and 17 on the final post-T17 SHA. Rows 1, 2, 9, 10 and 14 are tag-push checks
+produced only by the
 tagged run and remain pending with H10.
 
 | # | Gate | Recorded evidence (historical) |
 |---|------|-------------------|
 | 3 | All-features and default test suites | Historical frozen gate at `ec66274`: all-features 65 suites **2,469 passed / 0 failed / 5 ignored**, default **2,229 / 0 / 5**, no-HA `sito-api` **371 passed**. Runtime code `39ba6da`; version bump `a8ac3a3`; later `119e98b` is benchmark policy only. |
 | 4 | Dependency policy | Historical `cargo deny check` clean: `advisories ok, bans ok, licenses ok, sources ok`, with only the expected `advisory-not-detected` warning for the two reviewed suppressions. |
-| 5 | Docs truth | Historical: link, config-reference, migration, test-matrix and catalog checks plus their self-tests passed on that tree; re-run on `9d78f47`. |
+| 5 | Docs truth | Historical: link, config-reference, migration, test-matrix and catalog checks plus their self-tests passed on that tree; re-run on the final post-T17 SHA. |
 | 6 | Installer E2E | `bash contrib/tests/test-installer.sh` PASS (`installer E2E OK`). |
 | 7 | 1.9.5 → 2.0 migration and rollback | `scripts/test-migration-1.9.5.sh` PASS; transcript reported `sito 2.0.0` and `/api/v2/status version=2.0.0`. The rc.2 → 2.0.0 → rc.2 Docker run also passed. |
 | 7b | Archived installer E2E | Real archived 1.9.5 installer run PASS, ending `PASS: real archived 1.9.5 installer upgrade, migration and rollback`. |
@@ -155,7 +154,7 @@ tagged run and remain pending with H10.
 | 11 | Root-gated HA ownership (local) | `sudo bash scripts/test-ha-ownership-root.sh` PASS with exactly `running 1 test` / `test result: ok. 1 passed` for `test_m8_root_owned_key_chown_activates_ha`. The GitHub-hosted E5 lane is still pending. |
 | 12 | 24-hour fuzz | [Run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501) on `39ba6da`: 25/25 fuzz jobs success, 17,281 s per shard, zero crash artifacts. |
 | 13 | Thresholded benchmark | [Run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503) on `119e98b`: 34 benchmarks, 50% tolerance, `+100%` noise for one contended benchmark, attempt 1 passed `all benchmarks are within tolerance`; baseline run 45992573047. |
-| 15 | Security review | Historical H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. The current-tree update is pending T15. |
+| 15 | Security review | Historical H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. The update on the final post-T17 SHA is pending T15. |
 | 16 | `latest` still on 1.9.5 | No `v2.0.0` tag exists and `latest` remains `v1.9.5`. The final digest/latest-release comparison is still required immediately before tagging. |
 | 17 | Catalog release-bound integrity | `python3 scripts/generate-catalog.py --check` passes; catalog-focused tests and the CI catalog check are green. |
 
@@ -424,8 +423,8 @@ ignored, as documented in the workflow.
 
 ## Upgrade, installer and Docker E2E
 
-Four real upgrade paths must be green on the current candidate tree
-(`9d78f47`; the final docs commit changes no runtime code). The installer
+Four real upgrade paths must be green on the final post-T17 code SHA
+(T15 records it; the final docs tag adds no runtime code). The installer
 and migration scripts are owned by E1/E2; this checklist records their
 evidence.
 
@@ -518,8 +517,8 @@ A failed or missing transcript blocks the release. Record the command, commit
 SHA, date and transcript path for all four runs.
 
 **Historical recorded results (pre-deferred tree, 2026-11-27/28).** All four
-lanes were green on that earlier candidate; they must be re-run on `9d78f47`
-for the release (T15):
+lanes were green on that earlier candidate; they must be re-run on the final
+post-T17 SHA for the release (T15):
 
 - Installer E2E: `bash contrib/tests/test-installer.sh` → `installer E2E OK`.
 - H7 binary migration and rollback: `scripts/test-migration-1.9.5.sh` → PASS;
@@ -666,7 +665,7 @@ targets, corpus, dictionaries and exact local commands.
 
 ### Recorded H1 result (2026-11-27 historical)
 
-**Historical only — not evidence for `9d78f47`.** H1 ran on the pre-deferred
+**Historical only — not evidence for the final tree.** H1 ran on the pre-deferred
 `feat/2.0.0` head `39ba6da` as
 [run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501):
 **25/25 fuzz jobs succeeded**, each shard reported
@@ -788,8 +787,8 @@ baseline was generated by GitHub-hosted [run
 45992573047](https://github.com/kubaeror/sito-dns/actions/runs/45992573047).
 The benchmark policy is fixed by `7cb9775` (retry-once), `ec66274` (noise
 allowance and refreshed baseline) and `119e98b` (runner-variance tolerance);
-those commits do not change runtime code. T15 must run one comparison on
-`9d78f47`.
+those commits do not change runtime code. T15 must run one comparison on the
+final post-T17 SHA.
 
 ## Docs and migration evidence
 
@@ -819,7 +818,8 @@ output with the release checklist, alongside the fuzz and benchmark evidence.
 The final tag requires a security review of the final tree. The historical H4
 review at `39ba6da` is recorded in
 [`docs/phase3-security-review.md`](phase3-security-review.md); it is not a
-sign-off on `9d78f47`. T15 updates it for the current tree. Before tagging:
+sign-off on the current feature tree. T15 updates it on the final post-T17 SHA.
+Before tagging:
 
 ```bash
 python3 scripts/check_test_matrix.py
