@@ -124,8 +124,8 @@ after the original 2.0.0 sign-off. Plan A fixed the findings without changing
 - **S2 watcher gates:** the file watcher rejects restart-only, fenced and
   slave-shared edits instead of applying them.
 - **S3 apply-lock scope:** config read, apply, publish and rollback share one
-  lock; reload preserves restart-only fields and validates the parsed document
-  first.
+  lock; reload validates the parsed document first and is fail-closed when a
+  restart-only field changed.
 - **S4 cache maintenance:** a resize racing a flush/invalidation can no longer
   resurrect removed entries.
 - **S5 unwatermarked HA apply:** a failed watermark write rolls the push back
@@ -136,12 +136,14 @@ after the original 2.0.0 sign-off. Plan A fixed the findings without changing
   `config_divergence` and returns `urn:sito:config:diverged` instead of claiming
   the previous configuration is active; the idempotent generation-conflict
   `409` is terminal for that key and tells the client to use a new key.
-- **Reload HA truth:** `POST /api/v2/config/reload` keeps its 200 +
-  `restart_required` contract for restart-only fields. On a node with an active
-  HA coordinator the response reports `ha_publish.status = "not_published"`
-  (the runtime has not activated those values, so the document is deliberately
-  not published); a node with no active coordinator omits `ha_publish`
-  entirely instead of claiming a publish it could not make.
+- **Reload fail-closed (R-24):** `POST /api/v2/config/reload` keeps its 200 +
+  `restart_required` contract, but a document that changes any restart-only
+  field applies nothing live. The hot fields in the same document are not
+  applied either, so the master cannot enforce a policy it cannot publish. On a
+  node with an active HA coordinator the response reports
+  `ha_publish.status = "not_published"`; a node with no active coordinator omits
+  `ha_publish` entirely. A hot-only document keeps the normal apply/publish
+  path.
 - **Mechanical:** the function-size gate now measures `[u8; 32]` signatures;
   subscription-client failures are surfaced; test crypto helpers are
   feature-gated; runtime panic paths were replaced with fail-closed errors;

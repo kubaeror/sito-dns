@@ -54,7 +54,8 @@ pub async fn system_reload_handler(
     // failure, D8 HA semantics, oversized-bundle handling), but it is not
     // identical to the REST reload: both reject restart-only, fenced and
     // slave-shared documents with 409 here, while `POST /api/v2/config/reload`
-    // preserves restart-only fields and returns 200 with `restart_required`.
+    // returns 200 with `restart_required` and applies nothing live when a
+    // restart-only field changed.
     match apply_config_document_event(&ctx, &toml_str, FilterApply::Sync, hooks.as_dyn()).await {
         ConfigFileApplyOutcome::SelfWriteIgnored | ConfigFileApplyOutcome::Applied(_) => {
             Redirect::to("/system").into_response()

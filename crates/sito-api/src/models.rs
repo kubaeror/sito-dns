@@ -471,6 +471,8 @@ pub struct GenericMessageResponse {
 pub struct ConfigUpdateResponse {
     pub message: String,
     /// Settings that changed but only take effect after a process restart.
+    /// For `POST /api/v2/config/reload`, a non-empty list means no live
+    /// changes were applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restart_required: Vec<String>,
     /// HA publication result when this node is a cluster master. Omitted for
@@ -487,11 +489,11 @@ pub struct HaPublishStatus {
     /// delivery proof; delivery is confirmed by the slave ACK.
     ///
     /// `not_published` is returned by `POST /api/v2/config/reload` when the
-    /// document changed restart-only fields: the live runtime keeps the
-    /// previous values until a restart and the document is deliberately not
-    /// published to HA slaves. The whole `ha_publish` object is omitted when
-    /// the node has no active HA coordinator, so `not_published` never claims
-    /// an HA publish that could not happen.
+    /// document changed restart-only fields: the reload is fail-closed, so no
+    /// live value is applied and the document is deliberately not published to
+    /// HA slaves until the process restarts. The whole `ha_publish` object is
+    /// omitted when the node has no active HA coordinator, so `not_published`
+    /// never claims an HA publish that could not happen.
     pub status: String,
     /// Human-readable failure reason. Never contains secret material.
     #[serde(default, skip_serializing_if = "Option::is_none")]

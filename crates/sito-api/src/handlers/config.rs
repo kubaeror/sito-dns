@@ -19,8 +19,7 @@ use crate::auth::rbac::RequireAdmin;
 use crate::config_apply::{
     ApplyHooks, apply_and_persist_config, apply_and_persist_config_locked_for_request,
     apply_full_config_locked, ensure_no_restart_required, ensure_slave_shared_config_unchanged,
-    filter_apply_for, preserve_restart_only, restart_required_field_names, restart_required_fields,
-    validate_full_config,
+    filter_apply_for, restart_required_field_names, restart_required_fields, validate_full_config,
 };
 use crate::error::ProblemDetails;
 use crate::models::{
@@ -933,16 +932,16 @@ token = "ha-token"
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
-    /// The reload contract is 200 + `restart_required`: the file is
-    /// authoritative, hot fields apply, and restart-only values keep their
-    /// previous runtime values until the process restarts. They are not
-    /// HA-published because this node has not activated them.
+    /// R-24: a restart-only reload is fail-closed. The file remains
+    /// authoritative, but no live value changes and nothing is published until
+    /// the process restarts; the response is still 200 with
+    /// `restart_required`.
     ///
     /// The HA lane changes `server.role` as well; a no-HA binary cannot load a
     /// `role = "slave"` file at all, so that lane changes
     /// `server.instance_name` instead (still restart-only).
     #[tokio::test]
-    async fn test_reload_preserves_restart_only_fields_in_live_config() {
+    async fn test_reload_restart_only_applies_nothing_and_skips_publish() {
         let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_restart_only");
         #[allow(unused_mut)]
         let mut ctx = crate::test_support::mock_context(&temp_dir).await;
@@ -950,6 +949,8 @@ token = "ha-token"
         previous.server.role = "master".to_string();
         previous.server.data_dir = std::path::PathBuf::from("/var/lib/sito-previous");
         ctx.set_config(previous.clone());
+        let applies = ctx.runtime.apply_count();
+        let generation = ctx.runtime.generation();
 
         let mut from_file = previous.clone();
         #[cfg(feature = "ha")]
@@ -958,7 +959,7 @@ token = "ha-token"
         }
         #[cfg(not(feature = "ha"))]
         {
-            from_file.server.instance_name = "reload-preserved".to_string();
+            from_file.server.instance_name = "reload-restart-only".to_string();
         }
         from_file.server.data_dir = std::path::PathBuf::from("/srv/sito-next");
         let document = toml::to_string_pretty(&from_file).unwrap();
@@ -990,25 +991,35 @@ token = "ha-token"
         #[cfg(not(feature = "ha"))]
         expected_restart.insert(0, "server.instance_name".to_string());
         assert_eq!(response.restart_required, expected_restart);
-        let live = ctx.config.load();
-        #[cfg(feature = "ha")]
-        assert_eq!(
-            live.server.role, "master",
-            "server.role must not take effect before a restart"
+        assert!(
+            response.message.contains("Restart-only"),
+            "the message must say restart-only fields changed: {}",
+            response.message
         );
-        #[cfg(not(feature = "ha"))]
-        assert_eq!(
-            live.server.instance_name, previous.server.instance_name,
-            "server.instance_name must not take effect before a restart"
-        );
-        assert_eq!(
-            live.server.data_dir, previous.server.data_dir,
-            "server.data_dir must not take effect before a restart"
+        assert!(
+            response.message.contains("no live changes were applied"),
+            "the message must say nothing was applied: {}",
+            response.message
         );
         assert_eq!(
-            ctx.runtime.snapshot().config.server.data_dir,
-            previous.server.data_dir,
-            "the published runtime generation must not carry the new data_dir"
+            **ctx.config.load(),
+            previous,
+            "a restart-only reload must not apply any live value"
+        );
+        assert_eq!(
+            *ctx.runtime.snapshot().config,
+            previous,
+            "the published runtime generation must keep the previous document"
+        );
+        assert_eq!(
+            ctx.runtime.apply_count(),
+            applies,
+            "a restart-only reload must not run a live apply"
+        );
+        assert_eq!(
+            ctx.runtime.generation(),
+            generation,
+            "a restart-only reload must not advance the runtime generation"
         );
         assert_eq!(
             tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
@@ -1025,8 +1036,9 @@ token = "ha-token"
                 publish
                     .error
                     .as_deref()
-                    .is_some_and(|error| error.contains("server.data_dir")),
-                "the report must name the unpublishable fields: {publish:?}"
+                    .is_some_and(|error| error.contains("server.data_dir")
+                        && error.contains("no live changes were applied")),
+                "the report must name the unpublishable fields and say nothing was applied: {publish:?}"
             );
             assert_eq!(
                 ctx.master_coordinator
@@ -1041,6 +1053,100 @@ token = "ha-token"
         assert!(
             response.ha_publish.is_none(),
             "a restart-only reload without an active coordinator must omit ha_publish"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-24: a document that changes both a hot and a restart-only field is
+    /// all-or-nothing. Applying the hot field live would enforce on the master
+    /// a policy the restart-only field prevents it from publishing, so slaves
+    /// would keep the old policy while the master serves the new one.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_reload_mixed_restart_and_hot_changes_apply_nothing_and_skip_publish() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_mixed");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "reload-mixed-test".to_string(),
+            0,
+            std::sync::Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        let previous = (**ctx.config.load()).clone();
+        let applies = ctx.runtime.apply_count();
+        let generation = ctx.runtime.generation();
+
+        let mut from_file = previous.clone();
+        from_file.upstream.servers = vec!["9.9.9.9".to_string()];
+        from_file.server.data_dir = std::path::PathBuf::from("/srv/sito-mixed");
+        let document = toml::to_string_pretty(&from_file).unwrap();
+        tokio::fs::write(&ctx.config_path, &document).await.unwrap();
+
+        let Json(response) = reload_config(
+            admin(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+        )
+        .await
+        .expect("a mixed restart-only reload must return 200");
+
+        assert_eq!(
+            response.restart_required,
+            vec!["server.data_dir".to_string()]
+        );
+        assert_eq!(
+            ctx.config.load().upstream.servers,
+            previous.upstream.servers,
+            "the hot upstream change must not be applied beside a restart-only change"
+        );
+        assert_eq!(
+            *ctx.runtime.snapshot().config,
+            previous,
+            "the live runtime must keep the whole previous document"
+        );
+        assert_eq!(
+            ctx.runtime.apply_count(),
+            applies,
+            "a mixed reload must not run a live apply"
+        );
+        assert_eq!(
+            ctx.runtime.generation(),
+            generation,
+            "a mixed reload must not advance the runtime generation"
+        );
+        assert!(
+            response.message.contains("Restart-only")
+                && response.message.contains("no live changes were applied"),
+            "the message must be truthful: {}",
+            response.message
+        );
+        let publish = response
+            .ha_publish
+            .expect("an active coordinator must explain the skipped publish");
+        assert_eq!(publish.status, "not_published");
+        assert!(
+            publish
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("server.data_dir")
+                    && error.contains("no live changes were applied")),
+            "the report must name the fields and say nothing was applied: {publish:?}"
+        );
+        assert_eq!(
+            ctx.master_coordinator
+                .as_ref()
+                .expect("coordinator")
+                .get_current_version(),
+            0,
+            "a mixed reload must not advance the HA bundle version"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            document,
+            "the file remains authoritative"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1082,6 +1188,16 @@ token = "ha-token"
                 .contains(&"server.role".to_string())
         );
         assert!(
+            response.message.contains("no live changes were applied"),
+            "the message must say nothing was applied: {}",
+            response.message
+        );
+        assert_eq!(
+            **ctx.config.load(),
+            previous,
+            "without an active coordinator the live config still must not change"
+        );
+        assert!(
             response.ha_publish.is_none(),
             "without an active coordinator there is no HA publish to report"
         );
@@ -1096,6 +1212,7 @@ token = "ha-token"
         #[allow(unused_mut)]
         let mut ctx = crate::test_support::mock_context(&temp_dir).await;
         let previous = (**ctx.config.load()).clone();
+        let applies = ctx.runtime.apply_count();
 
         let mut from_file = previous.clone();
         from_file.upstream.servers = vec!["9.9.9.9".to_string()];
@@ -1126,6 +1243,15 @@ token = "ha-token"
             response.restart_required.is_empty(),
             "a hot change must not require a restart: {:?}",
             response.restart_required
+        );
+        assert_eq!(
+            response.message, "Configuration reloaded from disk and applied",
+            "a hot reload must report that it applied the document"
+        );
+        assert_eq!(
+            ctx.runtime.apply_count(),
+            applies + 1,
+            "a hot reload must run exactly one live apply"
         );
         assert_eq!(
             ctx.config.load().upstream.servers,
@@ -1772,23 +1898,27 @@ laptop = "node-secret"
 }
 
 /// Reload configuration from disk without server restart.
-// The file is authoritative. Hot fields (DNS, upstream, filtering, clients,
-// rewrites, logging and the hot `[auth]`/`[web]` settings) are applied to the
-// live runtime. Restart-only fields — the set returned by
-// `GET /api/v2/config/restart-required` — are preserved from the previous
-// runtime until the process restarts; the response is `200` with
-// `restart_required` naming them.
+// The file is authoritative, but a reload is all-or-nothing with respect to the
+// restart-only matrix. If the document changes any restart-only field (the set
+// returned by `GET /api/v2/config/restart-required`), nothing is applied live
+// and nothing is published: the response is `200` with `restart_required`
+// naming the changed fields and a message that the file takes effect only after
+// a restart.
 //
-// When any restart-only field changed, the document is deliberately not
-// HA-published: the runtime has not activated those values, so publishing its
-// snapshot would contradict the authoritative file. On a node with an active
-// HA coordinator the response carries a `not_published` HA report; a node
-// without one omits `ha_publish` entirely. A hot-only reload keeps the normal
-// publish/oversized-rollback path.
+// Applying the hot fields in that case would leave the live runtime and the HA
+// bundle behind the authoritative file: this node would enforce a policy it
+// cannot publish (R-24). The previous implementation preserved the restart-only
+// values and applied the other fields, which let a mixed document diverge from
+// its slaves while HA stayed green.
+//
+// A document with no restart-only changes keeps the normal hot path: the parsed
+// document is applied and the resulting bundle is published. On a node with an
+// active HA coordinator, an oversized bundle rolls the live apply back and
+// returns 400.
 //
 // The whole document is deep-validated first, including restart-only fields,
-// so an invalid file is rejected with 400 even though its restart-only values
-// are not applied live.
+// so an invalid file is rejected with 400 instead of failing at the next
+// process restart.
 //
 // The apply lock is held from the file read through the apply, the HA publish
 // and any oversized-bundle rollback, so a concurrent writer cannot read a
@@ -1805,7 +1935,7 @@ laptop = "node-secret"
     post,
     path = "/api/v2/config/reload",
     responses(
-        (status = 200, description = "Configuration reloaded", body = ConfigUpdateResponse),
+        (status = 200, description = "Configuration reloaded and applied, or restart-only fields changed and nothing was applied", body = ConfigUpdateResponse),
         (status = 400, description = "Invalid configuration on disk", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Forbidden", body = ProblemDetails),
@@ -1829,94 +1959,101 @@ pub async fn reload_config(
     let parsed = Config::from_toml_str(&raw)
         .map_err(|e| ProblemDetails::bad_request(format!("Invalid configuration on disk: {e}")))?;
     // Validate the whole authoritative document with the same shared validator
-    // as every other write path. The runtime apply below validates only the
-    // preserved candidate, so without this check an invalid restart-only value
-    // could return 200 and fail only at the next process restart.
+    // as every other write path, including restart-only fields. An invalid
+    // restart-only value must be a 400 now, not a failure at the next restart.
     validate_full_config(&parsed)?;
 
-    // Same deep validation and apply routine as every other write path, but
-    // only the hot portion of the document may enter the live runtime. The
-    // file is authoritative; restart-only values keep their previous runtime
-    // values until a process restart and are not published to slaves.
     let previous = (**ctx.config.load()).clone();
     let restart_required = restart_required_fields(&previous, &parsed);
-    let runtime_candidate = preserve_restart_only(&previous, &parsed);
-    let filter_apply = filter_apply_for(&previous, &runtime_candidate);
-    let mut report =
-        apply_full_config_locked(&ctx, &runtime_candidate, filter_apply, hooks.as_dyn()).await?;
-    report.restart_required = restart_required.clone();
 
-    if restart_required.is_empty() {
-        let (publish_result, retry_delay) = ctx.publish_bundle_with_retry().await;
-        match publish_result {
-            Ok(sito_ha_types::PublishOutcome::TooLarge { bytes, limit }) => {
-                // The document is already on disk; refuse to serve an
-                // unreplicable configuration and roll the live apply back.
-                if let Err(e) =
-                    apply_full_config_locked(&ctx, &previous, filter_apply, hooks.as_dyn()).await
-                {
-                    // The rejected document stays on disk. If the live
-                    // rollback also fails, returning a plain 400 would claim
-                    // the previous configuration is active while the runtime
-                    // may still serve the unreplicable candidate.
-                    let detail = format!(
-                        "the oversized HA bundle was rejected (above the {limit}-byte replication limit) and the operator's document was left on disk, but the in-memory rollback to the previous configuration failed ({}). The live runtime may still be the rejected candidate. Re-read the configuration and restart the service once they agree",
-                        e.detail
-                    );
-                    tracing::error!(
-                        error = %e.detail,
-                        bytes,
-                        limit,
-                        "Failed to roll back an oversized HA reload; live and on-disk state may diverge"
-                    );
-                    ctx.readiness
-                        .set_listeners_unavailable("config_divergence", detail.clone());
-                    return Err(ProblemDetails::config_diverged(detail));
-                }
-                if let Err(e) = ctx.publish_bundle().await {
-                    // Expected while the rejected document remains on disk: the
-                    // B2 bundle-equality guard refuses a document that differs
-                    // from the restored live config. Keep the rollback fail-closed;
-                    // do not relax that guard to make this republish succeed.
-                    tracing::warn!(
-                        error = %e,
-                        "Restored the previous configuration after an oversized HA reload, but the rejected document on disk differs from it; the post-rollback republish is refused by the bundle-equality guard"
-                    );
-                }
-                return Err(ProblemDetails::bad_request(format!(
-                    "The configuration produces a {bytes}-byte HA bundle, above the {limit}-byte WebSocket replication limit; the previous configuration remains active"
-                )));
+    if !restart_required.is_empty() {
+        // R-24: fail closed for the whole document. Applying the hot fields
+        // beside a restart-only change would enforce values on this node that
+        // it cannot publish until the restart, so the master and its slaves
+        // would run different policies while HA still looked healthy. A node
+        // with no active HA coordinator has no publish to explain, so it omits
+        // `ha_publish` instead of claiming `not_published`.
+        let ha_publish = if ctx.active_master_coordinator().is_some() {
+            Some(
+                crate::config_apply::HaPublishReport::not_published_for_restart_required(
+                    &restart_required,
+                ),
+            )
+        } else {
+            None
+        };
+        return Ok(Json(ConfigUpdateResponse {
+            message: format!(
+                "Restart-only configuration fields changed ({}); no live changes were applied until the service is restarted to apply the file",
+                restart_required.join(", ")
+            ),
+            restart_required,
+            ha_publish: ha_publish_status(ha_publish),
+        }));
+    }
+
+    let filter_apply = filter_apply_for(&previous, &parsed);
+    let mut report = apply_full_config_locked(&ctx, &parsed, filter_apply, hooks.as_dyn()).await?;
+    report.restart_required = restart_required;
+
+    let (publish_result, retry_delay) = ctx.publish_bundle_with_retry().await;
+    match publish_result {
+        Ok(sito_ha_types::PublishOutcome::TooLarge { bytes, limit }) => {
+            // The document is already on disk; refuse to serve an
+            // unreplicable configuration and roll the live apply back.
+            if let Err(e) =
+                apply_full_config_locked(&ctx, &previous, filter_apply, hooks.as_dyn()).await
+            {
+                // The rejected document stays on disk. If the live
+                // rollback also fails, returning a plain 400 would claim
+                // the previous configuration is active while the runtime
+                // may still serve the unreplicable candidate.
+                let detail = format!(
+                    "the oversized HA bundle was rejected (above the {limit}-byte replication limit) and the operator's document was left on disk, but the in-memory rollback to the previous configuration failed ({}). The live runtime may still be the rejected candidate. Re-read the configuration and restart the service once they agree",
+                    e.detail
+                );
+                tracing::error!(
+                    error = %e.detail,
+                    bytes,
+                    limit,
+                    "Failed to roll back an oversized HA reload; live and on-disk state may diverge"
+                );
+                ctx.readiness
+                    .set_listeners_unavailable("config_divergence", detail.clone());
+                return Err(ProblemDetails::config_diverged(detail));
             }
-            Ok(outcome) => {
-                if ctx.active_master_coordinator().is_some() {
-                    report.ha_publish =
-                        Some(crate::config_apply::HaPublishReport::from_outcome(outcome));
-                }
+            if let Err(e) = ctx.publish_bundle().await {
+                // Expected while the rejected document remains on disk: the
+                // B2 bundle-equality guard refuses a document that differs
+                // from the restored live config. Keep the rollback fail-closed;
+                // do not relax that guard to make this republish succeed.
+                tracing::warn!(
+                    error = %e,
+                    "Restored the previous configuration after an oversized HA reload, but the rejected document on disk differs from it; the post-rollback republish is refused by the bundle-equality guard"
+                );
             }
-            Err(e) => {
-                tracing::error!(error = %e, "HA publication failed after a config reload");
-                report.ha_publish = Some(crate::config_apply::HaPublishReport::failed_with_retry(
-                    e.to_string(),
-                    retry_delay,
-                ));
+            return Err(ProblemDetails::bad_request(format!(
+                "The configuration produces a {bytes}-byte HA bundle, above the {limit}-byte WebSocket replication limit; the previous configuration remains active"
+            )));
+        }
+        Ok(outcome) => {
+            if ctx.active_master_coordinator().is_some() {
+                report.ha_publish =
+                    Some(crate::config_apply::HaPublishReport::from_outcome(outcome));
             }
         }
-    } else if ctx.active_master_coordinator().is_some() {
-        // The runtime has not activated the restart-only values, so publishing
-        // its snapshot would contradict the authoritative file and ship a
-        // bundle this node cannot serve. Skip the publish and report it. A
-        // node with no active HA coordinator has no publish to explain, so the
-        // response omits `ha_publish` instead of claiming `not_published`.
-        report.ha_publish = Some(
-            crate::config_apply::HaPublishReport::not_published_for_restart_required(
-                &restart_required,
-            ),
-        );
+        Err(e) => {
+            tracing::error!(error = %e, "HA publication failed after a config reload");
+            report.ha_publish = Some(crate::config_apply::HaPublishReport::failed_with_retry(
+                e.to_string(),
+                retry_delay,
+            ));
+        }
     }
 
     Ok(Json(ConfigUpdateResponse {
         message: "Configuration reloaded from disk and applied".to_string(),
-        restart_required,
+        restart_required: report.restart_required,
         ha_publish: ha_publish_status(report.ha_publish),
     }))
 }

@@ -1454,8 +1454,11 @@ configuration that cannot be parsed or validated is rejected as a whole: the
 previous settings stay active and the error is logged. `PUT /api/v2/config`
 returns **409 Conflict** with `restart_required` and persists nothing when a
 restart-only field changes; `GET /api/v2/config/restart-required` previews the
-matrix. `POST /api/v2/config/reload` re-reads an operator-edited file, so it
-applies the hot settings and reports the restart-only fields that remain.
+matrix. `POST /api/v2/config/reload` re-reads an operator-edited file. If the
+document changes a restart-only field, the reload is fail-closed: it applies
+nothing live (hot fields in the same document are not applied either), returns
+`200` with `restart_required`, and the file takes effect only after the process
+restarts. A hot-only document applies and publishes normally.
 
 > [!NOTE]
 > The watcher compares the parsed file with the running configuration before

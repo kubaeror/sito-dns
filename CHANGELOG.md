@@ -15,11 +15,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   HA state-file validation between the coordinator and promotion loaders (B3);
   and use one atomic, `0600`, `O_NOFOLLOW` writer for HA state/certificate files
   (B4). Fix the partial-listener cleanup (S1), restart-only/fenced/slave-shared
-  file-watcher gates (S2), apply-lock scope and restart-only reload preservation
-  (S3), cache resize/flush resurrection (S4), unwatermarked HA apply rollback
-  (S5), persist-rollback divergence readiness (S6) and the terminal idempotent
-  generation-conflict `409` wording (S7). Replace runtime panic/`unreachable!`
-  paths with fail-closed errors and surface subscription-client build failures.
+  file-watcher gates (S2), apply-lock scope and fail-closed restart-only reload
+  (S3, R-24), cache resize/flush resurrection (S4), unwatermarked HA apply
+  rollback (S5), persist-rollback divergence readiness (S6) and the terminal
+  idempotent generation-conflict `409` wording (S7). Replace runtime
+  panic/`unreachable!` paths with fail-closed errors and surface
+  subscription-client build failures.
 - Function-size gate now measures signatures containing `[u8; 32]`; the
   `handle_master_message` state machine is a reviewed exception. Test-only
   crypto helpers are feature-gated instead of leaking into release graphs.

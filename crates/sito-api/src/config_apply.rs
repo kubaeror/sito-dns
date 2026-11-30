@@ -242,14 +242,15 @@ impl HaPublishReport {
     }
 
     /// Report for `/config/reload` when the document changes restart-only
-    /// fields: the live runtime keeps the previous values and the new document
-    /// is deliberately not published to HA slaves.
+    /// fields: the reload is fail-closed, so no live value was applied and the
+    /// new document is deliberately not published to HA slaves until the
+    /// process restarts.
     #[must_use]
     pub fn not_published_for_restart_required(restart_required: &[String]) -> Self {
         Self {
             status: "not_published".to_string(),
             error: Some(format!(
-                "restart_required: configuration changes restart-only fields ({}); the runtime keeps the previous values until a process restart and the document was not published to HA slaves",
+                "restart_required: restart-only configuration fields changed ({}); no live changes were applied and the document was not published to HA slaves until the service restarts to apply the file",
                 restart_required.join(", ")
             )),
             retry_at: None,
@@ -1460,94 +1461,6 @@ pub fn restart_required_fields(old: &Config, new: &Config) -> Vec<String> {
         &mut fields,
     );
     fields
-}
-
-/// Returns `candidate` with every restart-only field restored from `previous`.
-///
-/// `reload_config` applies only the hot part of an on-disk document to the live
-/// runtime: the file remains authoritative, while restart-only values stay at
-/// their previous runtime values until the process restarts. The set of fields
-/// is keyed off [`restart_required_fields`], so the two cannot drift.
-#[must_use]
-pub(crate) fn preserve_restart_only(previous: &Config, candidate: &Config) -> Config {
-    let restart_only = restart_required_fields(previous, candidate);
-    if restart_only.is_empty() {
-        // Nothing is restart-only, so keep the candidate exactly as parsed:
-        // leaving the raw sections untouched also keeps the live config
-        // byte-semantically equal to the authoritative file for the HA
-        // bundle-equality guard.
-        return candidate.clone();
-    }
-
-    let reported = |name: &str| restart_only.iter().any(|field| field == name);
-    let mut preserved = candidate.clone();
-
-    if restart_only
-        .iter()
-        .any(|field| field.starts_with("server."))
-    {
-        preserved.server.role.clone_from(&previous.server.role);
-        preserved
-            .server
-            .instance_name
-            .clone_from(&previous.server.instance_name);
-        preserved
-            .server
-            .data_dir
-            .clone_from(&previous.server.data_dir);
-        preserved
-            .server
-            .log_format
-            .clone_from(&previous.server.log_format);
-    }
-
-    // `[auth]` is restart-only except for the hot API rate limit. Rebuild the
-    // effective typed policy from the previous runtime and take only the hot
-    // limit from the candidate.
-    if reported("auth") {
-        let mut auth = previous.get_auth_config();
-        auth.api_rate_limit_per_minute = candidate.get_auth_config().api_rate_limit_per_minute;
-        preserved.auth = toml::Value::try_from(&auth)
-            .ok()
-            .or_else(|| previous.auth.clone());
-    }
-
-    // `[web]` listener settings and the legacy `acme_*` aliases are
-    // restart-only; the remaining web fields are hot. The legacy aliases also
-    // drive the "acme" matrix entry, so rebuild web for either name.
-    if reported("web") || reported("acme") {
-        let mut web = previous.get_web_config();
-        let hot = candidate.get_web_config();
-        web.trusted_proxies = hot.trusted_proxies;
-        web.metrics_auth = hot.metrics_auth;
-        web.public_url = hot.public_url;
-        web.tls_terminated_by_proxy = hot.tls_terminated_by_proxy;
-        web.idempotency_enabled = hot.idempotency_enabled;
-        web.idempotency_ttl_hours = hot.idempotency_ttl_hours;
-        web.idempotency_max_entries = hot.idempotency_max_entries;
-        preserved.web = toml::Value::try_from(&web)
-            .ok()
-            .or_else(|| previous.web.clone());
-    }
-
-    // TLS/ACME material is consumed by the startup acceptors. Restore both
-    // effective and raw aliases so `get_tls_config()`/`get_acme_config()` and
-    // the matrix agree exactly.
-    if reported("tls") {
-        preserved.tls.clone_from(&previous.tls);
-        preserved.dns.tls.clone_from(&previous.dns.tls);
-    }
-    if reported("acme") {
-        preserved.acme.clone_from(&previous.acme);
-    }
-    if reported("ha") {
-        preserved.ha.clone_from(&previous.ha);
-    }
-    if reported("integrations") {
-        preserved.integrations.clone_from(&previous.integrations);
-    }
-
-    preserved
 }
 
 /// The complete restart-only matrix (D11), in the order reported by
@@ -3883,133 +3796,6 @@ acme_enabled = false
                 "restart-only field '{name}' has no reachable mutation; the matrix is not truthful"
             );
         }
-    }
-
-    /// Reload parity: every restart-only name reported by the matrix is
-    /// restored by [`preserve_restart_only`], while hot siblings in the same
-    /// section keep the candidate values.
-    #[test]
-    fn test_preserve_restart_only_matrix_parity() {
-        let previous = Config::default();
-
-        for name in restart_required_field_names() {
-            let mut candidate = previous.clone();
-            match name {
-                "server.role" => candidate.server.role = "slave".to_string(),
-                "server.instance_name" => candidate.server.instance_name = "other".to_string(),
-                "server.data_dir" => {
-                    candidate.server.data_dir = std::path::PathBuf::from("/srv/other");
-                }
-                "server.log_format" => candidate.server.log_format = "pretty".to_string(),
-                "auth" => {
-                    candidate.auth =
-                        Some(toml::from_str::<toml::Value>("session_ttl_hours = 1").unwrap());
-                }
-                "web" => {
-                    candidate.web = Some(toml::from_str::<toml::Value>("port = 9090").unwrap());
-                }
-                "tls" => {
-                    candidate.dns.tls = Some(
-                        toml::from_str::<sito_core::config::TlsConfig>(
-                            "cert = \"/etc/sito/cert.pem\"\nkey = \"/etc/sito/key.pem\"",
-                        )
-                        .unwrap(),
-                    );
-                }
-                "acme" => {
-                    candidate.acme = Some(sito_core::config::AcmeConfig {
-                        enabled: true,
-                        domains: vec!["dns.example.com".to_string()],
-                        ..Default::default()
-                    });
-                }
-                "ha" => {
-                    candidate.ha =
-                        Some(toml::from_str::<toml::Value>("replication_port = 8954").unwrap());
-                }
-                "integrations" => {
-                    candidate.integrations =
-                        Some(toml::from_str::<toml::Value>("[lists]\nrefresh_hours = 12").unwrap());
-                }
-                other => panic!("unhandled restart-only field '{other}'"),
-            }
-
-            let reported = restart_required_fields(&previous, &candidate);
-            assert!(
-                reported.iter().any(|field| field == name),
-                "mutation for '{name}' reported {reported:?}"
-            );
-            let preserved = preserve_restart_only(&previous, &candidate);
-            let residual = restart_required_fields(&previous, &preserved);
-            assert!(
-                residual.is_empty(),
-                "'{name}' was not preserved; still restart-only: {residual:?}"
-            );
-        }
-
-        // Hot fields in a restart-only section follow the candidate while the
-        // restart-only siblings stay at the previous values.
-        let mut mixed = previous.clone();
-        mixed.auth = Some(
-            toml::from_str::<toml::Value>("session_ttl_hours = 1\napi_rate_limit_per_minute = 42")
-                .unwrap(),
-        );
-        mixed.web = Some(
-            toml::from_str::<toml::Value>(
-                "port = 9090\ntrusted_proxies = [\"10.0.0.1\"]\nmetrics_auth = false\nidempotency_ttl_hours = 48",
-            )
-            .unwrap(),
-        );
-        let preserved = preserve_restart_only(&previous, &mixed);
-        assert_eq!(
-            preserved.get_auth_config().session_ttl_hours,
-            previous.get_auth_config().session_ttl_hours,
-            "auth restart-only policy must be preserved"
-        );
-        assert_eq!(
-            preserved.get_auth_config().api_rate_limit_per_minute,
-            42,
-            "the hot API rate limit must follow the candidate"
-        );
-        assert_eq!(
-            preserved.get_web_config().port,
-            previous.get_web_config().port,
-            "web listener settings must be preserved"
-        );
-        assert_eq!(
-            preserved.get_web_config().trusted_proxies,
-            vec!["10.0.0.1".parse::<std::net::IpAddr>().unwrap()],
-            "hot web settings must follow the candidate"
-        );
-        assert!(
-            !preserved.get_web_config().metrics_auth,
-            "hot web metrics_auth must follow the candidate"
-        );
-        assert_eq!(preserved.get_web_config().idempotency_ttl_hours, 48);
-
-        // Legacy `[web] acme_*` aliases are restart-only through the "acme"
-        // matrix entry even though they live in the web section.
-        let mut legacy_acme = previous.clone();
-        legacy_acme.web = Some(
-            toml::from_str::<toml::Value>(
-                "acme_enabled = true\nacme_domains = [\"dns.example.com\"]",
-            )
-            .unwrap(),
-        );
-        let reported = restart_required_fields(&previous, &legacy_acme);
-        assert!(
-            reported.iter().any(|field| field == "acme"),
-            "legacy acme aliases must be reported: {reported:?}"
-        );
-        let preserved = preserve_restart_only(&previous, &legacy_acme);
-        assert!(
-            restart_required_fields(&previous, &preserved).is_empty(),
-            "legacy acme aliases must be preserved"
-        );
-        assert!(
-            preserved.get_acme_config().is_none_or(|acme| !acme.enabled),
-            "the previous acme configuration must be preserved"
-        );
     }
 
     /// WP-1.4 acceptance: the admin API, HA push and file watcher all execute
