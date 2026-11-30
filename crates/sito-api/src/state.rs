@@ -917,26 +917,20 @@ impl ServerContext {
         self.publish_bundle().await
     }
 
-    /// Schedules one bounded background retry loop with exponential backoff.
+    /// Spawns the bounded background retry loop for an already-claimed
+    /// coordinator retry guard.
     ///
-    /// The local configuration has already been persisted by the caller and
-    /// must not be rolled back because of an HA failure (D8). The coordinator
-    /// guard keeps a burst of failed API writes from spawning many loops.
-    ///
-    /// Returns the initial delay only when this call started a new loop;
-    /// `None` means an existing loop owns the schedule (or HA is not active).
+    /// Kept separate from [`Self::schedule_publish_retry`] so tests can observe
+    /// the spawned loop itself: every attempt goes through
+    /// [`Self::publish_bundle_serialized`], and the loop releases the
+    /// coordinator retry guard when it finishes.
     #[cfg(feature = "ha")]
-    fn schedule_publish_retry(&self) -> Option<std::time::Duration> {
-        if self.ha_write_gate.blocked().is_some() {
-            return None;
-        }
-        let coordinator = self.active_master_coordinator()?;
-        if !coordinator.begin_publish_retry() {
-            return None;
-        }
-        let initial_delay = std::time::Duration::from_secs(1);
+    fn spawn_publish_retry(
+        &self,
+        coordinator: MasterCoordinatorHandle,
+        initial_delay: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
         let retry_ctx = self.clone();
-        let retry_coordinator = coordinator.clone();
         tokio::spawn(async move {
             let mut delay = initial_delay;
             for attempt in 1..=5 {
@@ -960,8 +954,30 @@ impl ServerContext {
                     }
                 }
             }
-            retry_coordinator.end_publish_retry();
-        });
+            coordinator.end_publish_retry();
+        })
+    }
+
+    /// Schedules one bounded background retry loop with exponential backoff.
+    ///
+    /// The local configuration has already been persisted by the caller and
+    /// must not be rolled back because of an HA failure (D8). The coordinator
+    /// guard keeps a burst of failed API writes from spawning many loops.
+    ///
+    /// Returns the initial delay only when this call started a new loop;
+    /// `None` means an existing loop owns the schedule (or HA is not active).
+    #[cfg(feature = "ha")]
+    fn schedule_publish_retry(&self) -> Option<std::time::Duration> {
+        if self.ha_write_gate.blocked().is_some() {
+            return None;
+        }
+        let coordinator = self.active_master_coordinator()?;
+        if !coordinator.begin_publish_retry() {
+            return None;
+        }
+        let initial_delay = std::time::Duration::from_secs(1);
+        // Detached: the loop owns the retry guard and releases it on finish.
+        drop(self.spawn_publish_retry(coordinator, initial_delay));
         Some(initial_delay)
     }
 }
@@ -1169,6 +1185,90 @@ mod tests {
             coordinator.get_current_version(),
             1,
             "the retry must publish the coherent current generation once the lock is free"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-25 scheduler wiring: the spawned retry loop itself (not only the
+    /// serialization helper) must take the apply lock before its first publish.
+    /// Reverting the loop to a bare `publish_bundle()` advances the bundle
+    /// version while the test still holds the apply guard, so this test fails
+    /// even though the direct serialization test above would still pass.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_scheduled_publish_retry_waits_for_apply_lock() {
+        let temp_dir = crate::test_support::temp_dir("sito_ha_scheduled_retry_lock");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "scheduled-retry-apply-lock-test".to_string(),
+            0,
+            Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        let coordinator = ctx
+            .master_coordinator
+            .as_ref()
+            .expect("test coordinator")
+            .clone();
+
+        // The mock context opens SQLite pools, so pause only after it exists.
+        tokio::time::pause();
+        let apply_guard = ctx.lock_config_apply().await;
+        let initial_delay = ctx
+            .schedule_publish_retry()
+            .expect("an active coordinator must start a retry loop");
+        assert_eq!(initial_delay, Duration::from_secs(1));
+
+        // Run the spawned loop to its first sleep, fire that timer, then
+        // return to real time so the publish IO can make progress. The loop is
+        // now at its first publish attempt, parked on the held apply lock.
+        tokio::task::yield_now().await;
+        tokio::time::advance(initial_delay).await;
+        tokio::time::resume();
+
+        // Pre-fix the first attempt publishes immediately and advances the
+        // version; post-fix it cannot finish until the guard is released.
+        let published_while_blocked = tokio::time::timeout(Duration::from_millis(500), async {
+            while coordinator.get_current_version() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            published_while_blocked.is_err(),
+            "the scheduled retry must not publish while another writer holds the apply lock"
+        );
+        assert_eq!(
+            coordinator.get_current_version(),
+            0,
+            "no bundle may be published behind the held apply lock"
+        );
+        assert!(
+            !coordinator.begin_publish_retry(),
+            "the scheduled loop must still own the coordinator retry guard"
+        );
+
+        drop(apply_guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // Version 1 proves the publish ran; a successful begin proves
+                // the loop reached its `end_publish_retry()` after that publish.
+                if coordinator.get_current_version() == 1 && coordinator.begin_publish_retry() {
+                    coordinator.end_publish_retry();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the scheduled retry must publish and release its guard after the lock is free");
+        assert_eq!(
+            coordinator.get_current_version(),
+            1,
+            "the retry must publish exactly the coherent current generation"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
