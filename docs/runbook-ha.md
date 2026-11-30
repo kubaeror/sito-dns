@@ -104,7 +104,7 @@ HA is an optional Cargo feature, not a runtime toggle:
   release archives by default; set `SITO_INSTALL_LOCAL_BINARY=1` to install a
   locally built `target/release/sito` instead.
 - **Source builds** must add `ha`:
-  `cargo build --release --locked --features "embed-ui,ha,mimalloc"`.
+  `cargo build --release --locked -p sito --features "embed-ui,ha,mimalloc"`.
   A plain `cargo build -p sito` is a no-HA binary.
 - `sito-ha-types` is always compiled and owns the portable `[ha]` config,
   status and protocol types. `sito-ha` is the implementation behind the feature

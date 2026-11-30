@@ -213,7 +213,7 @@ follow the [2.0 migration guide](docs/2.0-migration.md) when moving to 2.0.
 
 ```bash
 # Build release binary with embedded Web UI, HA replication and mimalloc allocator
-cargo build --release --locked --features "embed-ui,ha,mimalloc"
+cargo build --release --locked -p sito --features "embed-ui,ha,mimalloc"
 
 # Verify configuration (if an existing config.toml is provided)
 ./target/release/sito check-config --config /etc/sito/config.toml

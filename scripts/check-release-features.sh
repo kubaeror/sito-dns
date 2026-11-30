@@ -13,6 +13,8 @@ ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RELEASE="${RELEASE_FILE:-${ROOT}/.github/workflows/release.yml}"
 DOCKERFILE="${DOCKERFILE:-${ROOT}/Dockerfile}"
 EXPECTED_FEATURES="embed-ui,ha,mimalloc"
+# The release matrix is a public promise: these exact targets ship archives.
+EXPECTED_TARGETS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf)
 
 failures=0
 fail() {
@@ -59,6 +61,19 @@ elif [ "${target_count}" -ne "${feature_count}" ]; then
     fail "release matrix has ${target_count} target(s) but ${feature_count} feature line(s)"
 else
     echo "ok - every release matrix target declares its features (${target_count})"
+fi
+
+# Pin the promised target names, not only the counts: deleting a target and
+# its feature line together keeps the count check green but drops a platform.
+mapfile -t release_targets < <(grep -E '^[[:space:]]*- target:' "${RELEASE}" | sed -E 's/^[[:space:]]*-[[:space:]]*target:[[:space:]]*([^[:space:]]+).*$/\1/')
+expected_targets="$(printf '%s\n' "${EXPECTED_TARGETS[@]}" | LC_ALL=C sort)"
+actual_targets="$(printf '%s\n' "${release_targets[@]}" | LC_ALL=C sort)"
+if [ "${actual_targets}" = "${expected_targets}" ]; then
+    echo "ok - release matrix builds exactly the promised targets (${EXPECTED_TARGETS[*]})"
+else
+    missing_targets="$(comm -23 <(printf '%s\n' "${expected_targets}") <(printf '%s\n' "${actual_targets}") | paste -sd, -)"
+    extra_targets="$(comm -13 <(printf '%s\n' "${expected_targets}") <(printf '%s\n' "${actual_targets}") | paste -sd, -)"
+    fail "release matrix targets drifted (missing: ${missing_targets:-none}; extra: ${extra_targets:-none})"
 fi
 
 index=0

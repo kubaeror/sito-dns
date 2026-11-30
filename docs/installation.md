@@ -161,7 +161,7 @@ The one-line installer and published container tags above install the **stable
 release is published (the workspace reports `2.0.0`):
 
 ```bash
-cargo build --release --locked --features "embed-ui,ha,mimalloc"
+cargo build --release --locked -p sito --features "embed-ui,ha,mimalloc"
 sudo install -m 0755 target/release/sito /usr/local/bin/sito
 ```
 
@@ -1047,7 +1047,7 @@ covered by `SHA256SUMS`.
 ### 6.4 Reproducibility
 
 Release binaries are built in GitHub Actions with `cargo build --release
---locked --features "embed-ui,ha,mimalloc"`, so the dependency graph is exactly
+--locked -p sito --features "embed-ui,ha,mimalloc"`, so the dependency graph is exactly
 the committed `Cargo.lock`,
 using the pinned Rust toolchain in `rust-toolchain.toml` and the release
 profile (`lto = "fat"`, `codegen-units = 1`, `strip = true`). Rebuilding the

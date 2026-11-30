@@ -10,7 +10,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CHECKER="${SCRIPT_DIR}/check-release-features.sh"
+CHECKER="${ROOT}/scripts/check-release-features.sh"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -103,6 +103,14 @@ if [ -x "${CHECKER}" ]; then
         "embed-ui,ha,mimalloc" "embed-ui,ha,mimalloc"
     expect_rejected "fixture: a matrix entry without a feature value is rejected" \
         env RELEASE_FILE="${TMP_DIR}/short/release.yml" DOCKERFILE="${TMP_DIR}/short/Dockerfile" bash "${CHECKER}"
+
+    # Deleting a target and its feature line keeps the target/feature counts
+    # equal; the checker must pin the promised target names as well.
+    write_fixture "${TMP_DIR}/no-target" "embed-ui,ha,mimalloc" \
+        "embed-ui,ha,mimalloc" "embed-ui,ha,mimalloc" "embed-ui,ha,mimalloc"
+    sed -i '/- target: armv7-unknown-linux-gnueabihf/{N;d;}' "${TMP_DIR}/no-target/release.yml"
+    expect_rejected "fixture: a deleted target and feature line is rejected" \
+        env RELEASE_FILE="${TMP_DIR}/no-target/release.yml" DOCKERFILE="${TMP_DIR}/no-target/Dockerfile" bash "${CHECKER}"
 
     # Order must not matter: the checker compares sets, not strings.
     write_fixture "${TMP_DIR}/order" "mimalloc,ha,embed-ui" \

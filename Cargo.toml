@@ -20,6 +20,12 @@ members = [
     "crates/sito-test-support",
     "crates/sito-runtime",
 ]
+# A bare `cargo build` / `cargo test` builds the shipped binary, not every
+# test crate. `sito-test` enables `sito-dnssec/test-util` (real signer
+# material), so including it here would leak that feature into the documented
+# source release build. Workspace-wide commands that need the test crates pass
+# `--workspace` explicitly (CI and the pre-commit hook already do).
+default-members = ["crates/sito"]
 # Vendored as a path dependency below, not a workspace member.
 exclude = ["vendor/sqlx-sqlite"]
 
