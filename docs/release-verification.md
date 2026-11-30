@@ -8,36 +8,82 @@ candidate at which it must be green; the sections after it hold the exact
 commands and expected output. Releases are triggered by pushing a `v*` tag;
 `workflow_dispatch` publishing is intentionally not supported.
 
-## Current 2.0.0 tree evidence status (`a9b0928`)
+## 2.0.0 hardening wave
 
-The current runtime tree is `a9b0928` (final 2.0.0 runtime tree, T0–T17/H4;
-docs/hygiene commits follow; release/docs tree `5838efc`). Final-gate evidence
-was recorded on `a9b0928`/`5838efc`; **only H1 and H2 remain in progress**. The
-historical evidence at `39ba6da`/`a8ac3a3`/`ec66274` is retained only as
-background. H3 (acceptance) and H6 (static version truth) are
-acceptance/status rows, and B6 is pre-HA-only delivered evidence, so they are not
-rerun gates.
+The 2026-11-29 architecture/debt audit found two release-blocking consistency
+bugs and several fix-soon runtime defects in the `a9b0928` tree. Plan A fixed
+them without changing `/api/v2`, `config.toml`, the stats schema or the HA
+protocol. The hardening runtime candidate is
+`22baba55fa314c49c3b12e08250df795808af1f0` (`22baba5`, Tasks 1–17). The
+docs/debt-register commit is the Task 18 commit on top of it; the final frozen
+SHA and its evidence are recorded only after Task 19. **This page does not
+authorize a tag, push, publish or `latest` move.**
 
-| Evidence | Status (final gate target) | Record |
+| ID | Audit finding | Fix (commit) | Regression evidence |
+|---|---|---|---|
+| B1 | A scoped client with `use_global_upstreams = false` silently fell back to the global upstream when its generation map lacked the key (policy bypass during apply) | fail closed before cache/upstream (`99b6268`) | `test_scoped_client_with_missing_generation_map_servfails_without_global_upstream` |
+| B2 | The HA bundle used raw `config.toml` even when it differed from the live config, and an unparseable `[ha]` section silently disabled the known-secret scan | exact live-config equality + propagated secret parse (`3cc3a65`, compile fix `6677eba`) | `test_bundle_rejects_raw_toml_that_differs_from_live_config`, `test_publish_bundle_propagates_unparseable_ha_section` |
+| B3 | Coordinator and promotion state loaders validated different subsets of `ha_state.toml` (3 of 6 identity/mismatch cases missed) | shared `state_validation` (`d23cb2c`) | `test_ha_state_loaders_reject_foreign_cluster_node_and_key` |
+| B4 | HA state/certificate writes were not uniformly atomic or symlink-safe | shared private-file writer (`27b13b4`) | `test_private_file_write_is_atomic_and_rejects_symlink`, `test_private_file_write_leaves_no_partial_target` |
+| S1 | A partially started listener generation leaked bound ports and worker handles before revert; UDP workers could leak when a later worker failed | drain partial listeners (`148f97b`), pre-bind all UDP workers (`b33c60e`) | `test_partial_listener_start_cleans_up_before_revert` |
+| S2 | The file watcher could apply restart-only or fenced/shared HA changes | watcher gates (`bebcc66`, node-local watcher test `3e37510`) | `test_config_document_event_rejects_restart_only_and_fenced_changes` |
+| S3 | The apply lock was released before publish/rollback; reload could apply restart-only fields to the live snapshot | lock scope (`9fb9f14`), preserve restart-only (`d6d0bba`), validate parsed document first (`28d2958`) | `test_reload_holds_apply_lock_across_publish_and_rollback`, `test_reload_preserves_restart_only_fields_in_live_config`, `test_reload_rejects_invalid_restart_only_value` |
+| S4 | A resize racing a flush/invalidation could resurrect removed entries | maintenance epoch + swap lock (`6b207b3`) | `test_flush_during_resize_does_not_resurrect_entries` |
+| S5 | A failed watermark write left the pushed config live and could ACK/serve it | restore previous apply or mark `ha_watermark_diverged` (`ecc0bed`, harness/guard `431d510`) | `test_watermark_failure_does_not_leave_pushed_config_live`, `test_restore_refusal_marks_degraded_and_does_not_ack` |
+| S6 | A persist failure plus rollback failure stayed hidden instead of marking readiness not-ready | `config_divergence` readiness/problem (`66f390c`) | `test_persist_rollback_failure_marks_readiness_not_ready` |
+| S7 | The idempotent generation-conflict `409` told clients to retry the same key forever | terminal-key wording + docs alignment (`66f390c`) | `test_generation_conflict_idempotency_is_terminal_and_documented` |
+| Gate | The function-size gate skipped signatures containing `[u8; 32]` | top-level terminator scan (`8d6c214`) | `python3 scripts/test_rust_size.py` |
+| Hygiene | Subscription client failures were masked; test crypto helpers could leak; runtime panic paths and wildcard `unreachable!` arms remained | surfaced errors/test-util gate (`333950e`), fail-closed panic replacements (`526352c`), dependencies/release features (`173853a`, `06568e9`) | focused suites plus `cargo deny`/feature gates |
+| Dedup | API/UI, test fixtures/CI and CLI repeated construction and checks | `1b275af`, `ba464e6`, `22baba5` | task suites; see [test harness](test-harness.md) |
+
+**Evidence status on the hardening tree.** These rows are deliberately
+**pending**, not green. The audit invalidated the `a9b0928` runtime evidence;
+only a fresh run on the final frozen hardening SHA can close them.
+
+| Evidence | Status on the hardening tree | Record |
 |---|---|---|
-| CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **DELIVERED — `5838efc`** | [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc`: **SUCCESS**, all jobs green; local full gate on runtime `a9b0928` also green (134 suites, 5,499 passed / 0 failed / 12 ignored) |
-| H1 24-hour fuzz | **IN PROGRESS** | [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928`: 5 shards × 17,280 s still running; not green yet |
-| H2 live soak | **IN PROGRESS** | final Coolify runtime `a9b0928`, container `2ba128ae142d...`, deployment `aanqyqmh2m0gdveeraiod1xs`, start `2026-11-29T13:51:15Z`; 3-day due `2026-12-02T13:52Z`, 7-day target `2026-12-06T13:52Z`; not passed |
-| H4 security review update | **DELIVERED at `a9b0928`** | final review: no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; no open Critical/Important; R-1 DNAME still the only accepted P1 |
-| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **DELIVERED — `a9b0928`** | installer, 1.9.5 migration/rollback, archived installer, Docker upgrade/rollback and the local root-gated HA lane all passed; commands/results below |
-| Thresholded benchmark | **DELIVERED — `a9b0928`** | [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) on `a9b0928`: SUCCESS, 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance` |
-| H3 DNAME acceptance | **GREEN — accepted fail-closed** | P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 or a hickory upgrade |
-| B6 1M-row/90-day capacity (R-19) | **DELIVERED at `84eb87a`** | 4 gated tests passed on the integrated tree before the HA-only T10b/T11 merges; exact samples in [Capacity evidence](#capacity-evidence-b6) |
+| Hardening runtime candidate | **DELIVERED (code only) — `22baba5`** | Tasks 1–17; no final freeze yet |
+| Final CI full gate | **PENDING — final frozen SHA** | no CI run exists for the hardening commits |
+| H1 24-hour fuzz | **PENDING — final frozen SHA** | the old [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` was **cancelled** (25 shards cancelled, 1 setup success, 0 failures); it is not 24-hour evidence and must not be recorded green |
+| H2 live soak | **PENDING — final frozen SHA** | the `a9b0928` Coolify run is superseded by the hardening code and is not the final soak; no clean-soak claim |
+| Upgrade/installer/Docker E2E | **PENDING — final frozen SHA** | the `a9b0928` installer, migration, archive, Docker and local root-lane results are historical only |
+| Thresholded benchmark | **PENDING — final frozen SHA** | run 46267502096 on `a9b0928` is historical; the hardening tree has no benchmark comparison |
+| H4 delta security review | **PENDING — final frozen SHA** | the diff from `a9b0928` (scoped upstream, HA bundle/state, listener lifecycle, watcher gates, cache maintenance, watermark rollback) needs its own review; no "no open Important" claim before that |
+| H3 DNAME acceptance | **UNCHANGED — accepted residual** | R-1 is a separate accepted P1; it is not one of the pending hardening gates |
+| H10 tag/release | **PENDING — not run** | no tag, publish or `latest` move |
+| Local structural gate | **RED at `22baba5`** | `bash scripts/check-file-size.sh` reports `crates/sito/src/cli.rs` at **2,011** production lines (budget 2,000); this must be split or explicitly reviewed before the final freeze (see [debt register D12](2.1-architecture-debt.md#d12-large-production-files-still-carry-multiple-responsibilities)) |
+| Task 18 docs/quality gate (2026-11-30) | **PASS** | `check_markdown_links.py` (85 files), `check_config_reference.py --github` (199 keys), `check_migration_guide.py --github` (12 BC IDs), `check_test_matrix.py` (823 names), `check-error-swallowing.sh` (8 self-tests, all reviewed), `git diff --check` |
+
+## Historical 2.0.0 tree evidence status (`a9b0928`)
+
+**Historical only — superseded by the hardening wave above.** The `a9b0928`
+runtime tree (T0–T17/H4; docs/release tree `5838efc`) was the release candidate
+before the audit. Its final-gate evidence remains useful background, but it is
+not evidence for `22baba5` or for the final frozen hardening SHA. The older
+`39ba6da`/`a8ac3a3`/`ec66274` evidence is also historical. H3 (acceptance) and
+H6 (static version truth) are acceptance/status rows, and B6 is pre-HA-only
+delivered evidence, so they are not rerun gates.
+
+| Evidence | Historical status on `a9b0928` | Record |
+|---|---|---|
+| CI full (all-features/default/no-HA, fmt, clippy, deny, docs) | **HISTORICAL — `5838efc`** | [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc`: SUCCESS, all jobs green; local full gate on runtime `a9b0928` also green (134 suites, 5,499 passed / 0 failed / 12 ignored). Superseded by the hardening wave |
+| H1 24-hour fuzz | **CANCELLED on `a9b0928`** | [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` was cancelled (25 shards cancelled, 1 setup success, 0 failures); no 24-hour evidence exists. Pending on the final frozen hardening SHA |
+| H2 live soak | **SUPERSEDED on `a9b0928`** | historical Coolify runtime `a9b0928`, container `2ba128ae142d...`, deployment `aanqyqmh2m0gdveeraiod1xs`, start `2026-11-29T13:51:15Z`; 3-day due `2026-12-02T13:52Z`, 7-day target `2026-12-06T13:52Z`; not passed. Pending on the final frozen hardening SHA |
+| H4 security review update | **HISTORICAL at `a9b0928`** | review of the pre-hardening tree: no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; R-1 DNAME the only accepted P1. The hardening diff still needs an H4 delta review on the final SHA |
+| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E, root-gated HA E2E | **HISTORICAL — `a9b0928`** | installer, 1.9.5 migration/rollback, archived installer, Docker upgrade/rollback and the local root-gated HA lane passed on the pre-hardening tree; they must be rerun on the final frozen SHA |
+| Thresholded benchmark | **HISTORICAL — `a9b0928`** | [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) on `a9b0928`: SUCCESS, 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance`; pending on the final frozen hardening SHA |
+| H3 DNAME acceptance | **GREEN — accepted fail-closed** | P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 or a hickory upgrade. This is a separate residual, not a hardening gate |
+| B6 1M-row/90-day capacity (R-19) | **DELIVERED at `84eb87a` (historical)** | 4 gated tests passed on the integrated pre-hardening tree before the HA-only T10b/T11 merges; exact samples in [Capacity evidence](#capacity-evidence-b6). The scale tests are unaffected by the hardening diff but remain gated evidence |
 | H6 version bump | **GREEN — `2.0.0`** | workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); the OpenAPI snapshot test passed in CI run 46269898964 on `5838efc` |
 | H10 tagged release workflow | **PENDING — not run** | no `v2.0.0` tag has been pushed; the tagged `release.yml` run has not happened |
 | E4 per-architecture image scan | **Implemented; tag-time run pending** | workflow and policy test are in the tree; the real scan runs in the tagged `docker-build-push` job (H10) |
-| E5 root-gated HA ownership lane | **Local lane delivered; GitHub-hosted run pending** | local root lane passed at `a9b0928`; `ha-ownership.yml` and its fail-closed policy test are in the tree and the hosted run remains H10 |
+| E5 root-gated HA ownership lane | **Local lane historical; GitHub-hosted run pending** | local root lane passed at `a9b0928`; `ha-ownership.yml` and its fail-closed policy test are in the tree and the hosted run remains H10 |
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** | produced only by the tagged `docker-build-push` job (H10); no 2.0 image is published |
 | `latest` pointer | **UNCHANGED — `v1.9.5`** | no `v2.0.0` tag exists and `latest` is still `v1.9.5`; only the final tag may move it |
 
-Do not mark H1/H2, H10, the tag-time E4/E5 hosted runs, image
-publication/signature or the `latest` move as complete until their
-transcripts are recorded here.
+Do not mark H1/H2, final CI/E2E, the benchmark, the H4 delta, H10, the tag-time
+E4/E5 hosted runs, image publication/signature or the `latest` move as complete
+until their transcripts are recorded on the final frozen hardening SHA.
 
 ## Release gate order
 
@@ -153,16 +199,18 @@ tagged run and remain pending with H10.
 | 11 | Root-gated HA ownership (local) | `sudo bash scripts/test-ha-ownership-root.sh` PASS with exactly `running 1 test` / `test result: ok. 1 passed` for `test_m8_root_owned_key_chown_activates_ha`. The GitHub-hosted E5 lane is still pending. |
 | 12 | 24-hour fuzz | [Run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501) on `39ba6da`: 25/25 fuzz jobs success, 17,281 s per shard, zero crash artifacts. |
 | 13 | Thresholded benchmark | [Run 45998874503](https://github.com/kubaeror/sito-dns/actions/runs/45998874503) on `119e98b`: 34 benchmarks, 50% tolerance, `+100%` noise for one contended benchmark, attempt 1 passed `all benchmarks are within tolerance`; baseline run 45992573047. |
-| 15 | Security review | Historical H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. Final H4 update delivered at `a9b0928` with the fixed Important `78fc832` and no open Critical/Important. |
+| 15 | Security review | Historical H4 sign-off at `39ba6da` (docs `6ebabbc`): no open P0; only R-1 DNAME accepted P1 with owner and 2027-01-31 review date. The pre-hardening H4 update at `a9b0928` fixed the Important `78fc832`; that verdict is historical and does not cover the hardening diff. |
 | 16 | `latest` still on 1.9.5 | No `v2.0.0` tag exists and `latest` remains `v1.9.5`. The final digest/latest-release comparison is still required immediately before tagging. |
 | 17 | Catalog release-bound integrity | `python3 scripts/generate-catalog.py --check` passes; catalog-focused tests and the CI catalog check are green. |
 
-### Final pre-tag gate evidence (`5838efc`, runtime `a9b0928`)
+### Historical pre-hardening gate evidence (`5838efc`, runtime `a9b0928`)
 
-**Final gate run.** The local full gate on `a9b0928` and CI on the docs/release
-tree `5838efc` are green; only H1 and H2 remain in progress.
+**Historical only — superseded by the hardening wave.** The local full gate on
+`a9b0928` and CI on the docs/release tree `5838efc` were green for the
+pre-hardening tree. The code changed in Tasks 1–17, so these results are not
+evidence for `22baba5` or the final frozen SHA.
 
-| # | Gate | Command / run | Result on the final tree |
+| # | Gate | Command / run | Result on the historical pre-hardening tree |
 |---|------|---------------|--------------------------|
 | 2 | Release branch and checks | [CI run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc` | **SUCCESS**, all jobs green |
 | 3 | All-features and default test suites | local: fmt, size, clippy `-D warnings`, `cargo test --workspace --all-features --locked`, default `cargo test --workspace --locked`, no-HA `sito-api`; plus CI run above | all green: **134 suites, 5,499 passed / 0 failed / 12 ignored** |
@@ -173,9 +221,9 @@ tree `5838efc` are green; only H1 and H2 remain in progress.
 | 7b | Archived installer E2E | `SITO_NEW_BIN=$PWD/target/debug/sito SITO_ARCHIVE_E2E=1 bash scripts/test-installer-archive-1.9.5.sh` | PASS — `PASS: real archived 1.9.5 installer upgrade, migration and rollback` |
 | 8 | Docker upgrade E2E | `bash scripts/test-docker-upgrade.sh` | PASS — `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)`, including no-config-migrate fail-closed, DB-only migrate, conflicting-switch fail-closed, auto config+DB migration and rollback |
 | 11 | Root-gated HA ownership (local) | `sudo -E env PATH=... CARGO_HOME=... RUSTUP_HOME=... bash scripts/test-ha-ownership-root.sh` | PASS — exactly `running 1 test` / `test result: ok. 1 passed` (`test_m8_root_owned_key_chown_activates_ha`); GitHub-hosted E5 remains H10 |
-| 12 | 24-hour fuzz | [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` | **IN PROGRESS** — 5 shards × 17,280 s; do not mark green |
-| 13 | Thresholded benchmark | [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) on `a9b0928` | **SUCCESS** — 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance`, one documented `+100%` noise entry |
-| 15 | Security review | final H4 review on `a9b0928`; whole-branch review | no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; no open Critical/Important; R-1 DNAME the only accepted P1. Whole-branch review: Important CI allowlist site fixed `61dd0e8`, release-tree identities fixed `5838efc`, no open Important |
+| 12 | 24-hour fuzz | [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` | **CANCELLED** — 25 shards cancelled; not 24-hour evidence. H1 is pending on the final frozen hardening SHA |
+| 13 | Thresholded benchmark | [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) on `a9b0928` | **HISTORICAL SUCCESS** — 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance`, one documented `+100%` noise entry. Pending on the final frozen hardening SHA |
+| 15 | Security review | pre-hardening H4 review on `a9b0928`; whole-branch review | historical: no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; R-1 DNAME the only accepted P1. The hardening diff needs an H4 delta review on the final SHA |
 | 17 | Catalog release-bound integrity | `python3 scripts/generate-catalog.py --check`; CI run above | green |
 
 ### Catalog release-bound integrity (F2e)
@@ -443,10 +491,10 @@ ignored, as documented in the workflow.
 
 ## Upgrade, installer and Docker E2E
 
-Four real upgrade paths are green on the final runtime tree `a9b0928`
-(docs/release tree `5838efc`; the docs tag adds no runtime code). The installer
-and migration scripts are owned by E1/E2; this checklist records their
-evidence.
+Four real upgrade paths were green on the historical pre-hardening runtime tree
+`a9b0928` (docs/release tree `5838efc`). Those results are superseded by Tasks
+1–17 and must be rerun on the final frozen hardening SHA. The installer and
+migration scripts are owned by E1/E2; this checklist records their evidence.
 
 1. Installer E2E, run by the `contrib` job in CI:
 
@@ -536,7 +584,7 @@ evidence.
 A failed or missing transcript blocks the release. Record the command, commit
 SHA, date and transcript path for all four runs.
 
-**Final recorded results (`a9b0928`, docs `5838efc`).** All four lanes passed:
+**Historical recorded results (`a9b0928`, docs `5838efc`; superseded by the hardening wave).** All four lanes passed on that pre-hardening tree:
 
 - Installer E2E: `bash contrib/tests/test-installer.sh` → `installer E2E OK`.
 - H7 binary migration and rollback:
@@ -663,7 +711,7 @@ scripts/test-ha-ownership-root.sh` passed with exactly `running 1 test` and
 returns 404 until the workflow is on `main`, so the hosted E5 run remains
 pending and is H10 evidence; the local lane is the current Gate 11 evidence.
 
-**Final local result (`a9b0928`, docs `5838efc`).** `sudo -E env PATH=...
+**Historical local result (`a9b0928`, docs `5838efc`; superseded by the hardening wave).** `sudo -E env PATH=...
 CARGO_HOME=... RUSTUP_HOME=... bash scripts/test-ha-ownership-root.sh` passed
 with exactly `running 1 test` / `test result: ok. 1 passed` for
 `test_m8_root_owned_key_chown_activates_ha`. The GitHub-hosted E5 run remains
@@ -703,11 +751,12 @@ A crash or timeout is a release blocker. Save the input and add it as a
 `seed-*` file only after the defect is fixed. `fuzz/README.md` documents the
 targets, corpus, dictionaries and exact local commands.
 
-**Current H1 run (in progress).** [Run
+**Historical H1 run (cancelled).** [Run
 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on
-`a9b0928` is still running (5 shards × 17,280 s). Do not mark H1 green or
-attach crash-free evidence until all five targets complete and `fuzz/artifacts/`
-is empty.
+`a9b0928` was **cancelled**: 25 shards cancelled, 1 setup success, 0 failures.
+There is no 24-hour evidence for that run. H1 is pending on the final frozen
+hardening SHA; do not attach crash-free evidence until a fresh run completes
+and `fuzz/artifacts/` is empty.
 
 ### Recorded H1 result (2026-11-27 historical)
 
@@ -732,7 +781,8 @@ H2 is a live runtime soak, separate from the gated B6 1M-row/90-day database
 capacity test. It runs the final runtime on Coolify and probes DNS
 rewrite, `/health`, memory/CPU, restarts and error logs every 60 s.
 
-**Status: IN PROGRESS — final Coolify runtime soak on `a9b0928`; not passed.**
+**Status: PENDING on the final frozen hardening SHA — the `a9b0928` Coolify run
+is superseded, not passed.**
 
 - Current run: container `2ba128ae142d...`, deployment
   `aanqyqmh2m0gdveeraiod1xs`, started `2026-11-29T13:51:15Z`. Probes run every
@@ -827,8 +877,8 @@ above the tolerance fails the job (after one retry) and blocks the release
 until it is fixed or explicitly re-baselined on GitHub-hosted `ubuntu-24.04`
 with a reviewed reason. The checklist records the baseline environment.
 
-**Final recorded result (`a9b0928`).** [Run
-46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096)
+**Historical recorded result (`a9b0928`; superseded by the hardening wave).**
+[Run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096)
 passed on **attempt 1** with `all benchmarks are within tolerance`: 34
 benchmarks measured, `BENCH_TOLERANCE=0.50`, and the documented `+100%` noise
 entry for `metrics_contended::observe_query_duration_4_threads`. The job
@@ -872,10 +922,11 @@ output with the release checklist, alongside the fuzz and benchmark evidence.
 ## Security review
 
 The final tag requires a security review of the final tree. The historical H4
-review at `39ba6da` is recorded in
-[`docs/phase3-security-review.md`](phase3-security-review.md); it is not a
-sign-off on the current feature tree. The final H4 update was delivered at
-`a9b0928`. Before tagging:
+review at `39ba6da`, the pre-hardening H4 update at `a9b0928` and the 2026-11-29
+audit/hardening wave are recorded in
+[`docs/phase3-security-review.md`](phase3-security-review.md); none is a
+sign-off on the final frozen hardening SHA. An H4 **delta review** of the
+Tasks 1–17 diff is required before tagging. Before tagging:
 
 ```bash
 python3 scripts/check_test_matrix.py
@@ -903,20 +954,19 @@ an open P1 with owner DNSSEC maintainer and a 2027-01-31 review date.
 `cargo deny check` was clean. The H3 DNAME acceptance, H6 version bump, H7/H8
 upgrade E2E, installer and archived-installer E2E, local Gate 11 root lane and
 the thresholded benchmark gate were green on that earlier tree and were
-re-run green on `a9b0928` as recorded above. The H1 fuzz, the H2 soak
-(in progress on `a9b0928`) and the H10 tag-time
-E4/E5/image-signature/live-smoke runs remain pending.
+re-run green on `a9b0928`; those results are historical after the hardening
+wave. The H1 fuzz and H2 soak are pending on the final frozen hardening SHA;
+the H10 tag-time E4/E5/image-signature/live-smoke runs remain pending.
 
-**Final H4 update (delivered at `a9b0928`).** The review of the final runtime
-tree found no Critical finding and one Important (predictable HA distribution
-backup temp), fixed in `78fc832` (unique
+**Historical H4 update (delivered at `a9b0928`; superseded).** The review of the
+pre-hardening runtime tree found no Critical finding and one Important
+(predictable HA distribution backup temp), fixed in `78fc832` (unique
 `O_CREAT|O_EXCL|O_NOFOLLOW` same-directory temp, `0600` verification, atomic
-rename, and `O_NOFOLLOW` owner-only restore). No Critical or Important remains
-open. The historical `39ba6da` verdict
-and its H3/H6/H10 distinctions above are retained; R-1 DNAME remains the only
-accepted open P1, the whole-branch review's Important CI allowlist site was
-fixed in `61dd0e8` and the release-tree identities in `5838efc`, and only
-H1/H2 remain in progress.
+rename, and `O_NOFOLLOW` owner-only restore). That verdict does not cover the
+hardening diff. R-1 DNAME remains the only accepted open P1; the whole-branch
+review's Important CI allowlist site was fixed in `61dd0e8` and the release-tree
+identities in `5838efc`. The final CI/E2E/benchmark/H1/H2 and the H4 delta
+review are pending on the final frozen hardening SHA.
 
 An open P0, an unowned P1, or a claim that no longer matches the tree blocks the
 release.

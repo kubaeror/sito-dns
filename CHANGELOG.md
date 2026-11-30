@@ -7,6 +7,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+- 2.0.0 hardening wave (Tasks 1–17, runtime candidate `22baba5`): fail closed
+  when a scoped client's `use_global_upstreams = false` generation map lacks the
+  query key (B1); require the HA bundle's raw TOML to equal the live config and
+  propagate an unparseable `[ha]` secret scan instead of skipping it (B2); share
+  HA state-file validation between the coordinator and promotion loaders (B3);
+  and use one atomic, `0600`, `O_NOFOLLOW` writer for HA state/certificate files
+  (B4). Fix the partial-listener cleanup (S1), restart-only/fenced/slave-shared
+  file-watcher gates (S2), apply-lock scope and restart-only reload preservation
+  (S3), cache resize/flush resurrection (S4), unwatermarked HA apply rollback
+  (S5), persist-rollback divergence readiness (S6) and the terminal idempotent
+  generation-conflict `409` wording (S7). Replace runtime panic/`unreachable!`
+  paths with fail-closed errors and surface subscription-client build failures.
+- Function-size gate now measures signatures containing `[u8; 32]`; the
+  `handle_master_message` state machine is a reviewed exception. Test-only
+  crypto helpers are feature-gated instead of leaking into release graphs.
+- Dependency/release-feature hygiene: test-only dependencies moved to
+  `dev-dependencies`, duplicate `rcgen` removed, workspace path versions
+  aligned, and a release feature-parity checker added. Low-risk API/UI, test/CI
+  and CLI duplication was removed without changing assertions or output; `fmt`
+  is merged into `clippy` and compose/systemd defaults have one CI owner.
+
 ### Added
 - Installer/container `config.toml` auto-migration. `contrib/install.sh` and
   the image entrypoint migrate an existing v1/unversioned config before the
@@ -80,6 +102,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   progress (3-day due `2026-12-02T13:52Z`, 7-day target `2026-12-06T13:52Z`);
   no clean soak is claimed. The `v2.0.0` tag/publication (H10) has not run;
   this changelog does not claim either.
+- Recorded the 2026-11-29 audit/hardening wave in the
+  [2.0.0 release notes](docs/release-notes-2.0.0.md), claim matrix, release
+  verification, security audit and review, plus the new
+  [2.1 architecture debt register](docs/2.1-architecture-debt.md). The
+  pre-hardening `a9b0928` evidence is historical; **final CI, E2E, benchmark,
+  H1, H2 and the H4 delta review are pending on the final frozen hardening
+  SHA.** H1 run 46267500028 was cancelled and is not 24-hour evidence. The
+  local structural gate is currently red because `crates/sito/src/cli.rs` is
+  2,011 production lines, so the 2.0 freeze must split it or record a reviewed
+  exception first.
 
 ---
 

@@ -55,3 +55,4 @@ crates/sito-ha/src/witness/store.rs	let _ = std::fs::remove_file(&probe);	Remova
 crates/sito-ha/src/witness/store.rs	let _ = std::fs::remove_file(&tmp);	Removes the temporary witness-state file after a failed atomic write; the previous state file is untouched.
 crates/sito-stats/src/db/backup.rs	let _ = dir.sync_all();	Post-rename parent-directory fsync after a successful backup write; the backup name is already visible and the fsync is a durability optimization.
 crates/sito-stats/src/db/capacity_tests.rs	let status = std::fs::read_to_string("/proc/self/status").ok()?;	Test-only capacity helper; when `/proc` is unavailable the RSS metric is simply `None`.
+crates/sito-ha/src/private_file.rs	let _ = std::fs::remove_file(&temp);	Cleanup of the unique same-directory temp after a failed atomic private-file write; the original error is returned and the target is untouched.

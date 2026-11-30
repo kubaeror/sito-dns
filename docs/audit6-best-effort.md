@@ -46,6 +46,9 @@ destination file is untouched. `sito-ha`'s distribution backup temp is created
 with `O_EXCL`/`O_NOFOLLOW` and removed only when this call created it; the
 cleanup is best effort and the write error is returned. `sito-ha`'s distribution sibling-temp writer
 uses the same rule: a failed write removes the temp and returns the error.
+The shared `sito_ha::private_file::write_private_atomic` helper follows the
+same contract: on any error it removes only its own unique temp file, returns
+the original write/rename error, and never publishes a partial target.
 
 ### Directory/file fsync after rename (`sync_all`)
 

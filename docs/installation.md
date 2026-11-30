@@ -2,19 +2,19 @@
 
 This guide covers deploying **sito** on Linux hosts using the automated one-line installer, manual systemd service configuration, Docker, or Docker Compose.
 
-> **Development status:** the `main` line is the **2.0.0 tree at `a9b0928`**
-> (final 2.0.0 runtime tree, T0–T17/H4; the workspace version is
-> `2.0.0`). The published stable
-> release remains **1.9.5**,
-> and the pinned examples below intentionally target it. The `v2.0.0` tag and
+> **Development status:** the current line is the **2.0.0 hardening tree at
+> `22baba5`** (Tasks 1–17; docs/debt-register commit follows; the workspace
+> version is `2.0.0`). The published stable release remains **1.9.5**, and the
+> pinned examples below intentionally target it. The `v2.0.0` tag and
 > publication (H10) are pending; prerelease/2.0 builds are not stable artifacts.
-> The final CI/local gate, installer/upgrade/archive/Docker E2E, local
-> root-gated HA lane and benchmark are delivered on `a9b0928` (CI docs tree
-> `5838efc`); only H1 and the final H2 soak are in progress, and the H4 review
-> found no open Critical or Important. The claim matrix labels historical
-> evidence separately. The only deferred scope is
-> maintained external parental/service data, per the
-> [2.0 claim matrix](2.0-claim-matrix.md).
+> The 2026-11-29 audit's release blockers and fix-soon defects are fixed on
+> `22baba5`; **final CI, installer/upgrade/archive/Docker E2E, the local
+> root-gated HA lane, benchmark, H1, H2 and the H4 delta review are pending on
+> the final frozen SHA.** The pre-hardening `a9b0928` evidence is historical.
+> The claim matrix labels historical evidence separately. The only deferred
+> scope is maintained external parental/service data, per the
+> [2.0 claim matrix](2.0-claim-matrix.md); structural debt is in the
+> [2.1 debt register](2.1-architecture-debt.md).
 
 ## Platform Support
 
