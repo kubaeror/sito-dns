@@ -544,6 +544,46 @@ token = "ha-token"
         })
     }
 
+    /// Allows the candidate apply and fails the rollback commit.
+    #[cfg(feature = "ha")]
+    struct FailRollbackCommitHooks {
+        commits: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "ha")]
+    impl crate::config_apply::ConfigApplyHooks for FailRollbackCommitHooks {
+        fn prepare<'a>(
+            &'a self,
+            cfg: &'a Config,
+            _clients: &'a sito_clients::ClientsConfig,
+        ) -> crate::config_apply::PrepareFuture<'a> {
+            Box::pin(async move {
+                Ok(crate::config_apply::PreparedHooks {
+                    dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
+                    commit: Box::new(()),
+                })
+            })
+        }
+
+        fn commit(
+            &self,
+            _prepared: crate::config_apply::PreparedHooks,
+        ) -> crate::config_apply::ApplyFuture<'_> {
+            let call = self
+                .commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 0 {
+                    Ok(())
+                } else {
+                    Err(sito_runtime::ApplyError::Internal(
+                        "injected rollback commit failure".to_string(),
+                    ))
+                }
+            })
+        }
+    }
+
     /// WP-4.2: `PUT /config` with an unparseable/typo upstream must be rejected
     /// with 400 and the file must stay untouched.
     #[tokio::test]
@@ -835,6 +875,64 @@ token = "ha-token"
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// If the oversized reload's in-memory rollback fails, the handler must
+    /// not return a plain 400 claiming the previous configuration is active.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_reload_oversized_rollback_failure_reports_divergence() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_oversized_diverged");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "reload-oversized-diverged-test".to_string(),
+            0,
+            std::sync::Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+
+        let original = (**ctx.config.load()).clone();
+        let mut oversized = original.clone();
+        oversized.web = Some(
+            toml::from_str(&format!(
+                "public_url = \"https://example.test/{}\"",
+                "x".repeat(1_100_000)
+            ))
+            .unwrap(),
+        );
+        let oversized_document = toml::to_string_pretty(&oversized).unwrap();
+        tokio::fs::write(&ctx.config_path, &oversized_document)
+            .await
+            .unwrap();
+        let hooks = FailRollbackCommitHooks {
+            commits: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let err = reload_config(
+            admin(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::new(std::sync::Arc::new(hooks))),
+        )
+        .await
+        .expect_err("a failed oversized rollback must report divergence");
+
+        assert_eq!(err.status, 500, "{err:?}");
+        assert_eq!(err.error_type, "urn:sito:config:diverged");
+        assert!(
+            err.detail.contains("injected rollback commit failure"),
+            "the detail must name the failed rollback: {}",
+            err.detail
+        );
+        let listeners = ctx.readiness.listeners();
+        assert!(
+            !listeners.ready,
+            "a diverged node must not report readiness"
+        );
+        assert_eq!(listeners.code, Some("config_divergence"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// The reload contract is 200 + `restart_required`: the file is
     /// authoritative, hot fields apply, and restart-only values keep their
     /// previous runtime values until the process restarts. They are not
@@ -917,25 +1015,75 @@ token = "ha-token"
             document,
             "the file remains authoritative"
         );
-        let publish = response
-            .ha_publish
-            .expect("the response must explain the skipped publish");
-        assert_eq!(publish.status, "not_published");
-        assert!(
-            publish
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("server.data_dir")),
-            "the report must name the unpublishable fields: {publish:?}"
-        );
         #[cfg(feature = "ha")]
-        assert_eq!(
-            ctx.master_coordinator
-                .as_ref()
-                .expect("coordinator")
-                .get_current_version(),
-            0,
-            "a restart-only change must not advance the HA bundle version"
+        {
+            let publish = response
+                .ha_publish
+                .expect("an active coordinator must explain the skipped publish");
+            assert_eq!(publish.status, "not_published");
+            assert!(
+                publish
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("server.data_dir")),
+                "the report must name the unpublishable fields: {publish:?}"
+            );
+            assert_eq!(
+                ctx.master_coordinator
+                    .as_ref()
+                    .expect("coordinator")
+                    .get_current_version(),
+                0,
+                "a restart-only change must not advance the HA bundle version"
+            );
+        }
+        #[cfg(not(feature = "ha"))]
+        assert!(
+            response.ha_publish.is_none(),
+            "a restart-only reload without an active coordinator must omit ha_publish"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A restart-only reload on an HA-capable build with no active coordinator
+    /// has no publish to explain: the response omits `ha_publish` instead of
+    /// claiming `not_published`.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_reload_restart_only_without_coordinator_omits_ha_publish() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_reload_restart_only_no_coord");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let mut previous = (**ctx.config.load()).clone();
+        previous.server.role = "master".to_string();
+        ctx.set_config(previous.clone());
+
+        let mut from_file = previous.clone();
+        from_file.server.role = "slave".to_string();
+        from_file.server.data_dir = std::path::PathBuf::from("/srv/sito-no-coordinator");
+        tokio::fs::write(
+            &ctx.config_path,
+            toml::to_string_pretty(&from_file).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let Json(response) = reload_config(
+            admin(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+        )
+        .await
+        .expect("a restart-only reload must return 200");
+
+        assert!(
+            response
+                .restart_required
+                .contains(&"server.role".to_string())
+        );
+        assert!(
+            response.ha_publish.is_none(),
+            "without an active coordinator there is no HA publish to report"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1633,8 +1781,9 @@ laptop = "node-secret"
 //
 // When any restart-only field changed, the document is deliberately not
 // HA-published: the runtime has not activated those values, so publishing its
-// snapshot would contradict the authoritative file. The response carries a
-// `not_published` HA report instead. A hot-only reload keeps the normal
+// snapshot would contradict the authoritative file. On a node with an active
+// HA coordinator the response carries a `not_published` HA report; a node
+// without one omits `ha_publish` entirely. A hot-only reload keeps the normal
 // publish/oversized-rollback path.
 //
 // The whole document is deep-validated first, including restart-only fields,
@@ -1706,10 +1855,23 @@ pub async fn reload_config(
                 if let Err(e) =
                     apply_full_config_locked(&ctx, &previous, filter_apply, hooks.as_dyn()).await
                 {
+                    // The rejected document stays on disk. If the live
+                    // rollback also fails, returning a plain 400 would claim
+                    // the previous configuration is active while the runtime
+                    // may still serve the unreplicable candidate.
+                    let detail = format!(
+                        "the oversized HA bundle was rejected (above the {limit}-byte replication limit) and the operator's document was left on disk, but the in-memory rollback to the previous configuration failed ({}). The live runtime may still be the rejected candidate. Re-read the configuration and restart the service once they agree",
+                        e.detail
+                    );
                     tracing::error!(
                         error = %e.detail,
-                        "Failed to roll back an oversized HA reload"
+                        bytes,
+                        limit,
+                        "Failed to roll back an oversized HA reload; live and on-disk state may diverge"
                     );
+                    ctx.readiness
+                        .set_listeners_unavailable("config_divergence", detail.clone());
+                    return Err(ProblemDetails::config_diverged(detail));
                 }
                 if let Err(e) = ctx.publish_bundle().await {
                     // Expected while the rejected document remains on disk: the
@@ -1739,10 +1901,12 @@ pub async fn reload_config(
                 ));
             }
         }
-    } else {
+    } else if ctx.active_master_coordinator().is_some() {
         // The runtime has not activated the restart-only values, so publishing
         // its snapshot would contradict the authoritative file and ship a
-        // bundle this node cannot serve. Skip the publish and report it.
+        // bundle this node cannot serve. Skip the publish and report it. A
+        // node with no active HA coordinator has no publish to explain, so the
+        // response omits `ha_publish` instead of claiming `not_published`.
         report.ha_publish = Some(
             crate::config_apply::HaPublishReport::not_published_for_restart_required(
                 &restart_required,

@@ -799,7 +799,7 @@ async fn rollback_document_after_oversized_bundle(
     config_path: &std::path::Path,
     previous: &Config,
     previous_document: &PreviousDocumentRead,
-) {
+) -> bool {
     match previous_document {
         PreviousDocumentRead::Present(document) => {
             if let Err(e) = save_config_document_atomic(config_path, document, previous).await {
@@ -807,23 +807,27 @@ async fn rollback_document_after_oversized_bundle(
                     error = %e.detail,
                     "Failed to restore the previous configuration document after an oversized HA bundle"
                 );
+                return false;
             }
+            true
         }
-        PreviousDocumentRead::Missing => {
-            if let Err(e) = tokio::fs::remove_file(config_path).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
+        PreviousDocumentRead::Missing => match tokio::fs::remove_file(config_path).await {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
                 tracing::error!(
                     error = %e,
                     "Failed to remove the rejected configuration document after an oversized HA bundle"
                 );
+                false
             }
-        }
+        },
         PreviousDocumentRead::Unreadable(error) => {
             tracing::error!(
                 error = %error,
                 "Could not read the previous configuration document during an oversized-HA-bundle rollback; preserving the newly written document instead of deleting it. Fix or restore config.toml before restarting."
             );
+            false
         }
     }
 }
@@ -908,17 +912,60 @@ async fn apply_and_persist_document_locked_for_request(
                 limit,
                 "HA bundle exceeds the replication limit; rolling back the local apply"
             );
-            rollback_document_after_oversized_bundle(
+            let document_restored = rollback_document_after_oversized_bundle(
                 &ctx.config_path,
                 &previous,
                 &previous_document,
             )
             .await;
-            if let Err(e) = apply_full_config_locked(ctx, &previous, filter_apply, hooks).await {
-                tracing::error!(
-                    error = %e.detail,
-                    "Failed to roll back in-memory configuration after an oversized HA bundle"
-                );
+            match (
+                apply_full_config_locked(ctx, &previous, filter_apply, hooks).await,
+                document_restored,
+            ) {
+                (Err(e), restored) => {
+                    // The live runtime may still be the unreplicable candidate.
+                    // Reporting a plain 400 would claim the previous
+                    // configuration is active while the two sides disagree;
+                    // surface the stable divergence problem and make readiness
+                    // not-ready instead. Name the on-disk outcome truthfully:
+                    // the document rollback has its own logged failure path.
+                    let document_state = if restored {
+                        "the previous config.toml was restored"
+                    } else {
+                        "restoring the previous config.toml also failed, so the rejected document may remain on disk"
+                    };
+                    let detail = format!(
+                        "the oversized HA bundle was rejected and {document_state}, but the in-memory rollback to the previous configuration failed ({}). The live runtime may still be the rejected candidate while the file and runtime disagree. Re-read the configuration and restart the service once they agree",
+                        e.detail
+                    );
+                    tracing::error!(
+                        persist_error = %e.detail,
+                        bytes,
+                        limit,
+                        "Failed to roll back in-memory configuration after an oversized HA bundle; live and on-disk state may diverge"
+                    );
+                    ctx.readiness
+                        .set_listeners_unavailable("config_divergence", detail.clone());
+                    return Err(ProblemDetails::config_diverged(detail));
+                }
+                (Ok(_), false) => {
+                    // The live rollback succeeded, but the document rollback
+                    // failed, so the file may still describe the rejected
+                    // candidate. Returning 400 with "previous active" would
+                    // hide that mismatch.
+                    let detail = format!(
+                        "the oversized HA bundle was rejected and the live runtime was rolled back to the previous configuration, but restoring the previous config.toml failed, so the file may still hold the rejected {bytes}-byte document. Fix config.toml or restart the service once it matches the live configuration"
+                    );
+                    tracing::error!(
+                        bytes,
+                        limit,
+                        "Oversized HA bundle was rolled back live, but the previous configuration document could not be restored"
+                    );
+                    ctx.readiness
+                        .set_listeners_unavailable("config_divergence", detail.clone());
+                    return Err(ProblemDetails::config_diverged(detail));
+                }
+                (Ok(_), true) => {}
             }
             if let Err(e) = ctx.publish_bundle().await {
                 tracing::warn!(
@@ -1067,10 +1114,26 @@ pub async fn apply_config_document_event(
                     if let Err(e) =
                         apply_full_config_locked(ctx, &previous, filter_apply, hooks).await
                     {
+                        // The file is the operator's external edit and is
+                        // deliberately never rewritten here. If the live
+                        // rollback also fails, the runtime and the file (and
+                        // the HA expectations for them) disagree; do not claim
+                        // the previous configuration remains active.
+                        let detail = format!(
+                            "the configuration produces a {bytes}-byte HA bundle, above the {limit}-byte replication limit, and the in-memory rollback to the previous configuration failed ({}). The live runtime may still be the rejected candidate; the external file was not rewritten. Re-read the configuration and restart the service once they agree",
+                            e.detail
+                        );
                         tracing::error!(
                             error = %e.detail,
-                            "Failed to roll back an oversized file-watcher apply"
+                            bytes,
+                            limit,
+                            "Failed to roll back an oversized file-watcher apply; live and file state may diverge"
                         );
+                        ctx.readiness
+                            .set_listeners_unavailable("config_divergence", detail.clone());
+                        return ConfigFileApplyOutcome::Rejected(ProblemDetails::config_diverged(
+                            detail,
+                        ));
                     }
                     if let Err(e) = ctx.publish_bundle().await {
                         tracing::warn!(
@@ -1577,6 +1640,51 @@ mod tests {
 
     fn runtime_generation(value: u64) -> sito_runtime::RuntimeGeneration {
         sito_runtime::RuntimeGeneration::new(value)
+    }
+
+    /// Fails the second hook commit (the rollback) while allowing the first
+    /// candidate apply to succeed. Used to pin the divergence behavior when a
+    /// persisted/oversized write cannot be rolled back in memory.
+    struct FailRollbackCommitHooks {
+        commits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FailRollbackCommitHooks {
+        fn new() -> Self {
+            Self {
+                commits: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ConfigApplyHooks for FailRollbackCommitHooks {
+        fn prepare<'a>(
+            &'a self,
+            cfg: &'a Config,
+            _clients: &'a sito_clients::ClientsConfig,
+        ) -> PrepareFuture<'a> {
+            Box::pin(async move {
+                Ok(PreparedHooks {
+                    dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
+                    commit: Box::new(()),
+                })
+            })
+        }
+
+        fn commit(&self, _prepared: PreparedHooks) -> ApplyFuture<'_> {
+            let call = self
+                .commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 0 {
+                    Ok(())
+                } else {
+                    Err(ApplyError::Internal(
+                        "injected rollback commit failure".to_string(),
+                    ))
+                }
+            })
+        }
     }
 
     #[test]
@@ -2751,40 +2859,6 @@ mod tests {
     /// configuration and `config.toml` may now disagree.
     #[tokio::test]
     async fn test_persist_rollback_failure_marks_readiness_not_ready() {
-        struct FailRollbackCommitHooks {
-            commits: std::sync::atomic::AtomicUsize,
-        }
-
-        impl ConfigApplyHooks for FailRollbackCommitHooks {
-            fn prepare<'a>(
-                &'a self,
-                cfg: &'a Config,
-                _clients: &'a sito_clients::ClientsConfig,
-            ) -> PrepareFuture<'a> {
-                Box::pin(async move {
-                    Ok(PreparedHooks {
-                        dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
-                        commit: Box::new(()),
-                    })
-                })
-            }
-
-            fn commit(&self, _prepared: PreparedHooks) -> ApplyFuture<'_> {
-                let call = self
-                    .commits
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async move {
-                    if call == 0 {
-                        Ok(())
-                    } else {
-                        Err(ApplyError::Internal(
-                            "injected rollback commit failure".to_string(),
-                        ))
-                    }
-                })
-            }
-        }
-
         let temp_dir = crate::test_support::temp_dir("sito_cfg_persist_rollback_diverged");
         let mut ctx = crate::test_support::mock_context(&temp_dir).await;
         ctx.config_path = std::path::PathBuf::from("/proc/forbidden_diverged_test/config.toml");
@@ -2794,9 +2868,7 @@ mod tests {
         candidate.upstream.servers = vec!["9.9.9.9".to_string()];
         candidate.dns.cache.min_ttl = original.dns.cache.min_ttl.saturating_add(7);
         let document = toml::to_string_pretty(&candidate).unwrap();
-        let hooks = FailRollbackCommitHooks {
-            commits: std::sync::atomic::AtomicUsize::new(0),
-        };
+        let hooks = FailRollbackCommitHooks::new();
 
         let error = apply_and_persist_document(
             &ctx,
@@ -2832,6 +2904,127 @@ mod tests {
         assert_eq!(
             ctx.config.load().upstream.servers,
             vec!["9.9.9.9".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ha")]
+    fn oversized_web_candidate(original: &Config) -> (Config, String) {
+        let mut candidate = original.clone();
+        // A hot field that survives HA sanitization and pushes the signed
+        // bundle over the 1 MiB replication limit.
+        candidate.web = Some(
+            toml::from_str(&format!(
+                "public_url = \"https://example.test/{}\"",
+                "x".repeat(1_100_000)
+            ))
+            .unwrap(),
+        );
+        let document = toml::to_string_pretty(&candidate).unwrap();
+        assert!(
+            document.len() > 1024 * 1024,
+            "the oversized fixture must exceed the 1 MiB replication limit"
+        );
+        (candidate, document)
+    }
+
+    #[cfg(feature = "ha")]
+    async fn master_context_for_oversized(
+        temp_dir: &std::path::Path,
+        label: &str,
+    ) -> crate::state::ServerContext {
+        let mut ctx = crate::test_support::mock_context(temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            label.to_string(),
+            0,
+            std::sync::Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        ctx
+    }
+
+    /// An oversized bundle whose in-memory rollback also fails must not claim
+    /// the previous configuration is active: the live runtime may still be the
+    /// rejected candidate while the previous document was restored on disk.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_oversized_bundle_rollback_failure_marks_readiness_not_ready() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_oversized_rollback_diverged");
+        let ctx = master_context_for_oversized(&temp_dir, "oversized-rollback-test").await;
+
+        let original = (**ctx.config.load()).clone();
+        let (candidate, document) = oversized_web_candidate(&original);
+        let hooks = FailRollbackCommitHooks::new();
+
+        let error = apply_and_persist_document(
+            &ctx,
+            &candidate,
+            &document,
+            FilterApply::Sync,
+            Some(&hooks),
+        )
+        .await
+        .expect_err("the oversized publish and its rollback must both fail");
+
+        assert_eq!(error.status, 500, "{error:?}");
+        assert_eq!(error.error_type, "urn:sito:config:diverged");
+        assert!(
+            error.detail.contains("oversized HA bundle")
+                && error.detail.contains("rollback")
+                && error.detail.contains("injected rollback commit failure"),
+            "the detail must name the oversized bundle and the failed rollback: {}",
+            error.detail
+        );
+        let listeners = ctx.readiness.listeners();
+        assert!(
+            !listeners.ready,
+            "a diverged node must not report readiness"
+        );
+        assert_eq!(listeners.code, Some("config_divergence"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The file-watcher variant has the same divergence contract: the external
+    /// file is never rewritten, but a failed live rollback must be truthful.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_oversized_watcher_apply_rollback_failure_reports_divergence() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_oversized_watcher_diverged");
+        let ctx = master_context_for_oversized(&temp_dir, "oversized-watcher-test").await;
+
+        let original = (**ctx.config.load()).clone();
+        let (_candidate, document) = oversized_web_candidate(&original);
+        tokio::fs::write(&ctx.config_path, &document).await.unwrap();
+        let hooks = FailRollbackCommitHooks::new();
+
+        let outcome =
+            apply_config_document_event(&ctx, &document, FilterApply::Sync, Some(&hooks)).await;
+
+        let ConfigFileApplyOutcome::Rejected(error) = outcome else {
+            panic!("an oversized watcher apply must be rejected, got {outcome:?}");
+        };
+        assert_eq!(error.status, 500, "{error:?}");
+        assert_eq!(error.error_type, "urn:sito:config:diverged");
+        assert!(
+            error.detail.contains("injected rollback commit failure")
+                && error.detail.contains("external file was not rewritten"),
+            "the detail must explain the preserved file and failed rollback: {}",
+            error.detail
+        );
+        let listeners = ctx.readiness.listeners();
+        assert!(
+            !listeners.ready,
+            "a diverged node must not report readiness"
+        );
+        assert_eq!(listeners.code, Some("config_divergence"));
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            document,
+            "the watcher must never rewrite the operator's file"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);

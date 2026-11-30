@@ -482,11 +482,16 @@ pub struct ConfigUpdateResponse {
 /// Outcome of publishing a configuration to HA replica slaves.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct HaPublishStatus {
-    /// `queued`, `connected_no_delivery`, `no_slaves` or `failed`. Neither
-    /// `queued` nor `connected_no_delivery` is delivery proof; delivery is
-    /// confirmed by the slave ACK.
-    // `/config/reload` also returns `not_published` when it preserved
-    // restart-only fields and deliberately skipped the HA publish.
+    /// `queued`, `connected_no_delivery`, `no_slaves`, `failed` or
+    /// `not_published`. Neither `queued` nor `connected_no_delivery` is
+    /// delivery proof; delivery is confirmed by the slave ACK.
+    ///
+    /// `not_published` is returned by `POST /api/v2/config/reload` when the
+    /// document changed restart-only fields: the live runtime keeps the
+    /// previous values until a restart and the document is deliberately not
+    /// published to HA slaves. The whole `ha_publish` object is omitted when
+    /// the node has no active HA coordinator, so `not_published` never claims
+    /// an HA publish that could not happen.
     pub status: String,
     /// Human-readable failure reason. Never contains secret material.
     #[serde(default, skip_serializing_if = "Option::is_none")]

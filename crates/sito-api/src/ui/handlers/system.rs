@@ -50,9 +50,11 @@ pub async fn system_reload_handler(
             );
         }
     };
-    // One shared apply/publish path with the REST reload and file watcher:
-    // deep validation, rollback on failure, D8 HA semantics, and oversized
-    // bundle rollback all behave identically here.
+    // Reuses the watcher/file-apply path (deep validation, rollback on
+    // failure, D8 HA semantics, oversized-bundle handling), but it is not
+    // identical to the REST reload: both reject restart-only, fenced and
+    // slave-shared documents with 409 here, while `POST /api/v2/config/reload`
+    // preserves restart-only fields and returns 200 with `restart_required`.
     match apply_config_document_event(&ctx, &toml_str, FilterApply::Sync, hooks.as_dyn()).await {
         ConfigFileApplyOutcome::SelfWriteIgnored | ConfigFileApplyOutcome::Applied(_) => {
             Redirect::to("/system").into_response()

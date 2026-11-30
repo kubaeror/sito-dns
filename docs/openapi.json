@@ -6294,7 +6294,7 @@
           },
           "status": {
             "type": "string",
-            "description": "`queued`, `connected_no_delivery`, `no_slaves` or `failed`. Neither\n`queued` nor `connected_no_delivery` is delivery proof; delivery is\nconfirmed by the slave ACK."
+            "description": "`queued`, `connected_no_delivery`, `no_slaves`, `failed` or\n`not_published`. Neither `queued` nor `connected_no_delivery` is\ndelivery proof; delivery is confirmed by the slave ACK.\n\n`not_published` is returned by `POST /api/v2/config/reload` when the\ndocument changed restart-only fields: the live runtime keeps the\nprevious values until a restart and the document is deliberately not\npublished to HA slaves. The whole `ha_publish` object is omitted when\nthe node has no active HA coordinator, so `not_published` never claims\nan HA publish that could not happen."
           }
         }
       },
