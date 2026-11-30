@@ -820,7 +820,8 @@ token = "ha-token"
         let original = (**ctx.config.load()).clone();
         let mut oversized = original.clone();
         // Use a hot field that survives HA sanitization: `server.data_dir` is
-        // restart-only and would now be preserved (no publish attempted).
+        // restart-only, so a document changing it now fails closed with no
+        // apply and no publish (R-24), and no oversized bundle is built.
         oversized.web = Some(
             toml::from_str(&format!(
                 "public_url = \"https://example.test/{}\"",
@@ -1290,8 +1291,8 @@ token = "ha-token"
     }
 
     /// An invalid value in a restart-only field must be rejected by the same
-    /// deep validation as every other write path. Preserving the previous
-    /// value for the runtime must not hide a file that would fail at the next
+    /// deep validation as every other write path. Returning 200 without
+    /// applying the document must not hide a file that would fail at the next
     /// process restart.
     ///
     /// `web.port = 0` is caught by `Config::from_toml_str` itself; the invalid
