@@ -319,6 +319,9 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
 
         if unsafe { libc::geteuid() } != 0 {
+            eprintln!(
+                "skipping test_private_file_write_preserves_foreign_owner_as_root: requires root; run this test as root with --nocapture"
+            );
             return;
         }
 

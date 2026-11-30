@@ -143,7 +143,8 @@ after the original 2.0.0 sign-off. Plan A fixed the findings without changing
   node with an active HA coordinator the response reports
   `ha_publish.status = "not_published"`; a node with no active coordinator omits
   `ha_publish` entirely. A hot-only document keeps the normal apply/publish
-  path.
+  path. Background publish retries now take the apply lock per attempt
+  (R-25), so a retry cannot publish a stale snapshot behind a concurrent apply.
 - **Mechanical:** the function-size gate now measures `[u8; 32]` signatures;
   subscription-client failures are surfaced; test crypto helpers are
   feature-gated; runtime panic paths were replaced with fail-closed errors;

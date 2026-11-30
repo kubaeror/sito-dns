@@ -18,7 +18,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   file-watcher gates (S2), apply-lock scope and fail-closed restart-only reload
   (S3, R-24), cache resize/flush resurrection (S4), unwatermarked HA apply
   rollback (S5), persist-rollback divergence readiness (S6) and the terminal
-  idempotent generation-conflict `409` wording (S7). Replace runtime
+  idempotent generation-conflict `409` wording (S7). Serialize background HA
+  publish retries with the apply lock (R-25). Replace runtime
   panic/`unreachable!` paths with fail-closed errors and surface
   subscription-client build failures.
 - Function-size gate now measures signatures containing `[u8; 32]`; the

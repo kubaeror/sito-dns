@@ -904,6 +904,19 @@ impl ServerContext {
         }
     }
 
+    /// Publishes the current generation while holding the config apply lock.
+    ///
+    /// The background retry loop runs outside an apply request, so without this
+    /// lock it could read `config.toml` and publish a snapshot behind a
+    /// concurrent apply, replacing a newer bundle with a stale one (R-25).
+    /// Taking the lock per attempt keeps each retry coherent with the writer
+    /// that currently owns the apply/persist transaction.
+    #[cfg(feature = "ha")]
+    async fn publish_bundle_serialized(&self) -> Result<PublishOutcome, HaError> {
+        let _apply_guard = self.lock_config_apply().await;
+        self.publish_bundle().await
+    }
+
     /// Schedules one bounded background retry loop with exponential backoff.
     ///
     /// The local configuration has already been persisted by the caller and
@@ -928,7 +941,7 @@ impl ServerContext {
             let mut delay = initial_delay;
             for attempt in 1..=5 {
                 tokio::time::sleep(delay).await;
-                match retry_ctx.publish_bundle().await {
+                match retry_ctx.publish_bundle_serialized().await {
                     Ok(outcome) => {
                         tracing::info!(
                             attempt,
@@ -1099,6 +1112,63 @@ mod tests {
         assert!(
             second_report.retry_at.is_none(),
             "REST retry_at must be omitted while the existing loop owns the schedule"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-25: the background publish retry must take the apply lock for each
+    /// attempt. While another writer holds the lock, the retry is parked; the
+    /// pre-fix retry read and published the stale document immediately.
+    #[cfg(feature = "ha")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_publish_retry_waits_for_apply_lock() {
+        let temp_dir = crate::test_support::temp_dir("sito_ha_retry_apply_lock");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "retry-apply-lock-test".to_string(),
+            0,
+            Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        let coordinator = ctx
+            .master_coordinator
+            .as_ref()
+            .expect("test coordinator")
+            .clone();
+
+        let apply_guard = ctx.lock_config_apply().await;
+        let retry_ctx = ctx.clone();
+        let mut retry_publish =
+            tokio::spawn(async move { retry_ctx.publish_bundle_serialized().await });
+
+        // The fixed retry path is parked on the lock. A pre-fix path ignores
+        // it and finishes this publish while the guard is still held.
+        let finished_while_apply_held =
+            tokio::time::timeout(Duration::from_millis(500), &mut retry_publish).await;
+        assert!(
+            finished_while_apply_held.is_err(),
+            "the retry publish must not finish while another writer holds the apply lock"
+        );
+        assert_eq!(
+            coordinator.get_current_version(),
+            0,
+            "no bundle may be published behind the held apply lock"
+        );
+
+        drop(apply_guard);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), retry_publish)
+            .await
+            .expect("the retry publish must complete after the apply lock is released")
+            .expect("the retry task must not panic")
+            .expect("the retry publish must succeed");
+        assert_eq!(outcome, PublishOutcome::NoSlaves);
+        assert_eq!(
+            coordinator.get_current_version(),
+            1,
+            "the retry must publish the coherent current generation once the lock is free"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
