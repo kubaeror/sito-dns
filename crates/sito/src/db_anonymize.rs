@@ -5,12 +5,13 @@
 //! outcome and entry point, so `sito::cli::run_db_anonymize` remains the public
 //! path used by `main`.
 
-use crate::db_maintenance::{
-    DB_MIGRATE_LOCK_FILE, FileOwner, OwnershipGuard, acquire_db_migration_lock, file_owner,
-    inspect_anonymize_without_writes, inspect_db_without_writes, migration_created_paths,
-    restore_ownership,
+use crate::cli::{
+    ConfigReadContext, StatsDbOpenContext, open_stats_db_owned, read_validated_config_for,
 };
-use sito_core::config::Config;
+use crate::db_maintenance::{
+    DB_MIGRATE_LOCK_FILE, FileOwner, acquire_db_migration_lock, file_owner,
+    inspect_anonymize_without_writes, inspect_db_without_writes, restore_ownership,
+};
 use sito_stats::{ANONYMIZE_QUERYLOG_CHUNK_ROWS, MigrationMode, StatsDb, StatsOpenOptions};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -132,42 +133,31 @@ async fn run_anonymize_apply(
     let inspection = inspect_db_without_writes(db_path).await?;
     ensure_anonymize_schema_current(db_path, inspection.found, inspection.supported)?;
 
-    let owned_paths = migration_created_paths(db_path, data_dir, None);
-    let _owner_guard = OwnershipGuard::new(owned_paths.clone(), owner);
-    let open_result = StatsDb::open_with_options(
+    let (db, _owner_guard) = open_stats_db_owned(
         db_path,
-        StatsOpenOptions {
-            // Never migrate implicitly here: the operator runs `db migrate`
-            // explicitly. Opening a current database still ensures the empty
-            // additive `stats_dirty_hours` table (and its startup marker
-            // cleanup) may touch metadata, but no `query_log` row is rewritten
-            // before the first anonymization chunk is committed.
-            migration_mode: MigrationMode::RequireCurrent,
-            rollup_client_names,
+        data_dir,
+        owner,
+        StatsDbOpenContext {
+            purpose: "anonymization",
+            failure_note: " No query_log rows were changed.",
+        },
+        || {
+            StatsDb::open_with_options(
+                db_path,
+                StatsOpenOptions {
+                    // Never migrate implicitly here: the operator runs
+                    // `db migrate` explicitly. Opening a current database still
+                    // ensures the empty additive `stats_dirty_hours` table (and
+                    // its startup marker cleanup) may touch metadata, but no
+                    // `query_log` row is rewritten before the first
+                    // anonymization chunk is committed.
+                    migration_mode: MigrationMode::RequireCurrent,
+                    rollup_client_names,
+                },
+            )
         },
     )
-    .await;
-    let ownership = restore_ownership(&owned_paths, owner);
-
-    let db = match open_result {
-        Ok(db) => {
-            ownership?;
-            db
-        }
-        Err(e) => {
-            let ownership_note = match ownership {
-                Ok(()) => String::new(),
-                Err(ownership_error) => {
-                    format!(" Restoring file ownership also failed: {ownership_error}")
-                }
-            };
-            anyhow::bail!(
-                "Failed to open stats database '{}' for anonymization: {e}.{ownership_note} \
-                 No query_log rows were changed.",
-                db_path.display()
-            );
-        }
-    };
+    .await?;
 
     let started = Instant::now();
     let report = match db.anonymize_query_log(ANONYMIZE_QUERYLOG_CHUNK_ROWS).await {
@@ -258,15 +248,7 @@ pub async fn run_db_anonymize(
         );
     }
 
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-    let config = Config::from_toml_str(&content)
-        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
+    let config = read_validated_config_for(config_path, ConfigReadContext::ValidationBare)?;
 
     let data_dir = &config.server.data_dir;
     let db_path = data_dir.join("stats.db");

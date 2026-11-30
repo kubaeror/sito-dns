@@ -33,6 +33,127 @@ pub use ha::{
 /// systemd unit.
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/sito/config.toml";
 
+/// Error-text style for a configuration read/parse failure.
+///
+/// The commands historically disagreed on whether the parse error names the
+/// path; the shared reader keeps each existing message so scripts and operator
+/// guidance are unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigReadContext {
+    /// `Configuration validation failed for '<path>': ...`
+    Validation,
+    /// `Configuration validation failed: ...` (maintenance commands).
+    ValidationBare,
+    /// `Refusing to update: ...` (the update policy must fail closed).
+    UpdatePolicy,
+}
+
+/// Reads a configuration document with the context's historical read error.
+pub(crate) fn read_config_document(
+    path: &Path,
+    context: ConfigReadContext,
+) -> Result<String, anyhow::Error> {
+    std::fs::read_to_string(path).map_err(|e| match context {
+        ConfigReadContext::UpdatePolicy => anyhow::anyhow!(
+            "Refusing to update: cannot read configuration '{}' to determine the update policy: {e}",
+            path.display()
+        ),
+        ConfigReadContext::Validation | ConfigReadContext::ValidationBare => anyhow::anyhow!(
+            "Failed to read configuration file '{}': {e}",
+            path.display()
+        ),
+    })
+}
+
+/// Parses a configuration document with the context's historical error text.
+pub(crate) fn validate_config_document(
+    path: &Path,
+    content: &str,
+    context: ConfigReadContext,
+) -> Result<Config, anyhow::Error> {
+    Config::from_toml_str(content).map_err(|e| match context {
+        ConfigReadContext::Validation => anyhow::anyhow!(
+            "Configuration validation failed for '{}': {e}",
+            path.display()
+        ),
+        ConfigReadContext::ValidationBare => {
+            anyhow::anyhow!("Configuration validation failed: {e}")
+        }
+        ConfigReadContext::UpdatePolicy => anyhow::anyhow!(
+            "Refusing to update: configuration '{}' is invalid: {e}",
+            path.display()
+        ),
+    })
+}
+
+/// Reads and validates a configuration file with the standard CLI messages.
+pub(crate) fn read_validated_config(path: &Path) -> Result<Config, anyhow::Error> {
+    read_validated_config_for(path, ConfigReadContext::Validation)
+}
+
+/// [`read_validated_config`] with an explicit historical error style.
+pub(crate) fn read_validated_config_for(
+    path: &Path,
+    context: ConfigReadContext,
+) -> Result<Config, anyhow::Error> {
+    let content = read_config_document(path, context)?;
+    validate_config_document(path, &content, context)
+}
+
+/// Context for [`open_stats_db_owned`]'s historical failure message.
+pub(crate) struct StatsDbOpenContext<'a> {
+    /// Command purpose inserted after `for` (`clearing`, `anonymization`).
+    pub purpose: &'a str,
+    /// Optional trailing guidance, including its leading space.
+    pub failure_note: &'a str,
+}
+
+/// Opens the stats database and restores the ownership of every file the open
+/// could have created or touched.
+///
+/// The returned [`OwnershipGuard`] must stay alive for the caller's operation
+/// so late-created WAL/SHM/salt files are also handed back to the service
+/// user on drop.
+pub(crate) async fn open_stats_db_owned<F, Fut>(
+    db_path: &Path,
+    data_dir: &Path,
+    owner: Option<crate::db_maintenance::FileOwner>,
+    context: StatsDbOpenContext<'_>,
+    open: F,
+) -> Result<(StatsDb, OwnershipGuard), anyhow::Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<StatsDb, sito_stats::StatsError>>,
+{
+    let owned_paths = migration_created_paths(db_path, data_dir, None);
+    let guard = OwnershipGuard::new(owned_paths.clone(), owner);
+    let open_result = open().await;
+    // The guard also retries on drop, but this explicit pass surfaces a chown
+    // failure to the command instead of swallowing it.
+    let ownership = restore_ownership(&owned_paths, owner);
+
+    match open_result {
+        Ok(db) => {
+            ownership?;
+            Ok((db, guard))
+        }
+        Err(e) => {
+            let ownership_note = match ownership {
+                Ok(()) => String::new(),
+                Err(ownership_error) => {
+                    format!(" Restoring file ownership also failed: {ownership_error}")
+                }
+            };
+            Err(anyhow::anyhow!(
+                "Failed to open stats database '{}' for {}: {e}.{ownership_note}{}",
+                db_path.display(),
+                context.purpose,
+                context.failure_note
+            ))
+        }
+    }
+}
+
 /// Resolves the configuration path for server-side commands.
 ///
 /// `--config` always wins. Otherwise an existing `./config.toml` (development
@@ -473,21 +594,7 @@ pub enum LeaseAdminCommands {
 
 /// Executes the `check-config` subcommand.
 pub fn run_check_config(path: &Path) -> Result<(), anyhow::Error> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            path.display(),
-            e
-        )
-    })?;
-
-    let config = Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            path.display(),
-            e
-        )
-    })?;
+    let config = read_validated_config(path)?;
 
     if let Some(ref clients_val) = config.clients {
         let _: sito_clients::ClientsConfig = clients_val.clone().try_into().map_err(|e| {
@@ -794,15 +901,7 @@ pub async fn run_db_migrate(
     config_path: &Path,
     options: DbMigrateOptions,
 ) -> Result<DbMigrateOutcome, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-    let config = Config::from_toml_str(&content)
-        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
+    let config = read_validated_config_for(config_path, ConfigReadContext::ValidationBare)?;
 
     let data_dir = &config.server.data_dir;
     let db_path = data_dir.join("stats.db");
@@ -1021,15 +1120,7 @@ pub async fn run_clear_query_log(
     keep_aggregates: bool,
     force: bool,
 ) -> Result<u64, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-    let config = Config::from_toml_str(&content)
-        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
+    let config = read_validated_config_for(config_path, ConfigReadContext::ValidationBare)?;
     let data_dir = &config.server.data_dir;
     let db_path = data_dir.join("stats.db");
     if !db_path.is_file() {
@@ -1056,29 +1147,17 @@ pub async fn run_clear_query_log(
     )?;
 
     let stats = config.get_stats_config();
-    let owned_paths = migration_created_paths(&db_path, data_dir, None);
-    let _owner_guard = OwnershipGuard::new(owned_paths.clone(), owner);
-    let open_result =
-        StatsDb::open_with_rollup_client_names(&db_path, stats.rollup_client_names).await;
-    let ownership = restore_ownership(&owned_paths, owner);
-    let db = match open_result {
-        Ok(db) => {
-            ownership?;
-            db
-        }
-        Err(e) => {
-            let ownership_note = match ownership {
-                Ok(()) => String::new(),
-                Err(ownership_error) => {
-                    format!(" Restoring file ownership also failed: {ownership_error}")
-                }
-            };
-            anyhow::bail!(
-                "Failed to open stats database '{}' for clearing: {e}.{ownership_note}",
-                db_path.display()
-            );
-        }
-    };
+    let (db, _owner_guard) = open_stats_db_owned(
+        &db_path,
+        data_dir,
+        owner,
+        StatsDbOpenContext {
+            purpose: "clearing",
+            failure_note: "",
+        },
+        || StatsDb::open_with_rollup_client_names(&db_path, stats.rollup_client_names),
+    )
+    .await?;
     let deleted = db
         .delete_query_logs_with_policy(keep_aggregates, stats.rollup_client_names)
         .await?;
@@ -1334,22 +1413,10 @@ async fn probe_dns(addr: SocketAddr, timeout_ms: u64) -> Result<(), anyhow::Erro
 
 /// Executes the `backup` subcommand.
 pub fn run_backup(config_path: &Path, output: Option<&Path>) -> Result<PathBuf, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    let content = read_config_document(config_path, ConfigReadContext::Validation)?;
 
     // Pre-validate before backing up
-    Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    validate_config_document(config_path, &content, ConfigReadContext::Validation)?;
 
     let archive_bytes = sito_api::handlers::config::create_backup_archive(&content)?;
 
@@ -1552,18 +1619,7 @@ pub fn prepare_no_setup_bootstrap(
 /// falling back to `checksum-only` would silently disable signature
 /// enforcement on a host that had it enabled.
 fn load_update_config(config_path: &Path) -> Result<Config, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Refusing to update: cannot read configuration '{}' to determine the update policy: {e}",
-            config_path.display()
-        )
-    })?;
-    Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Refusing to update: configuration '{}' is invalid: {e}",
-            config_path.display()
-        )
-    })
+    read_validated_config_for(config_path, ConfigReadContext::UpdatePolicy)
 }
 
 /// Reads the update signature policy from `config_path`.
@@ -1841,21 +1897,7 @@ pub fn run_reset_admin_with_options(
     reset_all_users: bool,
     force: bool,
 ) -> Result<ResetAdminOutcome, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-
-    let config = Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    let config = read_validated_config(config_path)?;
 
     // Keep the returned guard alive through the writes below.
     let access = begin_reset(
@@ -1921,21 +1963,7 @@ pub fn run_reset_sessions_with_options(
     config_path: &Path,
     force: bool,
 ) -> Result<(), anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-
-    let config = Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    let config = read_validated_config(config_path)?;
 
     let data_dir = &config.server.data_dir;
     // Keep the returned guard alive through the writes below.
@@ -1984,6 +2012,115 @@ pub fn run_reset_sessions_with_options(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The shared config reader must keep the historical CLI messages: the
+    /// standard commands name the path, the maintenance commands keep their
+    /// path-less parse error, and `update` keeps its fail-closed policy text.
+    #[test]
+    fn test_cli_config_read_error_names_the_path() {
+        let dir = temp_config_dir("read_error");
+        let missing = dir.join("missing.toml");
+
+        let err = read_validated_config(&missing).expect_err("a missing config must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "Failed to read configuration file '{}'",
+                missing.display()
+            )),
+            "the read error must name the path: {message}"
+        );
+
+        let invalid = dir.join("invalid.toml");
+        std::fs::write(&invalid, "config_version = nope\n").unwrap();
+        let err = read_validated_config(&invalid).expect_err("an invalid config must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "Configuration validation failed for '{}'",
+                invalid.display()
+            )),
+            "the parse error must name the path: {message}"
+        );
+
+        let bare = read_validated_config_for(&invalid, ConfigReadContext::ValidationBare)
+            .expect_err("an invalid config must fail");
+        let bare = bare.to_string();
+        assert!(
+            bare.starts_with("Configuration validation failed: "),
+            "maintenance commands keep the path-less parse error: {bare}"
+        );
+        assert!(
+            !bare.contains(&invalid.display().to_string()),
+            "the bare style must not add the path: {bare}"
+        );
+
+        let update = read_validated_config_for(&missing, ConfigReadContext::UpdatePolicy)
+            .expect_err("a missing update config must fail");
+        let update = update.to_string();
+        assert!(
+            update.starts_with("Refusing to update: cannot read configuration"),
+            "update keeps its fail-closed policy text: {update}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed stats open still restores the ownership of every sidecar it
+    /// could have touched. The pre-existing salt is the observable witness.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cli_stats_open_error_restores_ownership() {
+        use std::os::unix::fs::{MetadataExt, chown};
+
+        let dir = temp_config_dir("stats_open_error");
+        let db_path = dir.join("stats.db");
+        // SQLite cannot open a directory as a database: the helper reaches its
+        // error path after computing the owned-path list.
+        std::fs::create_dir(&db_path).unwrap();
+        let salt = dir.join("stats-salt");
+        std::fs::write(&salt, b"test").unwrap();
+        let chowned = chown(&salt, Some(65534), Some(65534)).is_ok();
+        let before = std::fs::metadata(&salt).unwrap();
+        let expected = if chowned {
+            (65534, 65534)
+        } else {
+            (before.uid(), before.gid())
+        };
+        let owner = file_owner(&dir);
+
+        let Err(err) = open_stats_db_owned(
+            &db_path,
+            &dir,
+            owner,
+            StatsDbOpenContext {
+                purpose: "testing",
+                failure_note: "",
+            },
+            || StatsDb::open_with_rollup_client_names(&db_path, false),
+        )
+        .await
+        else {
+            panic!("a directory cannot be opened as a stats database");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "Failed to open stats database '{}' for testing",
+                db_path.display()
+            )),
+            "the open error must keep its historical context: {message}"
+        );
+
+        let meta = std::fs::metadata(&salt).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            expected,
+            "a failed open must restore the ownership of files it touched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_cli_no_setup_flag() {
