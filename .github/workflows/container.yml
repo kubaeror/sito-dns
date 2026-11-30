@@ -34,15 +34,13 @@ jobs:
 
       # Both compose files are shipped to users, so a syntax/typo regression
       # must fail before release. The HA file is validated only: its macvlan
-      # network needs a real parent interface and cannot run on a runner.
+      # network needs a real parent interface and cannot run on a runner. The
+      # static defaults/hardening regressions are owned by `ci.yml`'s
+      # `defaults` lane so they are not duplicated here.
       - name: Validate compose files
         run: |
           docker compose -f docker-compose.yml config >/dev/null
           docker compose -f docker-compose.ha.yml config >/dev/null
-      - name: Check shipped compose and systemd defaults
-        run: |
-          bash scripts/test-compose-defaults.sh
-          bash scripts/test-systemd-hardening.sh
 
   smoke:
     name: smoke

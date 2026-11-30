@@ -1,25 +1,20 @@
 //! Acceptance integration tests for Phase M5:
 //! REST API, Auth, Data Layer, OpenAPI, Metrics, and Hot-reload.
 
-use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::StreamExt;
 use sito::cli::{run_backup, run_restore};
-use sito_api::auth::{AuthManager, Role};
+use sito_api::auth::Role;
 use sito_api::handlers::config::extract_backup_archive;
 use sito_api::openapi::ApiDoc;
 use sito_api::state::ServerContext;
-use sito_cache::DnsCache;
 use sito_core::config::Config;
-use sito_filter::HostsFilterEngine;
 use sito_stats::anonymize::anonymize_ip;
-use sito_stats::{MetricsRegistry, QueryLogEntry, QueryLogWriter, StatsDb};
-use sito_upstream::UpstreamManager;
-use std::collections::HashMap;
+use sito_stats::{QueryLogEntry, QueryLogWriter};
+use sito_test::{TestAuthMode, TestContextBuilder};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -31,90 +26,17 @@ use utoipa::OpenApi;
 const TEST_ADMIN_PASSWORD: &str = "TestAdminPassword123!";
 
 async fn create_test_context(temp_dir: &Path) -> (ServerContext, PathBuf, QueryLogWriter) {
-    let db_path = temp_dir.join("test_stats.db");
-    let stats_db = StatsDb::open(&db_path).await.unwrap();
-    let querylog_writer = QueryLogWriter::spawn(stats_db.clone(), 1000);
-    let querylog_sender = querylog_writer.sender();
-    let metrics = MetricsRegistry::new("0.1.0", "test-commit");
-
-    let config_path = temp_dir.join("config.toml");
     let mut config = Config::default();
-    config.server.data_dir = temp_dir.to_path_buf();
     // This test exercises the REST/RBAC surface, not filtering. Filtering
     // enabled with zero sources now fails closed.
     config.filtering.enabled = false;
-    let config_toml = toml::to_string_pretty(&config).unwrap();
-    tokio::fs::write(&config_path, &config_toml).await.unwrap();
-
-    let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-    let cache = Arc::new(DnsCache::new(config.dns.cache.clone()));
-    let filter =
-        Arc::new(HostsFilterEngine::init(config.filtering.clone(), temp_dir.to_path_buf()).await);
-    let bootstrap = sito_upstream::BootstrapResolver::new(
-        vec!["127.0.0.1".parse().unwrap()],
-        Duration::from_secs(1),
-    );
-    let upstream = Arc::new(
-        UpstreamManager::from_config(&config.upstream, &bootstrap)
-            .await
-            .unwrap(),
-    );
-    let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-        Default::default(),
-    ))));
-    let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-        Default::default(),
-    ))));
-
-    let auth_mgr = Arc::new(AuthManager::new());
-    auth_mgr
-        .update_user_password("admin", TEST_ADMIN_PASSWORD)
+    let built = TestContextBuilder::new(temp_dir.to_path_buf())
+        .config(config)
+        .auth_mode(TestAuthMode::Password(TEST_ADMIN_PASSWORD.to_string()))
+        .stats_writer_capacity(1000)
+        .build()
         .await;
-
-    let runtime = Arc::new(sito_runtime::RuntimeState::new(
-        config_arc.clone(),
-        clients.clone(),
-        rewrites.clone(),
-    ));
-    let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-        Arc::new(
-            sito_clients::ParentalRegistry::try_bundled()
-                .expect("bundled parental lists must load"),
-        ),
-        Arc::new(sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load")),
-    ));
-    let ctx = ServerContext {
-        config: config_arc,
-        runtime,
-        runtime_lists,
-        config_path: config_path.clone(),
-        auth_mgr,
-        stats_db,
-        idempotency: sito_api::idempotency::IdempotencyStore::disabled(),
-        querylog_sender,
-        metrics,
-        filter,
-        cache,
-        upstream,
-        clients,
-        rewrites,
-        start_time: Instant::now(),
-        restore_tokens: Arc::new(Mutex::new(HashMap::new())),
-        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-        ha_write_gate: std::sync::Arc::new(sito_api::state::HaWriteGate::new()),
-        promotion_status: Default::default(),
-        promoted_master_coordinator: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        master_coordinator: None,
-        slave_tracker: None,
-        resync_sender: None,
-        setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        readiness: Arc::new(sito_api::readiness::ReadinessState::default()),
-        cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-        acme_challenges: None,
-        dns_starter: None,
-    };
-
-    (ctx, config_path, querylog_writer)
+    (built.ctx, built.config_path, built.querylog_writer)
 }
 
 /// 1. Acceptance test: OpenAPI contract coverage & validation

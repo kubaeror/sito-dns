@@ -48,6 +48,7 @@ jobs:
       api: ${{ steps.filter.outputs.api }}
       contrib: ${{ steps.filter.outputs.contrib }}
       container: ${{ steps.filter.outputs.container }}
+      defaults: ${{ steps.filter.outputs.defaults }}
       deps: ${{ steps.filter.outputs.deps }}
       fuzz: ${{ steps.filter.outputs.fuzz }}
       workflows: ${{ steps.filter.outputs.workflows }}
@@ -105,6 +106,15 @@ jobs:
               - 'scripts/check_migration_guide.py'
               - 'scripts/test_check_migration_guide.py'
               - 'scripts/check_markdown_links.py'
+              # The reference is checked against these Rust structs, so a code
+              # change can drift it without touching docs/.
+              - 'crates/sito-core/src/config/**'
+              - 'crates/sito-core/config-v1-to-v2-map.toml'
+              - 'crates/sito-clients/src/config.rs'
+              - 'crates/sito-clients/src/routeros.rs'
+              - 'crates/sito-clients/src/runtime_lists.rs'
+              - 'crates/sito-rewrites/src/config.rs'
+              - 'crates/sito-ha-types/src/config.rs'
             api:
               - 'docs/openapi.json'
               - 'crates/sito-api/**'
@@ -118,6 +128,19 @@ jobs:
               - 'docker-compose*.yml'
               - 'config.example.toml'
               - 'contrib/systemd/**'
+            # Static deployment-default checks. Their inputs span container
+            # artifacts, the installer and the installation docs, so they get a
+            # cheap dedicated lane instead of running in two heavy lanes.
+            defaults:
+              - 'Dockerfile'
+              - 'Dockerfile.*'
+              - '.dockerignore'
+              - 'docker-compose*.yml'
+              - 'contrib/systemd/**'
+              - 'contrib/install.sh'
+              - 'docs/installation.md'
+              - 'scripts/test-compose-defaults.sh'
+              - 'scripts/test-systemd-hardening.sh'
             deps:
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -145,21 +168,8 @@ jobs:
             echo "force=false" >> "$GITHUB_OUTPUT"
           fi
 
-  fmt:
-    name: fmt
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.force == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        with:
-          toolchain: 1.99.1
-          components: rustfmt
-      - name: Check code formatting
-        run: cargo fmt --all --check
-
+  # Formatting and linting share one checkout/toolchain. `ci-gate` remains the
+  # single required check; `fmt` was not a separately required job name.
   clippy:
     name: clippy
     needs: changes
@@ -171,8 +181,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: 1.99.1
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check code formatting
+        run: cargo fmt --all --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
@@ -198,13 +210,9 @@ jobs:
         run: python3 scripts/generate-catalog.py --check
       - name: Verify docs/openapi.json is up to date
         run: git diff --exit-code docs/openapi.json
-      - name: Verify configuration reference matches the config structs
-        run: python3 scripts/check_config_reference.py --github
-      - name: Test the documentation checkers
-        run: |
-          python3 scripts/test_check_config_reference.py
-          python3 scripts/check_migration_guide.py --github
-          python3 scripts/test_check_migration_guide.py
+      # The config-reference and migration-guide checkers live once in the
+      # `docs-check` lane, which also runs for code changes (the reference is
+      # derived from the Rust config structs).
       - name: Verify best-effort error swallowing is reviewed
         run: bash scripts/check-error-swallowing.sh
       - name: Verify production module and function size budgets
@@ -229,7 +237,7 @@ jobs:
   # `--all-features` and therefore actually executes them.
   #
   # This tests the crates whose feature graphs changed instead of repeating the
-  # full `cargo test --workspace` from `test`: `fmt`, `clippy` and `test` keep
+  # full `cargo test --workspace` from `test`: `clippy` (formatting + lint) and `test` keep
   # the whole workspace covered, while these crates own the no-HA code paths a
   # default build ships.
   ha-matrix:
@@ -456,10 +464,6 @@ jobs:
         run: bash contrib/tests/test-installer.sh
       - name: Test the archived-installer E2E wiring
         run: bash scripts/test-installer-archive-e2e.sh
-      - name: Test compose and systemd defaults
-        run: |
-          bash scripts/test-compose-defaults.sh
-          bash scripts/test-systemd-hardening.sh
       - name: Test release verification helpers
         run: |
           bash scripts/test-check-release-platforms.sh
@@ -472,10 +476,29 @@ jobs:
       - name: Compile the CI usage helper
         run: python3 -m py_compile scripts/ci_usage.py
 
+  # One owner for the shipped compose/systemd static regressions. The dedicated
+  # filter keeps the checks out of the two heavy lanes that used to duplicate
+  # them and covers the installer/doc inputs those scripts also read.
+  defaults:
+    name: defaults
+    needs: changes
+    if: needs.changes.outputs.defaults == 'true' || needs.changes.outputs.force == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test compose and systemd defaults
+        run: |
+          bash scripts/test-compose-defaults.sh
+          bash scripts/test-systemd-hardening.sh
+
   docs-check:
     name: docs-check
     needs: changes
-    if: (needs.changes.outputs.docs == 'true' || needs.changes.outputs.config_docs == 'true' || needs.changes.outputs.workflows == 'true' || needs.changes.outputs.force == 'true')
+    # Runs once for docs, config-struct/map changes, workflow edits, and any
+    # code change (the test-matrix names and config reference are derived from
+    # the tree). The `test` lane no longer repeats these checkers.
+    if: (needs.changes.outputs.docs == 'true' || needs.changes.outputs.config_docs == 'true' || needs.changes.outputs.code == 'true' || needs.changes.outputs.workflows == 'true' || needs.changes.outputs.force == 'true')
     permissions:
       contents: read
     uses: ./.github/workflows/docs.yml
@@ -547,7 +570,7 @@ jobs:
   ci-gate:
     name: ci-gate
     if: always()
-    needs: [changes, fmt, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, coverage, ha-matrix]
+    needs: [changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, coverage, ha-matrix, defaults]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

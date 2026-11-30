@@ -70,6 +70,20 @@ expect_job_absent() {
     fi
 }
 
+# Counts occurrences across every workflow so a duplicated step cannot hide in
+# another lane.
+expect_workflow_count() {
+    local pattern="$1" expected="$2" message="$3"
+    local count
+    count="$(grep -RhE -- "${pattern}" "${ROOT}"/.github/workflows/*.yml | wc -l | tr -d '[:space:]')"
+    if [ "${count}" != "${expected}" ]; then
+        echo "not ok - ${message} (expected ${expected}, found ${count})" >&2
+        failures=$((failures + 1))
+    else
+        echo "ok - ${message}"
+    fi
+}
+
 # Prints one `- name:` step body so a policy check cannot be satisfied by a
 # different step in the same job. Steps in this workflow are indented six
 # spaces and the body runs until the next step starts.
@@ -235,13 +249,35 @@ expect_match "${CI}" "needs.changes.outputs.workflows == 'true'" "contrib job ru
 
 # WP-1.9: the long fuzz/benchmark runs stay out of PR CI, but their structural
 # gates and the aggregate check must exist.
+# WP6/Task 16: formatting shares the clippy lane, the compose/systemd static
+# checks have one owner, and the documentation checkers moved out of `test`.
+expect_absent "${CI}" '^  fmt:' "the fmt job is merged into clippy"
+expect_job_match "${CI}" "clippy" 'cargo fmt --all --check' "clippy also checks formatting"
+expect_job_match "${CI}" "clippy" 'cargo clippy --workspace --all-targets --all-features --locked' "clippy still lints every target"
+expect_match "${CI}" '^  defaults:' "CI has one compose/systemd defaults job"
+expect_job_match "${CI}" "defaults" 'bash scripts/test-compose-defaults\.sh' "defaults job owns the compose defaults check"
+expect_job_match "${CI}" "defaults" 'bash scripts/test-systemd-hardening\.sh' "defaults job owns the systemd hardening check"
+expect_job_absent "${CI}" "contrib" 'bash scripts/test-compose-defaults\.sh' "contrib does not duplicate the compose defaults check"
+expect_job_absent "${CI}" "contrib" 'bash scripts/test-systemd-hardening\.sh' "contrib does not duplicate the systemd hardening check"
+expect_workflow_count 'bash scripts/test-compose-defaults\.sh' 1 "compose defaults run once across workflows"
+expect_workflow_count 'bash scripts/test-systemd-hardening\.sh' 1 "systemd hardening runs once across workflows"
+expect_job_absent "${CI}" "test" 'check_config_reference\.py' "the test lane does not duplicate the config-reference checker"
+expect_job_absent "${CI}" "test" 'check_migration_guide\.py' "the test lane does not duplicate the migration-guide checker"
+expect_job_absent "${CI}" "test" 'check_markdown_links\.py' "the test lane does not duplicate the Markdown link checker"
+expect_job_match "${CI}" "docs-check" "needs.changes.outputs.code == 'true'" "docs-check runs once for code changes"
 expect_match "${CI}" '^  bench-build:' "CI has a benchmark compile job"
 expect_match "${CI}" '^  fuzz-build:' "CI has a fuzz target build job"
 expect_match "${CI}" '^  hygiene:' "CI has a machete/udeps job"
 expect_match "${CI}" '^  coverage:' "CI has a coverage job"
 expect_match "${CI}" '^  ha-matrix:' "CI has a no-HA/HA feature matrix job"
 expect_job_match "${CI}" "ha-matrix" 'cargo tree -p sito -p sito-api -p sito-test --no-default-features' "the HA matrix asserts the default workspace crates are HA-free"
-expect_match "${CI}" 'needs: \[changes, fmt, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, coverage, ha-matrix\]' "ci-gate requires the new jobs"
+expect_match "${CI}" 'needs: \[changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, coverage, ha-matrix, defaults\]' "ci-gate requires the merged jobs"
+# Every gate name still exists as a job after the dedup; `ci-gate` remains the
+# single required check.
+for gate in changes clippy test build openapi contrib docs-check container-check \
+    security-check bench-build fuzz-build hygiene coverage ha-matrix defaults ci-gate; do
+    expect_match "${CI}" "^  ${gate}:" "required job ${gate} still exists"
+done
 expect_match "${CI}" 'cargo bench --workspace --all-features --locked --no-run' "CI compiles the benches"
 expect_absent "${FUZZ}" 'pull_request' "fuzzing is not a pull-request trigger"
 expect_absent "${BENCH}" 'pull_request' "the thresholded benchmark gate is not a pull-request trigger"

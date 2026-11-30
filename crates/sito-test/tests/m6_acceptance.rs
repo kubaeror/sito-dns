@@ -3,21 +3,15 @@
 #![allow(clippy::pedantic)]
 #![cfg(feature = "embed-ui")]
 
-use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use sito_api::auth::AuthManager;
 use sito_api::router::create_router;
 use sito_api::state::ServerContext;
-use sito_cache::DnsCache;
 use sito_core::config::Config;
-use sito_filter::HostsFilterEngine;
-use sito_stats::{MetricsRegistry, QueryLogWriter, StatsDb};
-use sito_upstream::UpstreamManager;
-use std::collections::HashMap;
+use sito_test::{TestAuthMode, TestContextBuilder};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 /// Non-default password used by router tests so the bootstrap-admin gate does
@@ -27,100 +21,26 @@ const TEST_ADMIN_PASSWORD: &str = "TestAdminPassword123!";
 async fn create_test_context() -> (ServerContext, PathBuf) {
     let temp_dir = std::env::temp_dir().join(format!("sito_m6_{}", rand::random::<u64>()));
     tokio::fs::create_dir_all(&temp_dir).await.unwrap();
-    let db_path = temp_dir.join("test_stats.db");
-    let stats_db = StatsDb::open(&db_path).await.unwrap();
-    let querylog_writer = QueryLogWriter::spawn(stats_db.clone(), 100);
-    let querylog_sender = querylog_writer.sender();
-    let metrics = MetricsRegistry::new("0.1.0", "test-commit");
-
-    let config_path = temp_dir.join("config.toml");
-    let mut config = Config::default();
-    config.server.data_dir = temp_dir.clone();
     // Self-contained filtering source: the wizard and background refresh must
     // never depend on a network blocklist (`big.oisd.nl`) in tests.
     let local_list = temp_dir.join("local-list.txt");
     tokio::fs::write(&local_list, "||ads.example^\n||tracker.example^\n")
         .await
         .unwrap();
+    let mut config = Config::default();
     config.filtering.lists = vec![sito_core::config::FilterListConfig {
         name: "Local".to_string(),
         url: format!("file://{}", local_list.display()),
         enabled: true,
         refresh_hours: None,
     }];
-    let config_toml = toml::to_string_pretty(&config).unwrap();
-    tokio::fs::write(&config_path, &config_toml).await.unwrap();
-
-    let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-    let cache = Arc::new(DnsCache::new(config.dns.cache.clone()));
-    let filter =
-        Arc::new(HostsFilterEngine::init(config.filtering.clone(), temp_dir.clone()).await);
-    let bootstrap = sito_upstream::BootstrapResolver::new(
-        vec!["127.0.0.1".parse().unwrap()],
-        Duration::from_secs(1),
-    );
-    let upstream = Arc::new(
-        UpstreamManager::from_config(&config.upstream, &bootstrap)
-            .await
-            .unwrap(),
-    );
-    let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-        Default::default(),
-    ))));
-    let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-        Default::default(),
-    ))));
-    let auth_mgr = Arc::new(AuthManager::new());
-    // Router tests run against a configured deployment, not the bootstrap
-    // state: use a non-default password so the setup gate stays out of the way.
-    auth_mgr
-        .update_user_password("admin", TEST_ADMIN_PASSWORD)
+    let built = TestContextBuilder::new(temp_dir)
+        .config(config)
+        .auth_mode(TestAuthMode::Password(TEST_ADMIN_PASSWORD.to_string()))
+        .embed_ui()
+        .build()
         .await;
-
-    let runtime = Arc::new(sito_runtime::RuntimeState::new(
-        config_arc.clone(),
-        clients.clone(),
-        rewrites.clone(),
-    ));
-    let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-        Arc::new(
-            sito_clients::ParentalRegistry::try_bundled()
-                .expect("bundled parental lists must load"),
-        ),
-        Arc::new(sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load")),
-    ));
-    let ctx = ServerContext {
-        config: config_arc,
-        runtime,
-        runtime_lists,
-        config_path,
-        auth_mgr,
-        stats_db,
-        idempotency: sito_api::idempotency::IdempotencyStore::disabled(),
-        querylog_sender,
-        metrics,
-        filter,
-        cache,
-        upstream,
-        clients,
-        rewrites,
-        start_time: Instant::now(),
-        restore_tokens: Arc::new(Mutex::new(HashMap::new())),
-        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-        ha_write_gate: std::sync::Arc::new(sito_api::state::HaWriteGate::new()),
-        promotion_status: Default::default(),
-        promoted_master_coordinator: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        master_coordinator: None,
-        slave_tracker: None,
-        resync_sender: None,
-        setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        readiness: Arc::new(sito_api::readiness::ReadinessState::default()),
-        cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-        acme_challenges: None,
-        dns_starter: None,
-    };
-
-    (ctx, temp_dir)
+    (built.ctx, built.temp_dir)
 }
 
 #[cfg(feature = "embed-ui")]

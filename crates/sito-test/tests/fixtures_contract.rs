@@ -2,12 +2,85 @@
 
 use std::time::Duration;
 
+use sito_api::auth::LoginResult;
+use sito_core::config::Config;
 use sito_test::fixtures::acme::MockHttp01Server;
 use sito_test::fixtures::dnssec::SignedZone;
 use sito_test::fixtures::tls::{
     CertificateFiles, days_until_expiration, expired_certificate, soon_to_expire_certificate,
     test_certificate,
 };
+use sito_test::{TestAuthMode, TestContextBuilder};
+
+/// M5/M6/M8/M10 previously carried four near-identical `ServerContext`
+/// builders. The shared builder must expose the fields they varied (setup
+/// pending, auth mode, idempotency, readiness, stats writer, metrics, embedded
+/// UI) so the acceptance suites can delete their copies without losing setup.
+#[tokio::test]
+async fn test_context_builder_sets_documented_acceptance_fields() {
+    let built = TestContextBuilder::unique("fixtures_context")
+        .configure(|config| config.filtering.enabled = false)
+        .auth_mode(TestAuthMode::Password("BuilderPassword123!".to_string()))
+        .setup_pending(true)
+        .idempotency(true)
+        .readiness_ready(true)
+        .stats_writer_capacity(1000)
+        .metrics("9.9.9", "builder")
+        .embed_ui()
+        .build()
+        .await;
+
+    assert_eq!(built.ctx.config.load().server.data_dir, built.temp_dir);
+    assert_eq!(built.ctx.config_path, built.temp_dir.join("config.toml"));
+    assert_eq!(built.config_path, built.ctx.config_path);
+    assert!(built.config_path.is_file());
+    let parsed =
+        Config::from_toml_str(&std::fs::read_to_string(&built.config_path).unwrap()).unwrap();
+    assert!(
+        !parsed.filtering.enabled,
+        "the builder must persist the caller's config, not a fresh default"
+    );
+    assert!(built.ctx.is_setup_pending());
+    assert!(
+        built.ctx.readiness_report().await.ready,
+        "the readiness option must publish listeners/TLS ready"
+    );
+    assert!(
+        built.ctx.idempotency.cleanup(100).await.is_ok(),
+        "the idempotency option must open the persistent store"
+    );
+    assert!(matches!(
+        built
+            .ctx
+            .auth_mgr
+            .login("admin", "BuilderPassword123!", "127.0.0.1")
+            .await,
+        LoginResult::Success(_)
+    ));
+    assert!(built.embedded_ui);
+
+    let _ = std::fs::remove_dir_all(&built.temp_dir);
+}
+
+/// The HA acceptance suite passes real coordinator/tracker/resync handles; the
+/// builder must keep them in the context instead of defaulting them to `None`.
+#[cfg(feature = "ha")]
+#[tokio::test]
+async fn test_context_builder_carries_ha_handles() {
+    let (resync_tx, _resync_rx) = tokio::sync::mpsc::channel(1);
+    let tracker = sito_ha::SlaveStatusTracker::new("builder-slave".to_string(), 0, None);
+    let built = TestContextBuilder::unique("fixtures_context_ha")
+        .configure(|config| config.filtering.enabled = false)
+        .slave_tracker(tracker)
+        .resync_sender(resync_tx)
+        .build()
+        .await;
+
+    assert!(built.ctx.slave_tracker.is_some());
+    assert!(built.ctx.resync_sender.is_some());
+
+    let _ = std::fs::remove_dir_all(&built.temp_dir);
+}
 
 #[test]
 fn tls_fixtures_cover_valid_expired_and_soon_to_expire_certificates() {

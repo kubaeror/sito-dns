@@ -16,13 +16,11 @@ use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use hickory_proto::rr::RecordType;
-use sito_api::auth::AuthManager;
 use sito_api::config_apply::{
     ApplyFuture, ConfigApplyHooks, ConfigFileApplyOutcome, FilterApply, apply_config_document_event,
 };
 use sito_api::router::create_router;
 use sito_api::state::ServerContext;
-use sito_cache::DnsCache;
 use sito_core::ClientContext;
 use sito_core::config::Config;
 use sito_filter::HostsFilterEngine;
@@ -32,15 +30,13 @@ use sito_ha::{
     generate_ha_certs, sanitize_config_for_bundle, scan_for_secrets, spawn_master_server,
     spawn_slave_worker, verify_and_unpack_push,
 };
-use sito_stats::{MetricsRegistry, QueryLogWriter, StatsDb};
-use sito_test::wait_until;
-use sito_upstream::UpstreamManager;
-use std::collections::HashMap;
+use sito_stats::MetricsRegistry;
+use sito_test::{TestAuthMode, TestContextBuilder, wait_until};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -201,111 +197,34 @@ async fn create_test_context(
     slave_track: Option<SlaveStatusTracker>,
     resync_tx: Option<tokio::sync::mpsc::Sender<()>>,
 ) -> (ServerContext, String, PathBuf) {
-    let temp_dir = std::env::temp_dir().join(format!("sito_m8_{}", rand::random::<u64>()));
-    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
-    let db_path = temp_dir.join("test_stats.db");
-    let stats_db = StatsDb::open(&db_path).await.unwrap();
-    let querylog_writer = QueryLogWriter::spawn(stats_db.clone(), 100);
-    let querylog_sender = querylog_writer.sender();
-    let metrics = MetricsRegistry::new("0.1.0", "test-m8");
-
-    let config_path = temp_dir.join("config.toml");
     let mut config = Config::default();
     config.server.role = role.to_string();
     config.server.instance_name = format!("{role}-test");
-    config.server.data_dir = temp_dir.clone();
     // These acceptance tests exercise HA, not filtering. The built-in defaults
     // have filtering enabled with zero sources, which is fail-closed and would
     // (correctly) make readiness false; disable it so the HA signal is what the
     // assertions measure.
     config.filtering.enabled = false;
-    let config_toml = toml::to_string_pretty(&config).unwrap();
-    tokio::fs::write(&config_path, &config_toml).await.unwrap();
 
-    let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-    // These acceptance tests exercise HA, not the DNS startup transaction.
-    // Publish the ready state a successfully started server would publish.
-    let readiness = sito_api::ReadinessState::default();
-    readiness.set_listeners_ready();
-    readiness.set_tls_ready();
-    let cache = Arc::new(DnsCache::new(config.dns.cache.clone()));
-    let filter = Arc::new(
-        HostsFilterEngine::init_with_observer(
-            config.filtering.clone(),
-            temp_dir.clone(),
-            Some(metrics.compile_observer()),
-        )
-        .await,
-    );
-    let bootstrap = sito_upstream::BootstrapResolver::new(
-        vec!["127.0.0.1".parse().unwrap()],
-        Duration::from_secs(1),
-    );
-    let upstream = Arc::new(
-        UpstreamManager::from_config(&config.upstream, &bootstrap)
-            .await
-            .unwrap(),
-    );
-    let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-        Default::default(),
-    ))));
-    let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-        Default::default(),
-    ))));
-    let auth_mgr = Arc::new(AuthManager::new());
-    auth_mgr
-        .update_user_password("admin", TEST_ADMIN_PASSWORD)
-        .await;
-    let (_meta, token_resp) = auth_mgr
-        .create_token("admin", sito_api::auth::Role::Admin, None)
-        .await
-        .expect("token");
-    let admin_token = token_resp.token;
-
-    let runtime = Arc::new(sito_runtime::RuntimeState::new(
-        config_arc.clone(),
-        clients.clone(),
-        rewrites.clone(),
-    ));
-    let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-        Arc::new(
-            sito_clients::ParentalRegistry::try_bundled()
-                .expect("bundled parental lists must load"),
-        ),
-        Arc::new(sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load")),
-    ));
-    let ctx = ServerContext {
-        config: config_arc,
-        runtime,
-        runtime_lists,
-        config_path,
-        auth_mgr,
-        stats_db,
-        idempotency: sito_api::idempotency::IdempotencyStore::disabled(),
-        querylog_sender,
-        metrics,
-        filter,
-        cache,
-        upstream,
-        clients,
-        rewrites,
-        start_time: Instant::now(),
-        restore_tokens: Arc::new(Mutex::new(HashMap::new())),
-        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-        ha_write_gate: std::sync::Arc::new(sito_api::state::HaWriteGate::new()),
-        promotion_status: Default::default(),
-        promoted_master_coordinator: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        master_coordinator: master_coord,
-        slave_tracker: slave_track,
-        resync_sender: resync_tx,
-        setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        readiness: Arc::new(readiness),
-        cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-        acme_challenges: None,
-        dns_starter: None,
-    };
-
-    (ctx, admin_token, temp_dir)
+    let mut builder = TestContextBuilder::unique("m8")
+        .config(config)
+        .auth_mode(TestAuthMode::Password(TEST_ADMIN_PASSWORD.to_string()))
+        .readiness_ready(true)
+        .filter_observer(true)
+        .metrics("0.1.0", "test-m8")
+        .admin_token();
+    if let Some(coordinator) = master_coord {
+        builder = builder.master_coordinator(coordinator);
+    }
+    if let Some(tracker) = slave_track {
+        builder = builder.slave_tracker(tracker);
+    }
+    if let Some(sender) = resync_tx {
+        builder = builder.resync_sender(sender);
+    }
+    let built = builder.build().await;
+    let admin_token = built.admin_token.expect("admin token");
+    (built.ctx, admin_token, built.temp_dir)
 }
 
 // ----------------------------------------------------------------------------

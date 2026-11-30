@@ -160,10 +160,40 @@ integration/unit suites; production timers are not listed.
 | `m8_acceptance` kill-mid-push 50 ms | A bounded delay to get a WebSocket write in flight; the assertion accepts either version so it cannot be flaky. |
 | `m6_acceptance` filter-refresh poll interval (50 ms) | A deadline-bounded condition poll; the loop exits on the observable state. |
 | `sito-stats` writer flush waits | The writer has no completion signal; the test polls the observable database state with a bound. |
+| `sito/src/pipeline/tests.rs` (1.1 s cache-TTL waits; 20–400 ms select/event windows) | The assertion observes a production tokio timer (cache expiry, coalescing, maintenance epoch). `ManualClock` would test a clock the pipeline does not read, so the wait is the behavior under test. |
+| `sito-ha/src/master/coordinator/tests.rs` and `sito/src/server/promotion.rs` (heartbeat, backoff and lease windows) | The production deadline drives the state transition being asserted; tests poll the observable state or drive the coordinator with the real timer. |
+| `sito/src/server/{tests,runtime,shutdown}.rs` (listener readiness, runtime retry, shutdown settle) | Startup/shutdown has no completion callback, so a short bounded sleep gives the watcher/listener a window before the observable assertion. |
+| `sito-transport` / `sito-upstream` unit tests that assert an elapsed-time budget or wait for a listener/event | The elapsed duration or arrival of the event is the behavior under test (timeout, retry budget, admission, startup). These are condition loops with a deadline, not fixed assertion delays. |
 
-All other test sleeps in `sito-test` were replaced with `wait_for`/event polls
-as part of WP-1.8. Production sleeps (timers, retry backoff, retention delays)
-are not test artifacts and are unchanged.
+WP-1.8 replaced the `sito-test` harness sleeps with `wait_for`/event polls; it
+did not remove every test sleep in the workspace. The remaining sleeps listed
+above are wall-clock timeout/clock tests of production timers or bounded
+retry/shutdown windows, not fixed assertion delays. Production sleeps (timers,
+retry backoff, retention delays) are not test artifacts and are unchanged.
+
+## Ignored tests
+
+The authoritative count is:
+
+```bash
+cargo test --workspace --all-features --locked -- --list --ignored
+```
+
+It reports **6 ignored tests** (2026-11-30): the four `sito-stats`
+`db::capacity_tests` scale cases (`test_100k_rows_anonymize_is_chunked_and_removes_pii`,
+`test_1m_rows_90_day_retention_flag_on_is_no_regression`,
+`test_1m_rows_90_day_retention_full_backlog`,
+`test_1m_rows_90_days_retention_clear_and_backdated`), the
+`sito-stats/tests/querylog_cursor_scale.rs`
+`test_1m_cursor_walk_completes_within_documented_bounds` case, and the
+`wait_for` doctest (marked `ignore` because it would wait on a real five-second
+budget). The scale cases are deliberate release-evidence runs, not default-CI
+tests:
+
+```bash
+cargo test -p sito-stats --all-features -- --ignored
+cargo test -p sito-stats --test querylog_cursor_scale -- --ignored --nocapture
+```
 
 ## Stability evidence
 

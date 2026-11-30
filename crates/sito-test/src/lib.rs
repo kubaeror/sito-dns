@@ -1,11 +1,13 @@
 //! Integration test harness and mock servers for sito.
 
 pub mod client;
+pub mod context;
 pub mod fixtures;
 pub mod harness;
 pub mod mock;
 
 pub use client::{DotConnection, TestDnsClient};
+pub use context::{TestAuthMode, TestContext, TestContextBuilder};
 pub use harness::{
     ReservedPort, ReservedUdpPort, TestServerInstance, generate_expired_test_cert,
     generate_test_cert, reserve_port, reserve_port_number, reserve_udp_port,

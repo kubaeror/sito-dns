@@ -10,7 +10,7 @@ benchmarks, the action pin policy, and the monthly runner-minute budget.
 
 | Workflow | File | Triggers | Purpose |
 |---|---|---|---|
-| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `fmt`, `clippy`, `test`, the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps), `coverage`, and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
+| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test`, the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps), `coverage`, and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
 | **Docs** | `docs.yml` | `workflow_call` from CI, `push` to `main` on docs/workflow paths, `workflow_dispatch` | Runs the configuration-reference nested/default/type/map check, the migration-guide breaking-change check, the internal Markdown link checker, the P0/P1 test-matrix name check, and the pinned `actionlint` container for `.github/workflows/**`. |
 | **Container** | `container.yml` | `workflow_call` from CI and Weekly, `push` to `main` on container paths, `workflow_dispatch` | Validates both Compose files, builds/smoke-tests the development `Dockerfile`, and builds `Dockerfile.release` with stub binaries. |
 | **Security** | `security.yml` | `workflow_call` from CI and Weekly, `push` to `main`, `workflow_dispatch` | Runs `cargo-deny check`. |
@@ -40,11 +40,11 @@ part of the required `ci-gate` check, not separate advisory workflows.
 | Change | Lanes that run |
 |---|---|
 | Docs only (`docs/**`, `**/*.md`, `LICENSE`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates) | `ci.yml`: `changes`, `docs-check`, `security-check`, `ci-gate`. `docs-check` calls `docs.yml`, which runs `meta` (config-reference nested/default/type/map checks when the reference or checker changes; the migration-guide breaking-change check; the internal link check over the repository's tracked Markdown; and the P0/P1 test-matrix name check). `security-check` calls `security.yml` (`cargo-deny`) on every PR/merge group, including docs-only changes. No Rust or Docker lanes. The `docs/openapi.json` exception below runs `openapi`. |
-| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `fmt`, `clippy`, `test`, `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `coverage`, `security-check`, `ci-gate`. |
+| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `clippy` (including `cargo fmt --all --check`), `test`, `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `coverage`, `docs-check` (the config-reference and test-matrix checkers run once here), `security-check`, `ci-gate`. |
 | OpenAPI spec only (`docs/openapi.json` without crate changes) | `ci.yml`: `changes`, `openapi`, `ci-gate`; `docs-check` also runs because the path is under `docs/`. |
 | API crate (`crates/sito-api/**`) | Full code lane. `openapi` is skipped because `test` already regenerates and diffs the spec. |
 | Contrib/scripts (`contrib/**`, `scripts/**`) | `ci.yml`: `changes`, `contrib`, `ci-gate`. `contrib` runs `shellcheck` on the installer and release helpers, the AdGuard converter fixture test, the offline archived-installer wiring test (`scripts/test-installer-archive-e2e.sh`), and the release-helper tests. The network archive E2E is not run here. The `test` lane runs the fuzz-manifest and benchmark-regression script tests when `scripts/**` changes. |
-| Container (`Dockerfile`, `Dockerfile.*`, `.dockerignore`, `docker-compose*.yml`, `config.example.toml`, `contrib/systemd/**`) | `ci.yml`: `changes`, `container-check`, `ci-gate`. `container-check` calls `container.yml` (`compose`, `smoke`, and `release-image`). |
+| Container (`Dockerfile`, `Dockerfile.*`, `.dockerignore`, `docker-compose*.yml`, `config.example.toml`, `contrib/systemd/**`) | `ci.yml`: `changes`, `container-check`, `defaults`, `ci-gate`. `container-check` calls `container.yml` (`compose` syntax validation, `smoke`, and `release-image`); the static compose/systemd defaults regressions are owned once by `defaults`, which also runs for `contrib/install.sh`, `docs/installation.md`, and the two check scripts. |
 | Dependencies (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `rust-toolchain.toml`) | `ci.yml`: the code lane plus `security-check`, `hygiene`, `ci-gate`; `security-check` calls `security.yml` (`cargo-deny`). `security-check` also runs on every pull request and merge group, independent of this filter, because a new advisory can affect an unchanged dependency set. `Cargo.*` and the toolchain also match the code classifier, so the full code lane runs as well. |
 | Workflow files (`.github/workflows/**`) | `ci.yml`: `changes`, `docs-check`, `ci-gate`; `docs-check` calls `docs.yml` (`meta` with the Markdown link check and `actionlint`). |
 | Mixed changes | Union of the matching lanes. |
@@ -113,9 +113,9 @@ A docs-only pull request therefore costs roughly the two small `ci.yml` jobs
 ### Behavior on `push` to `main`
 
 The heavy `ci.yml` jobs run on a push to `main` when their path filter matches,
-so `main` itself is continuously verified: `fmt`, `clippy`, `test`, `build`
-(three targets), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `coverage`,
-and `ci-gate`. This satisfies the WP-1.9 requirement that tests/clippy/fmt/deny run
+so `main` itself is continuously verified: `clippy` (formatting and lints), `test`,
+`build` (three targets), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`,
+`coverage`, and `ci-gate`. This satisfies the WP-1.9 requirement that tests/clippy/fmt/deny run
 on `main` and on pull requests. The path-filtered `docs.yml`, `container.yml`,
 and `security.yml` workflows also run on `main` pushes when their paths match.
 
@@ -150,8 +150,8 @@ overrides force the heavy `ci.yml` jobs even when the classifier says `code` or
   (`workflow_dispatch` input `full=true`). This is a branch-level run of the
   selected ref, not a run of the pull request payload.
 
-The override applies to the code jobs (`fmt`, `clippy`, `test`, `build`,
-`ha-matrix`, `openapi`, `contrib`, `bench-build`, `fuzz-build`, `hygiene`,
+The override applies to the code jobs (`clippy`, `test`, `build`, `ha-matrix`,
+`openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene`,
 `coverage`) and to the reusable gate jobs `docs-check`, `container-check`, and
 `security-check`.
 It only matters for pull-request and `workflow_dispatch` runs. A push to `main`
@@ -214,8 +214,8 @@ default no-HA graph and the enabled surface on every code change:
 acceptance suites themselves run in the workspace `test` lane, which builds
 with `--all-features`.
 
-Coverage is deliberately split. `fmt` checks every target; the workspace `test`
-and `clippy` lanes use `--all-features`, and `bench-build`, `coverage` and the
+Coverage is deliberately split. `clippy` checks formatting and every target; the
+workspace `test` and `clippy` lanes use `--all-features`, and `bench-build`, `coverage` and the
 release image use `--all-features` (or the explicit `embed-ui,ha,mimalloc` set),
 so feature-gated HA code is linted and exercised there. The `ha-matrix` job is
 the only lane that proves the default graph has no `sito-ha` edge while also
@@ -455,10 +455,10 @@ that would restore the flake without measuring compile work.
 ## Required check and branch protection
 
 `ci-gate` is the single check that should be required for `main`. It depends on
-`changes`, `fmt`, `clippy`, `test`, `build`, `ha-matrix`, `openapi`, `contrib`,
+`changes`, `clippy`, `test`, `build`, `ha-matrix`, `openapi`, `contrib`,
 `docs-check`, `container-check`, `security-check`, `bench-build`, `fuzz-build`,
-`hygiene`, and `coverage` and fails if any of them reports `failure` or
-`cancelled`. Jobs that
+`hygiene`, `coverage`, and `defaults` and fails if any of them reports `failure`
+or `cancelled`. Jobs that
 were skipped because their paths did not change count as success, which is what
 lets a docs-only PR merge without a Rust run. Requiring every individual job
 instead would make docs-only PRs wait on checks that are intentionally absent.
@@ -693,7 +693,7 @@ Approximate runner-minutes per run (sum of billed jobs; parallel jobs count sepa
 | Activity | Typical minutes |
 |---|---|
 | Docs-only PR (`changes` + `ci-gate` + docs `meta` + `cargo-deny`) | 2–4 |
-| Code PR (`changes`, `fmt`, `clippy`, `test`, `build` ×3, `ha-matrix`, `ci-gate`) | 20–25 |
+| Code PR (`changes`, `clippy`, `test`, `build` ×3, `ha-matrix`, `ci-gate`) | 20–25 |
 | Code PR extra lanes (`bench-build`, `fuzz-build`, `hygiene`, `coverage`) | 30–45 |
 | OpenAPI-only PR | 2–3 |
 | Contrib-only PR | 1–2 |
