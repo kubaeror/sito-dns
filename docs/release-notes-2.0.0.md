@@ -3,22 +3,26 @@
 **Target release:** `2.0.0` (release date pending; the `v2.0.0` tag has not
 been created).
 
-**Status: release-notes text for the 2.0.0 hardening tree at `22baba5`
-(Tasks 1–17; docs/debt-register commit follows).** The `v2.0.0` tag is not
-created and no 2.0.0 stable artifact is published by this document. Evidence
-recorded at `a9b0928` and earlier (`39ba6da`/`a8ac3a3`/`ec66274`) is
-**historical** and is labeled as such below. The 2026-11-29 audit found two
-release blockers and several fix-soon defects in the pre-hardening tree; all are
-fixed on `22baba5` (see [the hardening wave](#hardening-wave)). **Final CI,
+**Status: release-notes text for the 2.0.0 hardening tree.** The current pre-fix
+runtime candidate is `2695c5e` (Tasks 1–17b; CLI config/stats I/O helpers in
+`cli/config_io.rs`; the final-review fix wave and docs/debt-register commit sit
+on top). The `v2.0.0` tag is not created and no 2.0.0 stable artifact is
+published by this document. Evidence recorded at `a9b0928` and earlier
+(`39ba6da`/`a8ac3a3`/`ec66274`) is **historical** and is labeled as such below.
+The 2026-11-29 audit found two release blockers and several fix-soon defects in
+the pre-hardening tree; all are fixed on the hardening tree (see
+[the hardening wave](#hardening-wave)). **Final CI,
 installer/migration/archive/Docker E2E, the benchmark, H1, H2 and the H4 delta
-review are pending on the final frozen SHA.** The `v2.0.0` tag, the tagged
-release workflow and the `latest` move are the H10 step. The published stable
-line remains **1.9.5** until that tag is published.
+review are pending on the final frozen SHA**, which Task 19 records with its
+evidence. The `v2.0.0` tag, the tagged release workflow and the `latest` move
+are the H10 step. The published stable line remains **1.9.5** until that tag is
+published.
 
 > **Release evidence is pending.** Do not treat any historical `a9b0928` row
-> below as green on the hardening tree. H1 run 46267500028 was cancelled, and
-> the `a9b0928` H2 soak is superseded. The local structural gate is currently
-> red (`cli.rs` at 2,011 production lines); the freeze must close it.
+> below as green on the hardening tree. H1 run 46267500028 was **cancelled**,
+> and the `a9b0928` H2 soak was stopped and is superseded. The local structural
+> gate is **green** after `2695c5e` (`cli.rs` 1,896 production lines plus 133 in
+> `cli/config_io.rs`); the final frozen tree still needs Task 19's full gate.
 
 - **Source:** `v2.0.0` (tag pending; workspace reports `2.0.0`)
 - **Config schema:** v2 only (`config_version = 2`); a v1 file must be migrated
@@ -111,7 +115,10 @@ after the original 2.0.0 sign-off. Plan A fixed the findings without changing
 - **B3 HA state validation:** coordinator and promotion loaders share one
   v2/cluster/node/key/version/term validator.
 - **B4 private-file atomicity:** HA state and certificate writes use a unique
-  `0600`, `O_NOFOLLOW`, fsync-and-rename helper with no partial target.
+  `0600`, `O_NOFOLLOW`, fsync-and-rename helper with no partial target, preserve
+  a pre-existing target owner (a root re-run no longer replaces a service-owned
+  key with a root-owned one), and treat a post-rename parent-directory fsync
+  failure as a logged durability warning rather than a failed write.
 - **S1 partial listener cleanup:** a failed rebind drains every started worker
   and releases every port before reverting; UDP workers are pre-bound.
 - **S2 watcher gates:** the file watcher rejects restart-only, fenced and
@@ -124,9 +131,17 @@ after the original 2.0.0 sign-off. Plan A fixed the findings without changing
 - **S5 unwatermarked HA apply:** a failed watermark write rolls the push back
   (or reports `ha_watermark_diverged`) without ACK or serving the pushed
   config.
-- **S6/S7 divergence and 409 contract:** a failed persist+rollback marks
-  readiness `config_divergence`; the idempotent generation-conflict `409` is
-  terminal for that key and tells the client to use a new key.
+- **S6/S7 divergence and 409 contract:** a failed persist+rollback, or a failed
+  in-memory rollback after an oversized bundle, marks readiness
+  `config_divergence` and returns `urn:sito:config:diverged` instead of claiming
+  the previous configuration is active; the idempotent generation-conflict
+  `409` is terminal for that key and tells the client to use a new key.
+- **Reload HA truth:** `POST /api/v2/config/reload` keeps its 200 +
+  `restart_required` contract for restart-only fields. On a node with an active
+  HA coordinator the response reports `ha_publish.status = "not_published"`
+  (the runtime has not activated those values, so the document is deliberately
+  not published); a node with no active coordinator omits `ha_publish`
+  entirely instead of claiming a publish it could not make.
 - **Mechanical:** the function-size gate now measures `[u8; 32]` signatures;
   subscription-client failures are surfaced; test crypto helpers are
   feature-gated; runtime panic paths were replaced with fail-closed errors;
@@ -246,13 +261,13 @@ and B6 is pre-HA-only delivered evidence.
 
 | Evidence | Status |
 |---|---|
-| Final CI full gate (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — final frozen hardening SHA** — the historical [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc`/`a9b0928` is not evidence for `22baba5` |
-| Local full gate on runtime `a9b0928` | **HISTORICAL** — fmt/size/clippy/all-features/default/no-HA/deny were green; **134 suites, 5,499 passed / 0 failed / 12 ignored**. Superseded; the hardening tree's local structural gate is currently red (`cli.rs` 2,011 production lines) |
+| Final CI full gate (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — final frozen hardening SHA** — the historical [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc`/`a9b0928` is not evidence for `2695c5e`; Task 19 records the final runtime SHA and run |
+| Local full gate on runtime `a9b0928` | **HISTORICAL** — fmt/size/clippy/all-features/default/no-HA/deny were green; **134 suites, 5,499 passed / 0 failed / 12 ignored**. Superseded; the hardening tree's local structural gate is **green** after `2695c5e` (`cli.rs` 1,896 production lines plus 133 in `cli/config_io.rs`) |
 | Historical pre-deferred workspace gate at `ec66274` | **HISTORICAL** — runtime `39ba6da`, version `a8ac3a3`; all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**. Not evidence for `a9b0928` |
 | H1 24-hour fuzz | **PENDING — final frozen hardening SHA** — [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` was **cancelled** (25 shards cancelled, 1 setup success, 0 failures), not green; historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), 25/25 jobs, zero crash artifacts) is background only |
 | H2 7-day live soak | **PENDING — final frozen hardening SHA** — the `a9b0928` Coolify run (container `2ba128ae142d...`, deployment `aanqyqmh2m0gdveeraiod1xs`, start `2026-11-29T13:51:15Z`) is superseded by the hardening code and is not the final soak; no clean-soak claim |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** — P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 |
-| H4 security review | **HISTORICAL at `a9b0928`** — pre-hardening review: no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; R-1 DNAME the only accepted P1. The Tasks 1–17 diff still needs an **H4 delta review on the final frozen SHA** |
+| H4 security review | **HISTORICAL at `a9b0928`; delta PENDING** — pre-hardening review: no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; R-1 DNAME the only accepted P1. That verdict does **not** cover the hardening diff, which still needs an **H4 delta review on the final frozen SHA**. No "no open Important" claim is made for the hardening tree |
 | H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); OpenAPI snapshot test passed in CI run 46269898964 |
 | H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **PENDING — final frozen hardening SHA** — historical `a9b0928` results only: installer `installer E2E OK`; migration `PASS: 1.9.5 data-dir migration and rollback acceptance`; archived installer PASS; Docker `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)` |
 | Root-gated HA ownership | **PENDING — final frozen hardening SHA** — historical local `a9b0928` run passed exactly 1 test; it must be rerun on the hardening tree. GitHub-hosted E5 remains H10 |
@@ -328,11 +343,12 @@ rows pass.
   [debt register R3](2.1-architecture-debt.md#r3-cache-resize-conservatively-discards-a-copied-generation).
 - **Final release evidence is pending.** CI, installer/H7/H8/archive/Docker
   E2E, the local root-gated HA lane, the benchmark, H1, H2 and the H4 delta are
-  **pending on the final frozen hardening SHA**. The pre-hardening `a9b0928`
-  results above are historical. H1 run 46267500028 was cancelled; the
-  `a9b0928` H2 soak is superseded. The local structural gate is currently red
-  (`cli.rs` at 2,011 production lines), so the freeze cannot pass until that is
-  split or explicitly reviewed. This note does not claim a clean soak, the
+  **pending on the final frozen hardening SHA**, which Task 19 records with its
+  evidence. The pre-hardening `a9b0928` results above are historical. H1 run
+  46267500028 was cancelled; the `a9b0928` H2 soak was stopped and is
+  superseded. The local structural gate is **green** after `2695c5e`
+  (`cli.rs` 1,896 production lines plus 133 in `cli/config_io.rs`); the final
+  full gate still belongs to Task 19. This note does not claim a clean soak, the
   `v2.0.0` tag, the published image, or the tagged release workflow.
 
 ## Monitoring

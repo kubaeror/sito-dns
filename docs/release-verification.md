@@ -13,28 +13,30 @@ commands and expected output. Releases are triggered by pushing a `v*` tag;
 The 2026-11-29 architecture/debt audit found two release-blocking consistency
 bugs and several fix-soon runtime defects in the `a9b0928` tree. Plan A fixed
 them without changing `/api/v2`, `config.toml`, the stats schema or the HA
-protocol. The hardening runtime candidate is
-`22baba55fa314c49c3b12e08250df795808af1f0` (`22baba5`, Tasks 1–17). The
-docs/debt-register commit is the Task 18 commit on top of it; the final frozen
-SHA and its evidence are recorded only after Task 19. **This page does not
-authorize a tag, push, publish or `latest` move.**
+protocol. The current **pre-fix** hardening candidate is
+`2695c5eaffeef8f08421921655538bfc9735fb09` (`2695c5e`, Tasks 1–17b; CLI
+config/stats I/O helpers in `cli/config_io.rs`). The final whole-branch review
+fix wave and the Task 18 docs/debt-register commit sit on top of it; the final
+frozen SHA and its evidence are recorded only after Task 19. **This page does
+not authorize a tag, push, publish or `latest` move.**
 
 | ID | Audit finding | Fix (commit) | Regression evidence |
 |---|---|---|---|
 | B1 | A scoped client with `use_global_upstreams = false` silently fell back to the global upstream when its generation map lacked the key (policy bypass during apply) | fail closed before cache/upstream (`99b6268`) | `test_scoped_client_with_missing_generation_map_servfails_without_global_upstream` |
 | B2 | The HA bundle used raw `config.toml` even when it differed from the live config, and an unparseable `[ha]` section silently disabled the known-secret scan | exact live-config equality + propagated secret parse (`3cc3a65`, compile fix `6677eba`) | `test_bundle_rejects_raw_toml_that_differs_from_live_config`, `test_publish_bundle_propagates_unparseable_ha_section` |
 | B3 | Coordinator and promotion state loaders validated different subsets of `ha_state.toml` (3 of 6 identity/mismatch cases missed) | shared `state_validation` (`d23cb2c`) | `test_ha_state_loaders_reject_foreign_cluster_node_and_key` |
-| B4 | HA state/certificate writes were not uniformly atomic or symlink-safe | shared private-file writer (`27b13b4`) | `test_private_file_write_is_atomic_and_rejects_symlink`, `test_private_file_write_leaves_no_partial_target` |
+| B4 | HA state/certificate writes were not uniformly atomic or symlink-safe | shared private-file writer (`27b13b4`), owner preservation and best-effort post-rename fsync (final-review fix wave) | `test_private_file_write_is_atomic_and_rejects_symlink`, `test_private_file_write_leaves_no_partial_target`, `test_private_file_write_preserves_current_owner`, `test_private_file_write_preserves_foreign_owner_as_root`, `test_private_file_write_reports_success_when_post_rename_fsync_fails` |
 | S1 | A partially started listener generation leaked bound ports and worker handles before revert; UDP workers could leak when a later worker failed | drain partial listeners (`148f97b`), pre-bind all UDP workers (`b33c60e`) | `test_partial_listener_start_cleans_up_before_revert` |
 | S2 | The file watcher could apply restart-only or fenced/shared HA changes | watcher gates (`bebcc66`, node-local watcher test `3e37510`) | `test_config_document_event_rejects_restart_only_and_fenced_changes` |
 | S3 | The apply lock was released before publish/rollback; reload could apply restart-only fields to the live snapshot | lock scope (`9fb9f14`), preserve restart-only (`d6d0bba`), validate parsed document first (`28d2958`) | `test_reload_holds_apply_lock_across_publish_and_rollback`, `test_reload_preserves_restart_only_fields_in_live_config`, `test_reload_rejects_invalid_restart_only_value` |
 | S4 | A resize racing a flush/invalidation could resurrect removed entries | maintenance epoch + swap lock (`6b207b3`) | `test_flush_during_resize_does_not_resurrect_entries` |
 | S5 | A failed watermark write left the pushed config live and could ACK/serve it | restore previous apply or mark `ha_watermark_diverged` (`ecc0bed`, harness/guard `431d510`) | `test_watermark_failure_does_not_leave_pushed_config_live`, `test_restore_refusal_marks_degraded_and_does_not_ack` |
-| S6 | A persist failure plus rollback failure stayed hidden instead of marking readiness not-ready | `config_divergence` readiness/problem (`66f390c`) | `test_persist_rollback_failure_marks_readiness_not_ready` |
+| S6 | A persist failure plus rollback failure stayed hidden instead of marking readiness not-ready; an oversized-bundle rollback failure could still claim the previous config was active | `config_divergence` readiness/problem (`66f390c`), oversized persist/reload/watcher divergence (final-review fix wave) | `test_persist_rollback_failure_marks_readiness_not_ready`, `test_oversized_bundle_rollback_failure_marks_readiness_not_ready`, `test_oversized_watcher_apply_rollback_failure_reports_divergence`, `test_reload_oversized_rollback_failure_reports_divergence` |
 | S7 | The idempotent generation-conflict `409` told clients to retry the same key forever | terminal-key wording + docs alignment (`66f390c`) | `test_generation_conflict_idempotency_is_terminal_and_documented` |
+| Truth | `ha_publish.status = "not_published"` was undocumented; a no-HA restart-only reload claimed an HA publish it could not make | model/OpenAPI and API/release docs (final-review fix wave); the response omits `ha_publish` when no active coordinator exists | `test_reload_preserves_restart_only_fields_in_live_config`, `test_reload_restart_only_without_coordinator_omits_ha_publish` |
 | Gate | The function-size gate skipped signatures containing `[u8; 32]` | top-level terminator scan (`8d6c214`) | `python3 scripts/test_rust_size.py` |
 | Hygiene | Subscription client failures were masked; test crypto helpers could leak; runtime panic paths and wildcard `unreachable!` arms remained | surfaced errors/test-util gate (`333950e`), fail-closed panic replacements (`526352c`), dependencies/release features (`173853a`, `06568e9`) | focused suites plus `cargo deny`/feature gates |
-| Dedup | API/UI, test fixtures/CI and CLI repeated construction and checks | `1b275af`, `ba464e6`, `22baba5` | task suites; see [test harness](test-harness.md) |
+| Dedup | API/UI, test fixtures/CI and CLI repeated construction and checks | `1b275af`, `ba464e6`, `2695c5e` | task suites; see [test harness](test-harness.md) |
 
 **Evidence status on the hardening tree.** These rows are deliberately
 **pending**, not green. The audit invalidated the `a9b0928` runtime evidence;
@@ -42,7 +44,7 @@ only a fresh run on the final frozen hardening SHA can close them.
 
 | Evidence | Status on the hardening tree | Record |
 |---|---|---|
-| Hardening runtime candidate | **DELIVERED (code only) — `22baba5`** | Tasks 1–17; no final freeze yet |
+| Hardening runtime candidate | **DELIVERED (code only) — `2695c5e`** | Tasks 1–17b; the final-review fix wave and Task 18 docs are on top; no final freeze yet |
 | Final CI full gate | **PENDING — final frozen SHA** | no CI run exists for the hardening commits |
 | H1 24-hour fuzz | **PENDING — final frozen SHA** | the old [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` was **cancelled** (25 shards cancelled, 1 setup success, 0 failures); it is not 24-hour evidence and must not be recorded green |
 | H2 live soak | **PENDING — final frozen SHA** | the `a9b0928` Coolify run is superseded by the hardening code and is not the final soak; no clean-soak claim |
@@ -51,7 +53,7 @@ only a fresh run on the final frozen hardening SHA can close them.
 | H4 delta security review | **PENDING — final frozen SHA** | the diff from `a9b0928` (scoped upstream, HA bundle/state, listener lifecycle, watcher gates, cache maintenance, watermark rollback) needs its own review; no "no open Important" claim before that |
 | H3 DNAME acceptance | **UNCHANGED — accepted residual** | R-1 is a separate accepted P1; it is not one of the pending hardening gates |
 | H10 tag/release | **PENDING — not run** | no tag, publish or `latest` move |
-| Local structural gate | **RED at `22baba5`** | `bash scripts/check-file-size.sh` reports `crates/sito/src/cli.rs` at **2,011** production lines (budget 2,000); this must be split or explicitly reviewed before the final freeze (see [debt register D12](2.1-architecture-debt.md#d12-large-production-files-still-carry-multiple-responsibilities)) |
+| Local structural gate | **GREEN at `2695c5e`** | Task 17b moved the CLI config/stats I/O helpers to `crates/sito/src/cli/config_io.rs`; `crates/sito/src/cli.rs` is 1,896 production lines and `cli/config_io.rs` is 133, both under the 2,000-line budget. `bash scripts/check-file-size.sh` and `bash scripts/check-function-size.sh` pass (see [debt register D12](2.1-architecture-debt.md#d12-large-production-files-still-carry-multiple-responsibilities)) |
 | Task 18 docs/quality gate (2026-11-30) | **PASS** | `check_markdown_links.py` (85 files), `check_config_reference.py --github` (199 keys), `check_migration_guide.py --github` (12 BC IDs), `check_test_matrix.py` (823 names), `check-error-swallowing.sh` (8 self-tests, all reviewed), `git diff --check` |
 
 ## Historical 2.0.0 tree evidence status (`a9b0928`)
@@ -59,7 +61,7 @@ only a fresh run on the final frozen hardening SHA can close them.
 **Historical only — superseded by the hardening wave above.** The `a9b0928`
 runtime tree (T0–T17/H4; docs/release tree `5838efc`) was the release candidate
 before the audit. Its final-gate evidence remains useful background, but it is
-not evidence for `22baba5` or for the final frozen hardening SHA. The older
+not evidence for `2695c5e` or for the final frozen hardening SHA. The older
 `39ba6da`/`a8ac3a3`/`ec66274` evidence is also historical. H3 (acceptance) and
 H6 (static version truth) are acceptance/status rows, and B6 is pre-HA-only
 delivered evidence, so they are not rerun gates.
@@ -208,7 +210,7 @@ tagged run and remain pending with H10.
 **Historical only — superseded by the hardening wave.** The local full gate on
 `a9b0928` and CI on the docs/release tree `5838efc` were green for the
 pre-hardening tree. The code changed in Tasks 1–17, so these results are not
-evidence for `22baba5` or the final frozen SHA.
+evidence for `2695c5e` or the final frozen SHA.
 
 | # | Gate | Command / run | Result on the historical pre-hardening tree |
 |---|------|---------------|--------------------------|

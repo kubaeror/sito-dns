@@ -3,14 +3,14 @@
 **Date:** 2026-11-27 (historical review), updated 2026-11-30 for the hardening
 wave.
 **Commit:** `39ba6da71f1068dd7da2ebf339909328bff2df26` (`39ba6da`) is the
-historical review tree. The current hardening runtime candidate is
-`22baba55fa314c49c3b12e08250df795808af1f0` (`22baba5`, Tasks 1–17); the
-docs/debt-register commit follows.
+historical review tree. The current **pre-fix** hardening runtime candidate is
+`2695c5eaffeef8f08421921655538bfc9735fb09` (`2695c5e`, Tasks 1–17b); the
+final-review fix wave and docs/debt-register commit follow.
 **Scope:** read-only code and release-configuration review. The `39ba6da`
 sign-off and the pre-hardening `a9b0928` H4 update are historical. The
 2026-11-29 audit found two release-blocking consistency bugs (B1/B2) and
-fix-soon runtime defects (B3/B4/S1–S7); all are fixed on `22baba5`. An H4
-**delta review** of the Tasks 1–17 diff is still required on the final frozen
+fix-soon runtime defects (B3/B4/S1–S7); all are fixed on the hardening tree. An
+H4 **delta review** of the Tasks 1–17 diff is still required on the final frozen
 SHA. This page does not claim that delta review is complete.
 **Companion documents:** [security audit and threat model](security-audit.md),
 [P0/P1 test matrix](audit6-test-matrix.md), [2.0 claim matrix](2.0-claim-matrix.md),
@@ -29,28 +29,29 @@ are not rewritten.
 
 The 2026-11-29 architecture/debt audit re-read the pre-hardening `a9b0928` tree
 and found findings that the earlier H4 update did not cover. Plan A fixed them
-on `22baba5` without changing `/api/v2`, `config.toml`, the stats schema or the
-HA protocol:
+on the hardening tree (current pre-fix candidate `2695c5e`) without changing
+`/api/v2`, `config.toml`, the stats schema or the HA protocol, except the
+documented `not_published`/divergence truth:
 
 | ID | Finding | Security/availability impact | Fix and evidence |
 |---|---|---|---|
 | B1 | A scoped client with `use_global_upstreams = false` fell back to the global upstream when its generation map lacked the key | Policy bypass during a config apply: a client's intended upstream could leak queries to the global resolver | fail closed in `PipelineContext::execute` (`99b6268`); `test_scoped_client_with_missing_generation_map_servfails_without_global_upstream` |
 | B2 | The HA bundle used raw `config.toml` even when it differed from the live config; an unparseable `[ha]` section silently disabled the known-secret scan | A published bundle could describe a different configuration than the running node, and secret detection could be skipped | exact live-config equality plus propagated secret parse (`3cc3a65`, compile fix `6677eba`); `test_bundle_rejects_raw_toml_that_differs_from_live_config`, `test_publish_bundle_propagates_unparseable_ha_section` |
 | B3 | Coordinator and promotion state loaders validated different subsets of `ha_state.toml` | A foreign/corrupt state file could be accepted by one loader and rejected by the other; promotion safety could diverge | shared `state_validation` (`d23cb2c`); `test_ha_state_loaders_reject_foreign_cluster_node_and_key` |
-| B4 | HA state/certificate writes were not uniformly atomic or symlink-safe | A crash or local attacker could leave a partial state/key or write through a symlink | shared private-file writer (`27b13b4`); `test_private_file_write_is_atomic_and_rejects_symlink`, `test_private_file_write_leaves_no_partial_target` |
+| B4 | HA state/certificate writes were not uniformly atomic or symlink-safe; replacement dropped a pre-existing owner and a post-rename fsync error looked like a failed write | A crash or local attacker could leave a partial state/key or write through a symlink; a root re-run could replace a service-owned key with a root-owned one, and a committed rename could trigger a live rollback | shared private-file writer (`27b13b4`), owner preservation and best-effort post-rename fsync (final-review fix wave); `test_private_file_write_is_atomic_and_rejects_symlink`, `test_private_file_write_leaves_no_partial_target`, `test_private_file_write_preserves_current_owner`, `test_private_file_write_preserves_foreign_owner_as_root`, `test_private_file_write_reports_success_when_post_rename_fsync_fails` |
 | S1 | A partial listener start leaked ports/workers; a later UDP worker failure could leak earlier workers | A failed apply could leave an old listener serving, or a port unavailable for the retry | drain partial listeners (`148f97b`) and pre-bind UDP workers (`b33c60e`); `test_partial_listener_start_cleans_up_before_revert` |
 | S2 | The file watcher applied restart-only, fenced or slave-shared changes | A local edit could bypass the documented restart-only contract or the HA single-writer/fence gate | watcher gates (`bebcc66`, `3e37510`); `test_config_document_event_rejects_restart_only_and_fenced_changes` |
 | S3 | The apply lock ended before publish/rollback; reload applied restart-only fields live | A concurrent write could interleave with publish/rollback, and a restart-only value could take effect without restart | lock scope (`9fb9f14`), preserve restart-only (`d6d0bba`), validate parsed document (`28d2958`); `test_reload_holds_apply_lock_across_publish_and_rollback`, `test_reload_preserves_restart_only_fields_in_live_config`, `test_reload_rejects_invalid_restart_only_value` |
 | S4 | A resize racing a flush/invalidation could resurrect removed cache entries | A removed/expired cache entry could be served again | maintenance epoch + swap lock (`6b207b3`); `test_flush_during_resize_does_not_resurrect_entries` |
 | S5 | A failed watermark write left the pushed config live and could ACK/serve it | A slave could serve a configuration the master never durably recorded | restore previous apply or mark `ha_watermark_diverged` (`ecc0bed`, `431d510`); `test_watermark_failure_does_not_leave_pushed_config_live`, `test_restore_refusal_marks_degraded_and_does_not_ack` |
-| S6 | A persist failure plus rollback failure stayed hidden | Operators could see ready while live/file state diverged | `config_divergence` readiness/problem (`66f390c`); `test_persist_rollback_failure_marks_readiness_not_ready` |
+| S6 | A persist failure plus rollback failure stayed hidden; an oversized-bundle rollback failure still claimed the previous configuration was active | Operators could see ready while live/file state diverged | `config_divergence` readiness/problem (`66f390c`), oversized persist/reload/watcher divergence (final-review fix wave); `test_persist_rollback_failure_marks_readiness_not_ready`, `test_oversized_bundle_rollback_failure_marks_readiness_not_ready`, `test_oversized_watcher_apply_rollback_failure_reports_divergence`, `test_reload_oversized_rollback_failure_reports_divergence` |
 | S7 | The idempotent generation-conflict `409` told clients to retry the same key forever | A retry loop could never make progress and would replay a misleading conflict | terminal-key wording and docs alignment (`66f390c`); `test_generation_conflict_idempotency_is_terminal_and_documented` |
 
 The audit also found the size gate skipping `[u8; 32]` signatures
 (`8d6c214`), a masked subscription-client failure and leaking test crypto
 helpers (`333950e`), runtime panic/`unreachable!` paths (`526352c`), dependency
 and release-feature drift (`173853a`, `06568e9`), and the low-risk duplication
-clusters (`1b275af`, `ba464e6`, `22baba5`). All are fixed on `22baba5`.
+clusters (`1b275af`, `ba464e6`, `2695c5e`). All are fixed on `2695c5e`.
 
 **Not closed by this section.** The H4 **delta review** of the Tasks 1–17 diff
 must be performed on the final frozen SHA; that is pending. H1, H2, final CI,
@@ -73,7 +74,7 @@ not fold the hardening delta into the DNAME acceptance.
 | DB/PII | Schema v2 fail-closed startup, `sito db migrate`, `SITO_DB_AUTO_MIGRATE`, 0600 backups, chunked/resumable anonymize and `keep_aggregates`, and diagnostic-only `stats_watermark` reviewed. |
 | Secrets/unsafe/FFI | Key/state/cert/token modes, no private-key/token logging, five production unsafe modules and the advisory suppressions reviewed (§5, §6, §11). |
 | Supply chain/release | `cargo deny check` green; SHA-pinned actions, digest-pinned bases, SBOM/provenance/image-signature gates and the release-bound catalog pin reviewed. |
-| 2.0.0 security decision | **The 2026-11-29 audit required fixes before the final tag.** The two release blockers (B1/B2) and the fix-soon defects (B3/B4/S1–S7) are fixed on `22baba5`; an H4 delta review of that diff is required on the final frozen SHA. This page does not pre-claim the delta verdict. |
+| 2.0.0 security decision | **The 2026-11-29 audit required fixes before the final tag.** The two release blockers (B1/B2) and the fix-soon defects (B3/B4/S1–S7) are fixed on the hardening tree (pre-fix candidate `2695c5e`); an H4 delta review of that diff is required on the final frozen SHA. This page does not pre-claim the delta verdict. |
 | Final pre-hardening SHA | **Historical at `a9b0928`.** The pre-hardening H4 update fixed the Important `78fc832`; its verdict does not cover the hardening diff. R-1 DNAME remains the only accepted open P1. |
 
 After the hardening wave there is no open P0. The only open P1 is R-1 (DNAME),
@@ -996,13 +997,15 @@ the benchmark ([run
 [46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028)
 was **cancelled**, not green. H1 and H2 are pending on the final frozen SHA.
 
-**Hardening tree (`22baba5`).** The task-local suites and checks recorded in
-Tasks 1–17 pass where they ran, but the final CI, all-features/default/no-HA
+**Hardening tree (`2695c5e`).** The task-local suites and checks recorded in
+Tasks 1–17b pass where they ran, but the final CI, all-features/default/no-HA
 gate, installer/migration/archive/Docker E2E, benchmark, H1, H2 and the H4
-delta review are **pending on the final frozen SHA**. The local structural gate
-is currently **red**: `bash scripts/check-file-size.sh` reports
-`crates/sito/src/cli.rs` at 2,011 production lines against the 2,000-line
-budget; see [debt register D12](2.1-architecture-debt.md#d12-large-production-files-still-carry-multiple-responsibilities).
+delta review are **pending on the final frozen SHA**, which Task 19 records
+with its evidence. The local structural gate is **green** after `2695c5e`:
+Task 17b moved the CLI config/stats I/O helpers to `cli/config_io.rs`;
+`crates/sito/src/cli.rs` is 1,896 production lines plus 133 in the new module,
+both under the 2,000-line budget. See
+[debt register D12](2.1-architecture-debt.md#d12-large-production-files-still-carry-multiple-responsibilities).
 No green final-gate claim is made here.
 
 Historical post-review release gates (not rerun by H4): H3 DNAME acceptance

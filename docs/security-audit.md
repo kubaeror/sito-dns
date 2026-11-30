@@ -4,14 +4,15 @@
 (`39ba6da`, 2026-11-27)
 **Workspace version:** `2.0.0`; the `v2.0.0` tag and publication are the
 release-manager steps (H10), not a code change.
-**Current hardening candidate:** `22baba55fa314c49c3b12e08250df795808af1f0`
-(`22baba5`, Tasks 1–17); the docs/debt-register commit follows. The
-pre-hardening `a9b0928` tree and the `39ba6da` review are historical. The
-2026-11-29 audit found two release-blocking consistency bugs (B1/B2) and
-fix-soon runtime defects (B3/B4/S1–S7); all are fixed on `22baba5`. An H4
-**delta review** of that diff is required on the final frozen SHA and is
-pending. Delivered implementation evidence for R-6/R-14/R-16/R-18/R-20 was
-added after the original review and is labeled where it appears.
+**Current pre-fix hardening candidate:**
+`2695c5eaffeef8f08421921655538bfc9735fb09` (`2695c5e`, Tasks 1–17b; the
+final-review fix wave and docs/debt-register commit follow). The pre-hardening
+`a9b0928` tree and the `39ba6da` review are historical. The 2026-11-29 audit
+found two release-blocking consistency bugs (B1/B2) and fix-soon runtime
+defects (B3/B4/S1–S7); all are fixed on the hardening tree. An H4 **delta
+review** of that diff is required on the final frozen SHA and is pending.
+Delivered implementation evidence for R-6/R-14/R-16/R-18/R-20 was added after
+the original review and is labeled where it appears.
 **Reviewer:** security reviewer (H4), read-only review of the implementation,
 tests and release configuration.
 
@@ -25,7 +26,7 @@ current evidence.
 
 **Verdict:** after the hardening wave there is no open P0. The 2026-11-29 audit
 found two release blockers and several fix-soon defects in the pre-hardening
-tree; they are fixed on `22baba5` (see
+tree; they are fixed on the hardening tree (see
 [the hardening wave](#hardening-wave-2026-11-29-audit)). The only open P1 is the
 DNAME availability/compatibility residual (R-1), accepted for 2.0.0 because
 `validate`/`strict` fails closed (SERVFAIL, AD=0, uninterpretable answer
@@ -94,8 +95,9 @@ referenced modules are the implementation of record.
 ## Hardening wave (2026-11-29 audit)
 
 The 2026-11-29 audit re-read the pre-hardening `a9b0928` tree. Plan A fixed the
-findings on `22baba5` without changing `/api/v2`, `config.toml`, the stats
-schema or the HA protocol. The control-level detail is in
+findings on the hardening tree (current pre-fix candidate `2695c5e`) without
+changing `/api/v2`, `config.toml`, the stats schema or the HA protocol, except
+the documented `not_published`/divergence truth. The control-level detail is in
 [the security review](phase3-security-review.md#hardening-wave-2026-11-29-audit);
 this is the outcome summary:
 
@@ -109,20 +111,25 @@ this is the outcome summary:
 - **B3 state-validation split:** coordinator and promotion loaders validated
   different subsets of `ha_state.toml`. Fixed by shared `state_validation`.
 - **B4 private-file atomicity:** HA state/certificate writes now use the
-  symlink-safe atomic `0600` writer.
+  symlink-safe atomic `0600` writer, preserve the existing target owner across
+  replacement (failing loudly when it cannot), and treat a post-rename parent
+  fsync failure as a logged durability warning instead of a failed write.
 - **S1–S7:** partial-listener cleanup, watcher restart/fence/slave gates,
   apply-lock scope, cache resize/flush resurrection, unwatermarked HA rollback,
-  persist-rollback divergence and the terminal idempotent `409` are fixed.
+  persist/oversized-rollback divergence and the terminal idempotent `409` are
+  fixed.
 - **Mechanical:** the function-size gate now measures `[u8; 32]` signatures;
   subscription failures are surfaced; test crypto helpers are feature-gated;
   runtime panic paths were replaced; dependency/feature drift and the low-risk
   duplication clusters were removed.
 
 **Still pending.** H1, H2, final CI, installer/migration/archive/Docker E2E, the
-benchmark and the H4 delta review are **pending on the final frozen SHA**. The
-pre-hardening `a9b0928` results are historical. The local structural gate is
-currently red (`crates/sito/src/cli.rs` at 2,011 production lines); the freeze
-must close it. The DNAME P1 remains a separate accepted residual.
+benchmark and the H4 delta review are **pending on the final frozen SHA**; Task
+19 records that SHA and its evidence. The pre-hardening `a9b0928` results are
+historical. The local structural gate is **green** after `2695c5e`
+(`crates/sito/src/cli.rs` 1,896 production lines plus 133 in
+`crates/sito/src/cli/config_io.rs`). The DNAME P1 remains a separate accepted
+residual.
 
 ## 2. Threat notes
 
