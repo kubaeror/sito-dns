@@ -8,10 +8,10 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub async fn upstreams_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
     let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let upstreams = get_upstreams_list(&ctx).await;
@@ -180,11 +180,8 @@ pub async fn upstreams_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddUpstreamForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let clean = form.address.trim().to_string();
@@ -216,17 +213,18 @@ pub async fn upstreams_add_handler(
         new_cfg.upstream.weights.push(form.weight);
     }
     new_cfg.upstream.servers.push(clean);
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply upstream configuration: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply upstream configuration: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/upstreams").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply upstream configuration",
+            "Failed to apply upstream configuration",
+            "/upstreams",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -247,11 +245,8 @@ pub async fn upstreams_weight_handler(
     headers: HeaderMap,
     Form(form): Form<UpdateUpstreamWeightForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let address = form.address.trim();
@@ -302,17 +297,18 @@ pub async fn upstreams_weight_handler(
         }
     }
 
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply upstream weight: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply upstream weight: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/upstreams").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply upstream weight",
+            "Failed to apply upstream weight",
+            "/upstreams",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -331,11 +327,8 @@ pub async fn upstreams_per_domain_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddPerDomainUpstreamForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let rule = match parse_per_domain_rule(&form.domains, &form.servers, &form.weights) {
@@ -346,17 +339,18 @@ pub async fn upstreams_per_domain_add_handler(
     let _apply_guard = ctx.lock_config_apply().await;
     let mut new_cfg = (**ctx.config.load()).clone();
     new_cfg.upstream.per_domain.push(rule);
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply per-domain upstream rule: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply per-domain upstream rule: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/upstreams").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply per-domain upstream rule",
+            "Failed to apply per-domain upstream rule",
+            "/upstreams",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -386,11 +380,8 @@ pub async fn upstreams_per_domain_update_handler(
     headers: HeaderMap,
     Form(form): Form<UpdatePerDomainUpstreamForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let rule = match parse_per_domain_rule(&form.domains, &form.servers, &form.weights) {
@@ -414,17 +405,18 @@ pub async fn upstreams_per_domain_update_handler(
     }
     new_cfg.upstream.per_domain[form.index] = rule;
 
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply per-domain upstream rule: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply per-domain upstream rule: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/upstreams").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply per-domain upstream rule",
+            "Failed to apply per-domain upstream rule",
+            "/upstreams",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -448,11 +440,8 @@ pub async fn upstreams_per_domain_delete_handler(
     headers: HeaderMap,
     Form(form): Form<DeletePerDomainUpstreamForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -471,20 +460,18 @@ pub async fn upstreams_per_domain_delete_handler(
     }
     new_cfg.upstream.per_domain.remove(form.index);
 
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply per-domain upstream rule deletion: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!(
-                "Failed to apply per-domain upstream rule deletion: {}",
-                e.detail
-            ),
-        );
-    }
-
-    Redirect::to("/upstreams").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply per-domain upstream rule deletion",
+            "Failed to apply per-domain upstream rule deletion",
+            "/upstreams",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]

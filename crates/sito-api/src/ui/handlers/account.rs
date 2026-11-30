@@ -74,9 +74,9 @@ pub(crate) fn render_account_page(
 }
 
 pub async fn account_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     render_account_page(&ctx, &user, &csrf, "", "", None, None, StatusCode::OK)
 }
@@ -96,9 +96,9 @@ pub async fn account_password_handler(
     headers: HeaderMap,
     Form(form): Form<AccountPasswordForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     if let Err(problem) = validate_password_policy(&form.new_password) {
@@ -195,9 +195,9 @@ pub async fn account_token_create_handler(
     headers: HeaderMap,
     Form(form): Form<CreateAccountTokenForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let name = form.name.trim();
@@ -316,9 +316,9 @@ pub async fn account_token_delete_handler(
     Path(id): Path<String>,
     Form(form): Form<RevokeTokenForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let Some(token) = ctx
@@ -390,9 +390,9 @@ pub async fn account_totp_setup_handler(
     headers: HeaderMap,
     Form(form): Form<AccountTotpSetupForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let Some(session_id) = current_session_id(&ctx, &headers) else {
         return account_problem_page(
@@ -490,9 +490,9 @@ pub async fn account_totp_enable_handler(
     headers: HeaderMap,
     Form(form): Form<AccountTotpEnableForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let Some(session_id) = current_session_id(&ctx, &headers) else {
         return account_problem_page(
@@ -549,9 +549,9 @@ pub async fn account_totp_disable_handler(
     headers: HeaderMap,
     Form(form): Form<DisableAccountTotpForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     // Mirror the REST disable handler: a fresh re-authentication proves the
     // current password and, when TOTP is enabled, a current TOTP/backup code.

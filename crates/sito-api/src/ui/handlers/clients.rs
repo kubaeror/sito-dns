@@ -15,10 +15,10 @@ pub async fn clients_page(
     headers: HeaderMap,
     Query(query): Query<ClientsPageQuery>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
     let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let clients_cfg = load_clients_config(&ctx);
@@ -103,11 +103,8 @@ pub async fn clients_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddClientForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -153,17 +150,18 @@ pub async fn clients_add_handler(
     };
     let mut new_cfg = (**ctx.config.load()).clone();
     new_cfg.clients = Some(val);
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply clients: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to persist clients: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/clients").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply clients",
+            "Failed to persist clients",
+            "/clients",
+        ),
+    )
+    .await
 }
 
 /// Maximum number of blocked services an operator may select for one group.
@@ -489,11 +487,8 @@ pub async fn clients_group_services_handler(
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let submission = match parse_group_services_form(&pairs) {
@@ -564,15 +559,18 @@ pub async fn clients_group_services_handler(
     };
     let mut new_cfg = (**ctx.config.load()).clone();
     new_cfg.clients = Some(val);
-    if let Err(e) = apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Sync, None).await {
-        tracing::error!("Failed to apply group services: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to persist group services: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/clients").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Sync,
+        None,
+        ApplyPageAction::error(
+            "Failed to apply group services",
+            "Failed to persist group services",
+            "/clients",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -586,11 +584,8 @@ pub async fn clients_delete_handler(
     headers: HeaderMap,
     Form(form): Form<DeleteClientForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -614,15 +609,16 @@ pub async fn clients_delete_handler(
     };
     let mut new_cfg = (**ctx.config.load()).clone();
     new_cfg.clients = Some(val);
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply clients: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to persist clients: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/clients").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply clients",
+            "Failed to persist clients",
+            "/clients",
+        ),
+    )
+    .await
 }

@@ -8,10 +8,10 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub async fn settings_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
 
     let (cache_size_mb, min_ttl, dnssec_enabled, rate_limit) = {
         let cfg = ctx.config.load();
@@ -58,11 +58,8 @@ pub async fn settings_save_handler(
     headers: HeaderMap,
     Form(form): Form<SaveSettingsForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Admin {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Admin) {
+        return response;
     }
 
     // Read the current config only after taking the apply lock so a concurrent
@@ -79,14 +76,12 @@ pub async fn settings_save_handler(
     // write rolls the in-memory apply back. `[filtering]` is untouched, so
     // the already-loaded rules are reused instead of refetching blocklists.
     let filter_apply = filter_apply_for(&ctx.config.load(), &new_cfg);
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, filter_apply, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply settings: {e:?}");
-        return StatusCode::from_u16(e.status)
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-            .into_response();
-    }
-
-    Redirect::to("/settings").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        filter_apply,
+        hooks.as_dyn(),
+        ApplyPageAction::status_only("Failed to apply settings", "/settings"),
+    )
+    .await
 }

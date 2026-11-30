@@ -18,10 +18,84 @@
 //! performs one `HashMap` lookup on a borrowed `&str`; the key is allocated only
 //! when a new bucket is inserted.
 
+use crate::error::ProblemDetails;
+use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// A 429 problem that advertises the one-second retry window.
+///
+/// Shared by the query-log and statistics endpoints so both rate-limit
+/// responses keep the same `Retry-After` contract.
+#[derive(Debug)]
+pub struct RetryAfterError(pub(crate) ProblemDetails);
+
+impl RetryAfterError {
+    pub(crate) fn new(problem: ProblemDetails) -> Self {
+        Self(problem)
+    }
+}
+
+impl IntoResponse for RetryAfterError {
+    fn into_response(self) -> Response {
+        self.0.into_response_with_retry_after()
+    }
+}
+
+/// Bounded fixed-window limiter keyed by an arbitrary owned key.
+///
+/// The semantics are the query-log/statistics contract: prune expired
+/// windows, evict one arbitrary bucket when a new key arrives at the cap,
+/// reset an expired bucket, then charge the request. It is deliberately not
+/// the per-account [`ApiRateLimiter`]: that one tracks two key namespaces and
+/// returns a computed retry-after.
+#[derive(Debug)]
+pub(crate) struct BoundedKeyRateLimiter<K> {
+    limit: u32,
+    window: Duration,
+    max_buckets: usize,
+    buckets: Mutex<HashMap<K, (Instant, u32)>>,
+}
+
+impl<K: Eq + Hash + Clone> BoundedKeyRateLimiter<K> {
+    pub(crate) fn new(limit: u32, window: Duration, max_buckets: usize) -> Self {
+        Self {
+            limit,
+            window,
+            max_buckets,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Charges one request to `key`; returns true when the budget is spent.
+    pub(crate) fn check(&self, key: K) -> bool {
+        self.check_at(key, Instant::now())
+    }
+
+    /// Clock-injected variant used by deterministic eviction tests.
+    fn check_at(&self, key: K, now: Instant) -> bool {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buckets.retain(|_, (start, _)| now.duration_since(*start) <= self.window);
+        if buckets.len() >= self.max_buckets && !buckets.contains_key(&key) {
+            // Evict one (typically stale) bucket to keep the table bounded.
+            if let Some(victim) = buckets.keys().next().cloned() {
+                buckets.remove(&victim);
+            }
+        }
+        let entry = buckets.entry(key).or_insert((now, 0));
+        if now.duration_since(entry.0) > self.window {
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.1 > self.limit
+    }
+}
 
 /// Fixed window for the per-account limit.
 pub(crate) const API_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -330,6 +404,35 @@ mod tests {
         assert!(
             len <= MAX_API_RATE_BUCKETS,
             "bucket table must stay bounded, got {len}"
+        );
+    }
+
+    /// The shared query-log/stats limiter must keep the old eviction contract:
+    /// stale windows are pruned, the table is capped by evicting one bucket
+    /// for a new key, and a fresh window restores the allowance.
+    #[test]
+    fn test_rate_limiter_helper_preserves_eviction() {
+        let limiter = BoundedKeyRateLimiter::<String>::new(1, Duration::from_secs(60), 2);
+        let start = Instant::now();
+
+        assert!(!limiter.check_at("a".to_string(), start));
+        assert!(limiter.check_at("a".to_string(), start));
+
+        assert!(!limiter.check_at("b".to_string(), start));
+        assert!(
+            !limiter.check_at("c".to_string(), start),
+            "a new key after eviction starts with a fresh allowance"
+        );
+        let len = limiter
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(len, 2, "the bucket table must stay bounded");
+
+        assert!(
+            !limiter.check_at("a".to_string(), start + Duration::from_secs(61)),
+            "a new window must restore the allowance"
         );
     }
 

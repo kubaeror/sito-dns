@@ -33,7 +33,7 @@ use crate::error::ProblemDetails;
 use crate::handlers::auth_handlers::{
     user_mutation_problem, validate_password_policy, validate_username,
 };
-use crate::models::{AcmeStatus, FilterListDto, StatusResponse};
+use crate::models::FilterListDto;
 use crate::probe::probe_upstream_target;
 use crate::state::ServerContext;
 use crate::ui::templates::{

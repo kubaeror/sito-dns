@@ -27,6 +27,63 @@ async fn enable_totp(mgr: &AuthManager, username: &str) -> TotpSetupResponse {
     setup
 }
 
+/// The two 50-field literals were replaced by one constructor. It must carry
+/// the same paths and policy the public constructors derive, so persistence,
+/// session lifetime and token expiry stay identical.
+#[test]
+fn test_auth_manager_empty_with_matches_constructors() {
+    let direct = AuthManager::empty_with(
+        AuthManagerPaths {
+            users: None,
+            sessions: None,
+            tokens: None,
+        },
+        AuthManagerLimits {
+            session_ttl_secs: 7 * 3600,
+            login_rate_limit: 3,
+            token_default_ttl_days: 0,
+            token_max_ttl_days: 0,
+        },
+    );
+    let via_config = AuthManager::with_config(7, 3);
+    assert_eq!(direct.session_ttl_secs, via_config.session_ttl_secs);
+    assert_eq!(direct.login_rate_limit, via_config.login_rate_limit);
+    assert_eq!(direct.users_path, via_config.users_path);
+    assert_eq!(direct.sessions_path, via_config.sessions_path);
+    assert_eq!(direct.tokens_path, via_config.tokens_path);
+    assert_eq!(
+        direct.api_rate_limiter.limit(),
+        via_config.api_rate_limiter.limit()
+    );
+
+    let dir = auth_temp_dir("empty_with");
+    let via_storage = AuthManager::with_storage_full(&dir, 7, 3, true, true, 10, 20).unwrap();
+    let rebuilt = AuthManager::empty_with(
+        AuthManagerPaths {
+            users: via_storage.users_path.clone(),
+            sessions: via_storage.sessions_path.clone(),
+            tokens: via_storage.tokens_path.clone(),
+        },
+        AuthManagerLimits {
+            session_ttl_secs: via_storage.session_ttl_secs,
+            login_rate_limit: via_storage.login_rate_limit,
+            token_default_ttl_days: via_storage.token_default_ttl_days,
+            token_max_ttl_days: via_storage.token_max_ttl_days,
+        },
+    );
+    assert_eq!(rebuilt.users_path, via_storage.users_path);
+    assert_eq!(rebuilt.sessions_path, via_storage.sessions_path);
+    assert_eq!(rebuilt.tokens_path, via_storage.tokens_path);
+    assert_eq!(rebuilt.session_ttl_secs, via_storage.session_ttl_secs);
+    assert_eq!(rebuilt.login_rate_limit, via_storage.login_rate_limit);
+    assert_eq!(
+        rebuilt.token_default_ttl_days,
+        via_storage.token_default_ttl_days
+    );
+    assert_eq!(rebuilt.token_max_ttl_days, via_storage.token_max_ttl_days);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn test_auth_manager_login_and_session() {
     let mgr = AuthManager::new();

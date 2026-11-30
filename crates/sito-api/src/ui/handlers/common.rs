@@ -99,38 +99,93 @@ pub(crate) fn ha_read_only_context(ctx: &ServerContext) -> (bool, String) {
 
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn get_status_response(ctx: &ServerContext) -> StatusResponse {
-    let cfg = ctx.config.load();
-    let uptime = ctx.start_time.elapsed().as_secs();
-    let mut listeners = Vec::new();
-    for bind in &cfg.dns.bind {
-        listeners.push(format!("{bind}:{} (UDP/TCP)", cfg.dns.port));
-        if cfg.dns.dot_port > 0 {
-            listeners.push(format!("{bind}:{} (DoT)", cfg.dns.dot_port));
+/// The UI renders the same status DTO as `GET /api/v2/status`.
+pub(crate) use crate::handlers::status::status_response;
+
+/// Authenticated page session: the caller, its role, and the CSRF token bound
+/// to the same cookie session.
+///
+/// `require` is the single owner of the historical UI contract: a missing or
+/// invalid session is a 303 redirect to `/login`, and a role below `min_role`
+/// is a bare 403. CSRF submission validation stays in the router middleware.
+#[derive(Debug)]
+pub(crate) struct PageSession {
+    pub(crate) user: AuthUser,
+    pub(crate) csrf: String,
+}
+
+impl PageSession {
+    #[allow(clippy::result_large_err)] // the error is the handler's response, returned as-is
+    pub(crate) fn require(
+        ctx: &ServerContext,
+        headers: &HeaderMap,
+        min_role: Role,
+    ) -> Result<Self, Response> {
+        let Some(user) = get_session_user(ctx, headers) else {
+            return Err(Redirect::to("/login").into_response());
+        };
+        if user.role < min_role {
+            return Err(StatusCode::FORBIDDEN.into_response());
         }
-        if cfg.dns.doh_port > 0 {
-            listeners.push(format!("{bind}:{} (DoH)", cfg.dns.doh_port));
+        Ok(Self {
+            csrf: get_csrf_token(ctx, headers),
+            user,
+        })
+    }
+}
+
+/// One UI apply-and-redirect action: the tracing label, the client-facing
+/// error prefix (`None` keeps the bare status, as the settings form does), and
+/// the success redirect target.
+pub(crate) struct ApplyPageAction<'a> {
+    pub(crate) log_prefix: &'a str,
+    pub(crate) error_prefix: Option<&'a str>,
+    pub(crate) redirect_to: &'a str,
+}
+
+impl<'a> ApplyPageAction<'a> {
+    pub(crate) const fn error(
+        log_prefix: &'a str,
+        error_prefix: &'a str,
+        redirect_to: &'a str,
+    ) -> Self {
+        Self {
+            log_prefix,
+            error_prefix: Some(error_prefix),
+            redirect_to,
         }
     }
-    let acme_readiness = ctx.acme_readiness(&cfg);
-    let acme = acme_readiness.enabled.then(|| AcmeStatus {
-        enabled: acme_readiness.enabled,
-        ready: acme_readiness.ready,
-        http01_available: acme_readiness.http01_available,
-        tls_alpn_available: acme_readiness.tls_alpn_available,
-        reason: acme_readiness.reason.map(str::to_string),
-        last_error: acme_readiness.last_error,
-    });
-    let readiness = ctx.readiness_report().await;
-    StatusResponse {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        uptime_seconds: uptime,
-        role: cfg.server.role.clone(),
-        listeners,
-        ready: readiness.ready,
-        reasons: readiness.reasons,
-        acme,
+
+    pub(crate) const fn status_only(log_prefix: &'a str, redirect_to: &'a str) -> Self {
+        Self {
+            log_prefix,
+            error_prefix: None,
+            redirect_to,
+        }
     }
+}
+
+/// Applies and persists a UI configuration edit, mapping a rejected apply to
+/// the page error contract and a success to the page redirect.
+///
+/// The caller still owns the apply lock and the candidate snapshot, exactly as
+/// before; this only removes the repeated status/body/redirect mapping.
+pub(crate) async fn apply_or_error_page(
+    ctx: &ServerContext,
+    candidate: &Config,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn crate::config_apply::ConfigApplyHooks>,
+    action: ApplyPageAction<'_>,
+) -> Response {
+    if let Err(e) = apply_and_persist_config_locked(ctx, candidate, filter_apply, hooks).await {
+        tracing::error!("{}: {e:?}", action.log_prefix);
+        let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return match action.error_prefix {
+            Some(prefix) => error_response(status, &format!("{prefix}: {}", e.detail)),
+            None => status.into_response(),
+        };
+    }
+    Redirect::to(action.redirect_to).into_response()
 }
 
 pub(crate) fn load_clients_config(ctx: &ServerContext) -> sito_clients::ClientsConfig {
@@ -173,16 +228,6 @@ pub(crate) fn format_token_expiry_timestamp(ts: Option<i64>) -> String {
         )
 }
 
-pub(crate) fn session_or_redirect(
-    ctx: &ServerContext,
-    headers: &HeaderMap,
-) -> Result<(AuthUser, String), Box<Response>> {
-    match get_session_user(ctx, headers) {
-        Some(user) => Ok((user, get_csrf_token(ctx, headers))),
-        None => Err(Box::new(Redirect::to("/login").into_response())),
-    }
-}
-
 /// Session id backing the request cookie, validated against the manager.
 pub(crate) fn current_session_id(ctx: &ServerContext, headers: &HeaderMap) -> Option<String> {
     headers
@@ -190,17 +235,6 @@ pub(crate) fn current_session_id(ctx: &ServerContext, headers: &HeaderMap) -> Op
         .and_then(|value| value.to_str().ok())
         .and_then(extract_session_cookie)
         .filter(|session_id| ctx.auth_mgr.validate_session(session_id).is_some())
-}
-
-pub(crate) fn admin_or_forbidden(
-    ctx: &ServerContext,
-    headers: &HeaderMap,
-) -> Result<(AuthUser, String), Box<Response>> {
-    let (user, csrf) = session_or_redirect(ctx, headers)?;
-    if user.role < Role::Admin {
-        return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
-    }
-    Ok((user, csrf))
 }
 
 /// Maps a failed re-authentication onto the UI error contract.

@@ -389,21 +389,25 @@ pub(crate) async fn apply_catalog_selection(
         return Redirect::to("/filtering").into_response();
     }
     new_cfg.filtering.lists.extend(additions);
-    if let Err(e) = apply_and_persist_config_locked(ctx, &new_cfg, FilterApply::Sync, None).await {
-        tracing::error!("Failed to apply filter configuration: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply filter configuration: {}", e.detail),
-        );
-    }
-    Redirect::to("/filtering").into_response()
+    apply_or_error_page(
+        ctx,
+        &new_cfg,
+        FilterApply::Sync,
+        None,
+        ApplyPageAction::error(
+            "Failed to apply filter configuration",
+            "Failed to apply filter configuration",
+            "/filtering",
+        ),
+    )
+    .await
 }
 
 pub async fn filtering_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
     let can_view_urls = user.role >= Role::Operator;
     let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
@@ -483,11 +487,8 @@ pub async fn filtering_toggle_handler(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -496,14 +497,18 @@ pub async fn filtering_toggle_handler(
         return error_response(StatusCode::NOT_FOUND, "Filter list not found");
     };
     new_cfg.filtering.lists[idx].enabled = !new_cfg.filtering.lists[idx].enabled;
-    if let Err(e) = apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Sync, None).await {
-        tracing::error!("Failed to apply filter configuration: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply filter configuration: {}", e.detail),
-        );
-    }
-    Redirect::to("/filtering").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Sync,
+        None,
+        ApplyPageAction::error(
+            "Failed to apply filter configuration",
+            "Failed to apply filter configuration",
+            "/filtering",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -519,11 +524,8 @@ pub async fn filtering_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddFilterListForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let name = form.name.trim().to_string();
@@ -546,15 +548,18 @@ pub async fn filtering_add_handler(
         enabled: true,
         refresh_hours: form.refresh_hours.map(u64::from),
     });
-    if let Err(e) = apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Sync, None).await {
-        tracing::error!("Failed to apply filter configuration: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply filter configuration: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/filtering").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Sync,
+        None,
+        ApplyPageAction::error(
+            "Failed to apply filter configuration",
+            "Failed to apply filter configuration",
+            "/filtering",
+        ),
+    )
+    .await
 }
 
 /// Operator-only catalog selection: adds one or more embedded-catalog filter
@@ -568,11 +573,8 @@ pub async fn filtering_add_catalog_handler(
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let selected = selected_catalog_ids(&pairs);
@@ -598,11 +600,8 @@ pub async fn filtering_delete_handler(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -622,14 +621,18 @@ pub async fn filtering_delete_handler(
         );
     }
     new_cfg.filtering.lists.remove(idx);
-    if let Err(e) = apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Sync, None).await {
-        tracing::error!("Failed to apply filter configuration: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply filter configuration: {}", e.detail),
-        );
-    }
-    Redirect::to("/filtering").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Sync,
+        None,
+        ApplyPageAction::error(
+            "Failed to apply filter configuration",
+            "Failed to apply filter configuration",
+            "/filtering",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -642,11 +645,8 @@ pub async fn filtering_custom_rules_handler(
     headers: HeaderMap,
     Form(form): Form<CustomRulesForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -659,15 +659,18 @@ pub async fn filtering_custom_rules_handler(
         .map(String::from)
         .collect();
 
-    if let Err(e) = apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Sync, None).await {
-        tracing::error!("Failed to apply filter configuration: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply filter configuration: {}", e.detail),
-        );
-    }
-
-    Redirect::to("/filtering").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Sync,
+        None,
+        ApplyPageAction::error(
+            "Failed to apply filter configuration",
+            "Failed to apply filter configuration",
+            "/filtering",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -736,11 +739,8 @@ pub async fn filtering_update_all_handler(
     State(ctx): State<ServerContext>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
     // Hold the apply lock and the prepared filter guard across both publishes.
     let _apply_guard = ctx.lock_config_apply().await;

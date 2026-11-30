@@ -784,6 +784,22 @@ fn backup_corrupt_file(path: &Path, label: &str) {
     }
 }
 
+/// Persistence paths owned by an [`AuthManager`] instance.
+pub(crate) struct AuthManagerPaths {
+    pub(crate) users: Option<PathBuf>,
+    pub(crate) sessions: Option<PathBuf>,
+    pub(crate) tokens: Option<PathBuf>,
+}
+
+/// Policy values that the manager keeps in plain fields.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthManagerLimits {
+    pub(crate) session_ttl_secs: i64,
+    pub(crate) login_rate_limit: usize,
+    pub(crate) token_default_ttl_days: u64,
+    pub(crate) token_max_ttl_days: u64,
+}
+
 /// Central state manager for authentication and authorization.
 #[derive(Clone)]
 pub struct AuthManager {

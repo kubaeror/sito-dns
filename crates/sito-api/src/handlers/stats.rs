@@ -9,6 +9,7 @@
 //! matching rows in the `X-Total-Count` response header.
 
 use crate::auth::RequireViewer;
+use crate::auth::rate_limit::{BoundedKeyRateLimiter, RetryAfterError};
 use crate::error::ProblemDetails;
 use crate::models::StatsQuery;
 use crate::state::ServerContext;
@@ -17,9 +18,8 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use sito_stats::{ClientStats, GlobalStats, UpstreamStats};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// Longest accepted statistics window (5 years) — prevents absurd inputs from
 /// overflowing the millisecond conversion.
@@ -30,31 +30,16 @@ const STATS_RATE_LIMIT: u32 = 240;
 const STATS_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_STATS_RATE_BUCKETS: usize = 8_192;
 
-fn stats_rate_limiter() -> &'static Mutex<HashMap<String, (Instant, u32)>> {
-    static LIMITER: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
-    LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
+fn stats_rate_limiter() -> &'static BoundedKeyRateLimiter<String> {
+    static LIMITER: OnceLock<BoundedKeyRateLimiter<String>> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        BoundedKeyRateLimiter::new(STATS_RATE_LIMIT, STATS_RATE_WINDOW, MAX_STATS_RATE_BUCKETS)
+    })
 }
 
 /// Bounds repeated expensive aggregate scans even for an authenticated user.
 fn stats_rate_limited(username: &str, endpoint: &str) -> bool {
-    let key = format!("{username}\u{0}{endpoint}");
-    let mut buckets = stats_rate_limiter()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
-    buckets.retain(|_, (start, _)| now.duration_since(*start) <= STATS_RATE_WINDOW);
-    if buckets.len() >= MAX_STATS_RATE_BUCKETS
-        && !buckets.contains_key(&key)
-        && let Some(victim) = buckets.keys().next().cloned()
-    {
-        buckets.remove(&victim);
-    }
-    let entry = buckets.entry(key).or_insert((now, 0));
-    if now.duration_since(entry.0) > STATS_RATE_WINDOW {
-        *entry = (now, 0);
-    }
-    entry.1 = entry.1.saturating_add(1);
-    entry.1 > STATS_RATE_LIMIT
+    stats_rate_limiter().check(format!("{username}\u{0}{endpoint}"))
 }
 
 /// Builds the `X-Total-Count` header describing how many distinct rows match
@@ -75,14 +60,14 @@ fn total_count_header(total: i64) -> HeaderMap {
 #[derive(Debug)]
 pub enum StatsHandlerError {
     Problem(ProblemDetails),
-    RateLimited(ProblemDetails),
+    RateLimited(RetryAfterError),
 }
 
 impl StatsHandlerError {
     fn rate_limited() -> Self {
-        Self::RateLimited(ProblemDetails::too_many_requests(
+        Self::RateLimited(RetryAfterError::new(ProblemDetails::too_many_requests(
             "Too many statistics requests. Please slow down.",
-        ))
+        )))
     }
 }
 
@@ -96,7 +81,7 @@ impl IntoResponse for StatsHandlerError {
     fn into_response(self) -> Response {
         match self {
             Self::Problem(problem) => problem.into_response(),
-            Self::RateLimited(problem) => problem.into_response_with_retry_after(),
+            Self::RateLimited(problem) => problem.into_response(),
         }
     }
 }

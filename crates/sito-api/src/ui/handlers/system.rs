@@ -8,12 +8,12 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub async fn system_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
 
-    let status = get_status_response(&ctx).await;
+    let status = common::status_response(&ctx).await;
     let uptime_str = format_duration(status.uptime_seconds);
     let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
@@ -37,11 +37,8 @@ pub async fn system_reload_handler(
     Extension(hooks): Extension<ApplyHooks>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Admin {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Admin) {
+        return response;
     }
 
     let toml_str = match tokio::fs::read_to_string(&ctx.config_path).await {
@@ -175,10 +172,10 @@ pub async fn system_update_check_handler(
     State(ctx): State<ServerContext>,
     headers: HeaderMap,
 ) -> Response {
-    if get_session_user(&ctx, &headers).is_none() {
-        return Redirect::to("/login").into_response();
-    }
-    let csrf = get_csrf_token(&ctx, &headers);
+    let PageSession { csrf, .. } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
 
     let data_dir = ctx.config.load().server.data_dir.clone();
     match crate::updater::check_for_update(None, &data_dir).await {
@@ -203,11 +200,12 @@ pub async fn system_update_apply_handler(
     State(ctx): State<ServerContext>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, .. } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
-    if user.role != crate::auth::token::Role::Admin {
+    if user.role != Role::Admin {
         return axum::response::Html(
             r#"<div style="padding: 12px; background: rgba(239, 68, 68, 0.1); border: 1px solid var(--danger); border-radius: 6px; color: var(--danger); font-size: 0.875rem;">
                 Permission denied: Only administrators can install updates.

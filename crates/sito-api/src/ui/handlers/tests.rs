@@ -167,6 +167,58 @@ async fn mock_context(temp_dir: &std::path::Path) -> ServerContext {
     }
 }
 
+/// The shared page guard must keep the historical UI contract: an anonymous
+/// request redirects to `/login` (303), a signed-in session yields the same
+/// CSRF token the template would have read, and a role below the page minimum
+/// is a bare 403 rather than a redirect.
+#[tokio::test]
+async fn test_ui_page_session_helper_preserves_redirect_and_csrf() {
+    let temp_dir = crate::test_support::temp_dir("sito_ui_page_session");
+    let ctx = mock_context(&temp_dir).await;
+
+    let Err(anonymous) = PageSession::require(&ctx, &HeaderMap::new(), Role::Viewer) else {
+        panic!("an anonymous request must be redirected");
+    };
+    assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        anonymous
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/login"
+    );
+
+    ctx.auth_mgr
+        .create_user("page_viewer", "pass", Role::Viewer)
+        .await;
+    let LoginResult::Success(session) =
+        ctx.auth_mgr.login("page_viewer", "pass", "127.0.0.1").await
+    else {
+        panic!("login failed");
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(COOKIE, session.to_cookie_header().parse().unwrap());
+
+    let Ok(page) = PageSession::require(&ctx, &headers, Role::Viewer) else {
+        panic!("a valid session must pass the viewer gate");
+    };
+    assert_eq!(page.user.username, "page_viewer");
+    assert_eq!(page.user.role, Role::Viewer);
+    assert_eq!(
+        page.csrf, session.csrf_token,
+        "the guard must expose the session-bound CSRF token used by the page"
+    );
+
+    let Err(denied) = PageSession::require(&ctx, &headers, Role::Operator) else {
+        panic!("a viewer must not pass the operator gate");
+    };
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 #[test]
 fn test_bundled_list_views_corrupt_manifest_returns_runtime_rows_without_panic() {
     let corrupt = serde_json::from_str::<sito_clients::BundledManifest>("{ not json")

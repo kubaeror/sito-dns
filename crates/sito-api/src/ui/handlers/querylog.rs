@@ -123,8 +123,9 @@ pub async fn querylog_page(
     headers: HeaderMap,
     Query(params): Query<QueryLogParams>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     // A full page load always starts in live mode at the newest page, even if a
@@ -138,7 +139,6 @@ pub async fn querylog_page(
         },
     )
     .await;
-    let csrf = get_csrf_token(&ctx, &headers);
 
     HtmlTemplate(QueryLogTemplate {
         csrf_token: &csrf,

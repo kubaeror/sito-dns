@@ -10,6 +10,57 @@ impl Default for AuthManager {
 }
 
 impl AuthManager {
+    /// Builds the empty manager shell shared by the startup and admin-reset
+    /// constructors.
+    ///
+    /// Callers install the generation, secret store and loaded accounts
+    /// themselves; this only owns the field literal so the two persistence
+    /// entry points cannot drift.
+    pub(crate) fn empty_with(paths: AuthManagerPaths, limits: AuthManagerLimits) -> Self {
+        Self {
+            users: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            tokens: Arc::new(Mutex::new(HashMap::new())),
+            pending_totp_setups: Arc::new(Mutex::new(HashMap::new())),
+            partial_tokens: Arc::new(Mutex::new(HashMap::new())),
+            reauth_tokens: Arc::new(Mutex::new(HashMap::new())),
+            lockout: LockoutTracker::new(),
+            session_ttl_secs: limits.session_ttl_secs,
+            login_rate_limit: limits.login_rate_limit,
+            setup_complete: Arc::new(AtomicBool::new(false)),
+            default_admin_active: Arc::new(AtomicBool::new(false)),
+            setup_token: Arc::new(Mutex::new(None)),
+            setup_token_failures: Arc::new(Mutex::new(HashMap::new())),
+            setup_pending_warned: Arc::new(AtomicBool::new(false)),
+            totp_verification_lock: Arc::new(tokio::sync::Mutex::new(())),
+            setup_completion_lock: Arc::new(tokio::sync::Mutex::new(())),
+            user_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(ARGON2_MAX_CONCURRENCY)),
+            #[cfg(test)]
+            argon2_probe: Arc::new(Mutex::new(None)),
+            users_path: paths.users,
+            sessions_path: paths.sessions,
+            tokens_path: paths.tokens,
+            tokens_dirty: Arc::new(AtomicBool::new(false)),
+            sessions_dirty: Arc::new(AtomicBool::new(false)),
+            tokens_revision: Arc::new(AtomicU64::new(0)),
+            sessions_revision: Arc::new(AtomicU64::new(0)),
+            token_default_ttl_days: limits.token_default_ttl_days,
+            token_max_ttl_days: limits.token_max_ttl_days,
+            api_rate_limiter: Arc::new(crate::auth::rate_limit::ApiRateLimiter::new(
+                sito_core::config::DEFAULT_API_RATE_LIMIT_PER_MINUTE,
+            )),
+            generation: 0,
+            credential_epoch_cursor: Arc::new(AtomicU64::new(
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            )),
+            secret_store: None,
+            #[cfg(test)]
+            login_gate: Arc::new(Mutex::new(None)),
+        }
+    }
+
     pub fn new() -> Self {
         Self::with_config_and_storage(None, 24, 5)
             .expect("in-memory auth initialization cannot fail")
@@ -121,48 +172,20 @@ impl AuthManager {
         };
 
         let generation = data_dir.map_or(0, read_auth_generation);
-        let mut mgr = Self {
-            users: Arc::new(Mutex::new(HashMap::new())),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            tokens: Arc::new(Mutex::new(HashMap::new())),
-            pending_totp_setups: Arc::new(Mutex::new(HashMap::new())),
-            partial_tokens: Arc::new(Mutex::new(HashMap::new())),
-            reauth_tokens: Arc::new(Mutex::new(HashMap::new())),
-            lockout: LockoutTracker::new(),
-            session_ttl_secs,
-            login_rate_limit,
-            setup_complete: Arc::new(AtomicBool::new(false)),
-            default_admin_active: Arc::new(AtomicBool::new(false)),
-            setup_token: Arc::new(Mutex::new(None)),
-            setup_token_failures: Arc::new(Mutex::new(HashMap::new())),
-            setup_pending_warned: Arc::new(AtomicBool::new(false)),
-            totp_verification_lock: Arc::new(tokio::sync::Mutex::new(())),
-            setup_completion_lock: Arc::new(tokio::sync::Mutex::new(())),
-            user_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
-            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(ARGON2_MAX_CONCURRENCY)),
-            #[cfg(test)]
-            argon2_probe: Arc::new(Mutex::new(None)),
-            users_path,
-            sessions_path,
-            tokens_path,
-            tokens_dirty: Arc::new(AtomicBool::new(false)),
-            sessions_dirty: Arc::new(AtomicBool::new(false)),
-            tokens_revision: Arc::new(AtomicU64::new(0)),
-            sessions_revision: Arc::new(AtomicU64::new(0)),
-            token_default_ttl_days,
-            token_max_ttl_days,
-            api_rate_limiter: Arc::new(crate::auth::rate_limit::ApiRateLimiter::new(
-                sito_core::config::DEFAULT_API_RATE_LIMIT_PER_MINUTE,
-            )),
-            generation,
-            credential_epoch_cursor: Arc::new(AtomicU64::new(
-                chrono::Utc::now().timestamp_millis().max(0) as u64,
-            )),
-            secret_store: None,
-            #[cfg(test)]
-            login_gate: Arc::new(Mutex::new(None)),
-        };
+        let mut mgr = Self::empty_with(
+            AuthManagerPaths {
+                users: users_path,
+                sessions: sessions_path,
+                tokens: tokens_path,
+            },
+            AuthManagerLimits {
+                session_ttl_secs,
+                login_rate_limit,
+                token_default_ttl_days,
+                token_max_ttl_days,
+            },
+        );
+        mgr.generation = generation;
 
         if let Some(ref path) = mgr.users_path {
             if path.exists() {

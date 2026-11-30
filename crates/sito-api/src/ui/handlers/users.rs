@@ -68,9 +68,9 @@ pub(crate) fn account_problem_page(
 }
 
 pub async fn users_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     render_users_page(&ctx, &user, &csrf, "", StatusCode::OK)
 }
@@ -94,9 +94,9 @@ pub async fn users_create_handler(
     headers: HeaderMap,
     Form(form): Form<CreateUserForm>,
 ) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let username = form.username.trim();
@@ -174,9 +174,9 @@ pub async fn users_role_handler(
     Path(username): Path<String>,
     Form(form): Form<UpdateUserRoleForm>,
 ) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let role = match Role::from_str(form.role.trim()) {
@@ -232,9 +232,9 @@ pub async fn users_delete_handler(
     Path(username): Path<String>,
     Form(form): Form<DeleteUserForm>,
 ) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     // Deleting an account is destructive: prove the caller's own credential

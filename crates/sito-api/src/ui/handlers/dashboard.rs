@@ -54,17 +54,17 @@ pub(crate) async fn get_upstreams_list(ctx: &ServerContext) -> Vec<UpstreamViewI
 }
 
 pub async fn dashboard_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
 
     let stats = ctx
         .stats_db
         .get_global_stats_cached(86_400_000)
         .await
         .unwrap_or_default();
-    let status = get_status_response(&ctx).await;
+    let status = common::status_response(&ctx).await;
     let uptime_str = format_duration(status.uptime_seconds);
     let blocked_pct_str = format!("{:.1}", stats.blocked_percentage);
     let upstreams = get_upstreams_list(&ctx).await;
@@ -114,7 +114,7 @@ pub async fn dashboard_stats_partial(
         .get_global_stats_cached(86_400_000)
         .await
         .unwrap_or_default();
-    let status = get_status_response(&ctx).await;
+    let status = common::status_response(&ctx).await;
     let uptime_str = format_duration(status.uptime_seconds);
     let blocked_pct_str = format!("{:.1}", stats.blocked_percentage);
 

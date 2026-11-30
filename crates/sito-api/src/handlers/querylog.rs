@@ -1,6 +1,7 @@
 //! Query log endpoints and WebSocket streaming per section 12.1.
 
 use crate::auth::client_ip::{admin_scheme_config, resolve_client_ip};
+use crate::auth::rate_limit::{BoundedKeyRateLimiter, RetryAfterError};
 use crate::auth::{MaybeConnectInfo, RequireOperator, RequireViewer};
 use crate::error::ProblemDetails;
 use crate::models::GenericMessageResponse;
@@ -16,8 +17,7 @@ use sito_stats::{
     DEFAULT_QUERYLOG_LIMIT as STATS_DEFAULT_QUERYLOG_LIMIT,
     MAX_QUERYLOG_LIMIT as STATS_MAX_QUERYLOG_LIMIT, QueryLogFilter, QueryLogPage, StatsError,
 };
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use utoipa::IntoParams;
 
@@ -65,30 +65,16 @@ pub struct ClearQueryLogParams {
     pub keep_aggregates: bool,
 }
 
-fn rest_rate_limiter() -> &'static Mutex<HashMap<String, (Instant, u32)>> {
-    static LIMITER: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
-    LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
+fn rest_rate_limiter() -> &'static BoundedKeyRateLimiter<String> {
+    static LIMITER: OnceLock<BoundedKeyRateLimiter<String>> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        BoundedKeyRateLimiter::new(REST_RATE_LIMIT, REST_RATE_WINDOW, MAX_REST_RATE_BUCKETS)
+    })
 }
 
 /// Returns true when the client exceeded the REST query-log rate limit.
 fn rest_rate_limited(client_ip: &str) -> bool {
-    let mut buckets = rest_rate_limiter()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
-    buckets.retain(|_, (start, _)| now.duration_since(*start) <= REST_RATE_WINDOW);
-    if buckets.len() >= MAX_REST_RATE_BUCKETS && !buckets.contains_key(client_ip) {
-        // Evict one (typically stale) bucket to keep the table bounded.
-        if let Some(victim) = buckets.keys().next().cloned() {
-            buckets.remove(&victim);
-        }
-    }
-    let entry = buckets.entry(client_ip.to_string()).or_insert((now, 0));
-    if now.duration_since(entry.0) > REST_RATE_WINDOW {
-        *entry = (now, 0);
-    }
-    entry.1 = entry.1.saturating_add(1);
-    entry.1 > REST_RATE_LIMIT
+    rest_rate_limiter().check(client_ip.to_string())
 }
 
 /// Error type for the query-log REST handler.
@@ -99,14 +85,14 @@ fn rest_rate_limited(client_ip: &str) -> bool {
 #[derive(Debug)]
 pub enum QueryLogHandlerError {
     Problem(ProblemDetails),
-    RateLimited(ProblemDetails),
+    RateLimited(RetryAfterError),
 }
 
 impl IntoResponse for QueryLogHandlerError {
     fn into_response(self) -> Response {
         match self {
             Self::Problem(problem) => problem.into_response(),
-            Self::RateLimited(problem) => problem.into_response_with_retry_after(),
+            Self::RateLimited(problem) => problem.into_response(),
         }
     }
 }
@@ -139,9 +125,9 @@ pub async fn get_querylog(
     drop(config);
     let client_ip = resolve_client_ip(peer_addr, &headers, &trusted_proxies);
     if rest_rate_limited(&client_ip) {
-        return Err(QueryLogHandlerError::RateLimited(
+        return Err(QueryLogHandlerError::RateLimited(RetryAfterError::new(
             ProblemDetails::too_many_requests("Too many query-log requests. Please slow down."),
-        ));
+        )));
     }
 
     let limit = params
