@@ -3,26 +3,26 @@
 **Target release:** `2.0.0` (release date pending; the `v2.0.0` tag has not
 been created).
 
-**Status: release-notes text for the 2.0.0 hardening tree.** The current pre-fix
-runtime candidate is `2695c5e` (Tasks 1–17b; CLI config/stats I/O helpers in
-`cli/config_io.rs`; the final-review fix wave and docs/debt-register commit sit
-on top). The `v2.0.0` tag is not created and no 2.0.0 stable artifact is
-published by this document. Evidence recorded at `a9b0928` and earlier
-(`39ba6da`/`a8ac3a3`/`ec66274`) is **historical** and is labeled as such below.
-The 2026-11-29 audit found two release blockers and several fix-soon defects in
-the pre-hardening tree; all are fixed on the hardening tree (see
-[the hardening wave](#hardening-wave)). **Final CI,
-installer/migration/archive/Docker E2E, the benchmark, H1, H2 and the H4 delta
-review are pending on the final frozen SHA**, which Task 19 records with its
-evidence. The `v2.0.0` tag, the tagged release workflow and the `latest` move
-are the H10 step. The published stable line remains **1.9.5** until that tag is
-published.
+**Status: release notes for the final 2.0.0 hardening tree.** The runtime is
+`c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`); the docs-only commit on
+top of it is the `v2.0.0` tag candidate. The `v2.0.0` tag is not created and no
+2.0.0 stable artifact is published by this document. Evidence recorded at
+`a9b0928`, `58d6956`, `2695c5e` and earlier (`39ba6da`/`a8ac3a3`/`ec66274`) is
+**historical** and is labeled as such below. The 2026-11-29 audit found two
+release blockers and several fix-soon defects in the pre-hardening tree; all are
+fixed on the final hardening tree (see [the hardening wave](#hardening-wave)).
+Final CI, installer/migration/archive/Docker E2E, the benchmark, H1 and the H4
+delta are green on `c4833dc`; H2 is **waived by the release owner on 2026-12-03,
+not green**. The `v2.0.0` tag, the tagged release workflow and the `latest` move
+are the H10 step and still require explicit user consent. The published stable
+line remains **1.9.5** until that tag is published.
 
-> **Release evidence is pending.** Do not treat any historical `a9b0928` row
-> below as green on the hardening tree. H1 run 46267500028 was **cancelled**,
-> and the `a9b0928` H2 soak was stopped and is superseded. The local structural
-> gate is **green** after `2695c5e` (`cli.rs` 1,896 production lines plus 133 in
-> `cli/config_io.rs`); the final frozen tree still needs Task 19's full gate.
+> **H2 is waived, not green.** The attempted `c4833dc` soak had 2894 rows over
+> 3.002 days but host power-offs caused gaps of 38,983 s and 46,912 s plus 2 bad
+> rows; the evidence is archived at
+> `/home/ubuntu/sito-soak/evidence-c4833dc-invalid-host-poweroff/`. Do not read
+> this as a continuous soak. H1 run 46267500028 on `a9b0928` was cancelled and
+> is historical. The local structural gate is **green** on `c4833dc`.
 
 - **Source:** `v2.0.0` (tag pending; workspace reports `2.0.0`)
 - **Config schema:** v2 only (`config_version = 2`); a v1 file must be migrated
@@ -255,37 +255,36 @@ rollback procedure.
 
 ## Verification and release evidence
 
-The hand-off for the hardening tree is recorded in
+The hand-off for the final hardening tree is recorded in
 [`docs/release-verification.md`](release-verification.md) and the
-[claim matrix](2.0-claim-matrix.md). Historical evidence is labeled; **final
-gates are pending on the final frozen hardening SHA**, and the table below
-marks the pre-hardening results as historical. H3/H6 are acceptance/static rows
-and B6 is pre-HA-only delivered evidence.
+[claim matrix](2.0-claim-matrix.md). Historical evidence is labeled. H3/H6 are
+acceptance/static rows and B6 is pre-HA-only delivered evidence; H2 is an
+explicit release-owner waiver, not a green gate.
 
 | Evidence | Status |
 |---|---|
-| Final CI full gate (all-features/default/no-HA, fmt, clippy, deny, docs) | **PENDING — final frozen hardening SHA** — the historical [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964) on `5838efc`/`a9b0928` is not evidence for `2695c5e`; Task 19 records the final runtime SHA and run |
-| Local full gate on runtime `a9b0928` | **HISTORICAL** — fmt/size/clippy/all-features/default/no-HA/deny were green; **134 suites, 5,499 passed / 0 failed / 12 ignored**. Superseded; the hardening tree's local structural gate is **green** after `2695c5e` (`cli.rs` 1,896 production lines plus 133 in `cli/config_io.rs`) |
-| Historical pre-deferred workspace gate at `ec66274` | **HISTORICAL** — runtime `39ba6da`, version `a8ac3a3`; all-features 65 suites, **2,469 passed / 0 failed / 5 ignored**; default **2,229 / 0 / 5**; no-HA `sito-api` **371 passed**. Not evidence for `a9b0928` |
-| H1 24-hour fuzz | **PENDING — final frozen hardening SHA** — [run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` was **cancelled** (25 shards cancelled, 1 setup success, 0 failures), not green; historical green at `39ba6da` ([run 45922217501](https://github.com/kubaeror/sito-dns/actions/runs/45922217501), 25/25 jobs, zero crash artifacts) is background only |
-| H2 7-day live soak | **PENDING — final frozen hardening SHA** — the `a9b0928` Coolify run (container `2ba128ae142d...`, deployment `aanqyqmh2m0gdveeraiod1xs`, start `2026-11-29T13:51:15Z`) is superseded by the hardening code and is not the final soak; no clean-soak claim |
+| Final CI full gate (all-features/default/no-HA, fmt, clippy, deny, docs) | **PASS — [run 46508127284](https://github.com/kubaeror/sito-dns/actions/runs/46508127284)** — SUCCESS, 20 jobs, 0 failures, head `c4833dc` |
+| Local full gate on runtime `c4833dc` | **PASS** — fmt/size/clippy/deny/docs green; all-features **66 suites, 2722 passed / 0 failed / 6 ignored**; default **66 suites, 2454 / 0 / 6**; no-HA `sito-api` **428 / 0**; log `/tmp/opencode/final-gate-c4833dc.log` |
+| Historical local gate on `a9b0928` | **HISTORICAL** — 134 suites, 5,499 passed / 0 failed / 12 ignored; superseded |
+| H1 24-hour fuzz | **PASS — [run 46508137849](https://github.com/kubaeror/sito-dns/actions/runs/46508137849)** — 1 matrix-prepare + **25/25 fuzz shards**, 17,280 s each, zero crash artifacts. [Run 46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on `a9b0928` was cancelled and is historical |
+| H2 7-day live soak | **WAIVED by release owner 2026-12-03 — NOT GREEN** — attempted `c4833dc` run: 2894 rows, span 3.002 days, gaps 38,983 s and 46,912 s, 2 bad rows; host power-offs `2026-11-30T21:41Z` and `2026-12-02T23:41Z`. Evidence archived at `/home/ubuntu/sito-soak/evidence-c4833dc-invalid-host-poweroff/`; no continuous-soak claim |
 | H3 DNAME acceptance | **GREEN — accepted fail-closed** — P1-1 accepted; `test_dname_unknown_rdata_fails_closed` present; owner DNSSEC maintainer, re-review by 2027-01-31 |
-| H4 security review | **HISTORICAL at `a9b0928`; delta PENDING** — pre-hardening review: no Critical; one Important (predictable HA backup temp) fixed in `78fc832`; R-1 DNAME the only accepted P1. That verdict does **not** cover the hardening diff, which still needs an **H4 delta review on the final frozen SHA**. No "no open Important" claim is made for the hardening tree |
-| H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0` (historical bump `a8ac3a3`); OpenAPI snapshot test passed in CI run 46269898964 |
-| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **PENDING — final frozen hardening SHA** — historical `a9b0928` results only: installer `installer E2E OK`; migration `PASS: 1.9.5 data-dir migration and rollback acceptance`; archived installer PASS; Docker `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)` |
-| Root-gated HA ownership | **PENDING — final frozen hardening SHA** — historical local `a9b0928` run passed exactly 1 test; it must be rerun on the hardening tree. GitHub-hosted E5 remains H10 |
-| Thresholded benchmark gate | **PENDING — final frozen hardening SHA** — historical [run 46267502096](https://github.com/kubaeror/sito-dns/actions/runs/46267502096) on `a9b0928` SUCCESS, 34 measured, 50% tolerance, attempt 1, `all benchmarks are within tolerance`, one documented `+100%` noise entry |
-| H10 tagged release workflow | **PENDING — not run** — no `v2.0.0` tag, no stable 2.0 image/release, `latest` still 1.9.5 |
+| H4 security review | **PASS WITH RESIDUALS — delta on `c4833dc`** — no open Critical/Important in the hardening delta; R-24 fixed `55194f8`, R-25 fixed `a6ce6fe`, R-26/R-27/R-28 accepted/2.1. The `39ba6da`/`a9b0928` verdicts are historical; DNAME remains the only accepted open P1 |
+| H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0`; the OpenAPI snapshot test passed in the final CI run |
+| H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **PASS — `c4833dc`** — installer `installer E2E OK`; migration `PASS: 1.9.5 data-dir migration and rollback acceptance`; archived installer PASS; Docker `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)` |
+| Root-gated HA ownership | **PASS (local) — `c4833dc`** — `1 passed; 0 failed` for `test_m8_root_owned_key_chown_activates_ha`; GitHub-hosted E5 remains H10 |
+| Thresholded benchmark gate | **PASS — [run 46508132385](https://github.com/kubaeror/sito-dns/actions/runs/46508132385)** — SUCCESS, 34 measured, 50% tolerance, `all benchmarks are within tolerance`, one documented `+100%` noise entry |
+| H10 tagged release workflow | **PENDING — not run** — no `v2.0.0` tag, no stable 2.0 image/release, `latest` still 1.9.5; explicit user consent required |
 | E4 per-architecture image scan | **Implemented and policy-tested; tag-time run pending** — the real scan runs in the tagged `docker-build-push` job (H10) |
 | E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** — the hosted run is required at tag time (H10) |
 | Image signature/SBOM/attestation and live image smoke | **PENDING — not run** — produced only by the tagged `docker-build-push` job (H10) |
-| OpenAPI snapshot | `docs/openapi.json` reports `info.version = 2.0.0`; the contract/snapshot test passed in CI run 46269898964 on `5838efc` |
-| Docs truth checks | Internal link check (84 files), config reference (199 keys), 12 BC IDs, 823 test-matrix names and the catalog check pass on this tree |
+| OpenAPI snapshot | `docs/openapi.json` reports `info.version = 2.0.0`; the contract/snapshot test passed in the final CI run |
+| Docs truth checks | Internal link check (85 files), config reference (199 keys), 12 BC IDs, 823 test-matrix names and the catalog check pass on this tree |
 
-A crash or timeout in H1/H2, a red current-tree gate or H10 release workflow, a
-missing E4/E5 hosted run or image signature/live smoke, or any stale claim above
-is a release blocker. Do not move `latest` or publish 2.0.0 before the remaining
-rows pass.
+A red H10 release workflow, a missing E4/E5 hosted run or image
+signature/live smoke, or any stale claim above is a release blocker. H2 is a
+recorded release-owner waiver, not a pass. Do not move `latest` or publish
+2.0.0 before the remaining rows pass and explicit consent is given.
 
 ## Known issues and accepted residuals
 
@@ -344,15 +343,13 @@ rows pass.
   residual).** A resize racing a flush/invalidation is safe but can briefly
   reduce hit rate. See
   [debt register R3](2.1-architecture-debt.md#r3-cache-resize-conservatively-discards-a-copied-generation).
-- **Final release evidence is pending.** CI, installer/H7/H8/archive/Docker
-  E2E, the local root-gated HA lane, the benchmark, H1, H2 and the H4 delta are
-  **pending on the final frozen hardening SHA**, which Task 19 records with its
-  evidence. The pre-hardening `a9b0928` results above are historical. H1 run
-  46267500028 was cancelled; the `a9b0928` H2 soak was stopped and is
-  superseded. The local structural gate is **green** after `2695c5e`
-  (`cli.rs` 1,896 production lines plus 133 in `cli/config_io.rs`); the final
-  full gate still belongs to Task 19. This note does not claim a clean soak, the
-  `v2.0.0` tag, the published image, or the tagged release workflow.
+- **Final release evidence is recorded on `c4833dc`.** CI, installer/H7/H8/
+  archive/Docker E2E, the local root-gated HA lane, the benchmark, H1 and the
+  H4 delta are green. **H2 is waived by the release owner on 2026-12-03, not
+  green**: the attempted run's host power-offs produced 38,983 s and 46,912 s
+  gaps and 2 bad rows, so no continuous soak is claimed. The `a9b0928` results
+  above are historical. The `v2.0.0` tag, published image and tagged release
+  workflow are not claimed; explicit user consent is still required.
 
 ## Monitoring
 

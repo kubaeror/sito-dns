@@ -4,15 +4,16 @@
 (`39ba6da`, 2026-11-27)
 **Workspace version:** `2.0.0`; the `v2.0.0` tag and publication are the
 release-manager steps (H10), not a code change.
-**Current pre-fix hardening candidate:**
-`2695c5eaffeef8f08421921655538bfc9735fb09` (`2695c5e`, Tasks 1–17b; the
-final-review fix wave and docs/debt-register commit follow). The pre-hardening
-`a9b0928` tree and the `39ba6da` review are historical. The 2026-11-29 audit
-found two release-blocking consistency bugs (B1/B2) and fix-soon runtime
-defects (B3/B4/S1–S7); all are fixed on the hardening tree. An H4 **delta
-review** of that diff is required on the final frozen SHA and is pending.
-Delivered implementation evidence for R-6/R-14/R-16/R-18/R-20 was added after
-the original review and is labeled where it appears.
+**Final hardening runtime:**
+`c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`); the docs-only commit on
+top of it is the `v2.0.0` tag candidate. The pre-hardening `a9b0928` tree, the
+intermediate `58d6956`/`2695c5e` candidates and the `39ba6da` review are
+historical. The 2026-11-29 audit found two release-blocking consistency bugs
+(B1/B2) and fix-soon runtime defects (B3/B4/S1–S7); all are fixed on the
+hardening tree. The H4 **delta review** of that diff is complete on `c4833dc`
+with verdict **PASS WITH RESIDUALS** (R-24/R-25 closed; R-26/R-27/R-28
+accepted/2.1). Delivered implementation evidence for R-6/R-14/R-16/R-18/R-20 was
+added after the original review and is labeled where it appears.
 **Reviewer:** security reviewer (H4), read-only review of the implementation,
 tests and release configuration.
 
@@ -36,8 +37,9 @@ the DNSSEC maintainer, accepted on 2026-11-27 and must be re-reviewed by
 other residual is an accepted availability, exposure, operations,
 release-evidence, test-quality or supply-chain item with an owner or review date
 in the [residual register](phase3-security-review.md#13-residual-risk-register).
-The H4 delta review of the hardening diff is **pending on the final frozen
-SHA**; this document does not pre-claim it.
+The H4 delta review of the hardening diff is **PASS WITH RESIDUALS** on
+`c4833dc`; R-24/R-25 are closed and R-26/R-27/R-28 remain accepted/2.1.
+H2 is **waived by the release owner on 2026-12-03, not green**.
 
 Current contracts:
 
@@ -95,9 +97,9 @@ referenced modules are the implementation of record.
 ## Hardening wave (2026-11-29 audit)
 
 The 2026-11-29 audit re-read the pre-hardening `a9b0928` tree. Plan A fixed the
-findings on the hardening tree (current pre-fix candidate `2695c5e`) without
-changing `/api/v2`, `config.toml`, the stats schema or the HA protocol, except
-the documented `not_published`/divergence truth. The control-level detail is in
+findings on the hardening tree (final runtime `c4833dc`) without changing
+`/api/v2`, `config.toml`, the stats schema or the HA protocol, except the
+documented `not_published`/divergence truth. The control-level detail is in
 [the security review](phase3-security-review.md#hardening-wave-2026-11-29-audit);
 this is the outcome summary:
 
@@ -123,11 +125,13 @@ this is the outcome summary:
   runtime panic paths were replaced; dependency/feature drift and the low-risk
   duplication clusters were removed.
 
-**Still pending.** H1, H2, final CI, installer/migration/archive/Docker E2E, the
-benchmark and the H4 delta review are **pending on the final frozen SHA**; Task
-19 records that SHA and its evidence. The pre-hardening `a9b0928` results are
-historical. The local structural gate is **green** after `2695c5e`
-(`crates/sito/src/cli.rs` 1,896 production lines plus 133 in
+**Final status.** Final CI (run 46508127284), installer/migration/archive/Docker
+E2E, the local root-gated HA lane, the benchmark (run 46508132385), H1 (run
+46508137849) and the H4 delta are green on `c4833dc`. **H2 is waived by the
+release owner on 2026-12-03, not green**: the attempted run had 2894 rows over
+3.002 days but host power-offs caused 38,983 s and 46,912 s gaps plus 2 bad
+rows. The pre-hardening `a9b0928` results are historical. The local structural
+gate is **green** (`crates/sito/src/cli.rs` 1,896 production lines plus 133 in
 `crates/sito/src/cli/config_io.rs`). The DNAME P1 remains a separate accepted
 residual.
 
@@ -196,11 +200,14 @@ historical. The pre-hardening `a9b0928` gate was green: fmt, size, clippy
 `-D warnings`, all-features/default/no-HA suites, `cargo deny check` — **134
 suites, 5,499 passed / 0 failed / 12 ignored**, and CI
 [run 46269898964](https://github.com/kubaeror/sito-dns/actions/runs/46269898964)
-on `5838efc` was SUCCESS. Those results are **historical** after Tasks 1–17.
-The hardening tree's final CI, E2E, benchmark, H1, H2 and H4 delta are pending
-on the final frozen SHA. This review did not rerun the full workspace suite; it
-reran the focused checks below on `39ba6da` and the task-local checks recorded
-in the hardening task reports.
+on `5838efc` was SUCCESS. Those results are **historical** after Tasks 1–18.
+On `c4833dc` the final gate is green: all-features **66 suites, 2722 passed /
+0 failed / 6 ignored**, default **66 suites, 2454 / 0 / 6**, no-HA `sito-api`
+**428 / 0**; CI run 46508127284 is SUCCESS (20 jobs), and the E2E, benchmark
+(run 46508132385), H1 (run 46508137849) and H4 delta are green/PASS WITH
+RESIDUALS. H2 is waived, not green. This review's focused reruns below were made
+on `39ba6da` and the task-local checks recorded in the hardening task reports;
+the final full gate is recorded in [release verification](release-verification.md#200-hardening-wave).
 
 ```bash
 cargo deny check
@@ -227,16 +234,16 @@ suppressions. The historical H1 24-hour fuzz campaign is green at `39ba6da`
 (run 45922217501, 25/25 fuzz jobs, zero crash artifacts); run
 [46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028) on
 `a9b0928` was **cancelled** (25 shards cancelled, 1 setup success, 0 failures),
-not green. The `a9b0928` H2 soak is superseded by the hardening code; the
-2026-11-28 `sito-soak:9d78f47` attempt was interrupted after about 8 minutes and
-is historical only. H1 and H2 are pending on the final frozen hardening SHA.
-The H3 DNAME acceptance, H6 version bump, H7/H8 upgrade E2E, installer and
-archived-installer E2E, local Gate 11 root lane and the thresholded benchmark
-gate (run 45998874503 on `119e98b`, attempt 1) were green on the pre-deferred
-tree and were re-run green on `a9b0928` (installer, H7/H8, archive, root lane;
-benchmark run 46267502096); those re-runs are historical after the hardening
-wave and must be repeated on the final frozen SHA. The benchmark, final CI/E2E
-and the H4 delta are not claimed green here.
+not green. The `a9b0928` H2 soak is superseded; the attempted `c4833dc` soak is
+**waived by the release owner on 2026-12-03, not green** (2894 rows, 3.002-day
+span, 38,983 s and 46,912 s gaps, 2 bad rows). H1 is green on `c4833dc` (run
+46508137849: 25/25 shards, zero crash artifacts). The H3 DNAME acceptance, H6
+version bump, H7/H8 upgrade E2E, installer and archived-installer E2E, local
+Gate 11 root lane and the thresholded benchmark gate were green on the
+pre-deferred tree and were re-run green on `a9b0928`; those re-runs are
+historical. On `c4833dc` the installer/H7/H8/archive/Docker E2E, local root
+lane and benchmark (run 46508132385) are green, and the H4 delta is PASS WITH
+RESIDUALS. H10 and the tag-time E4/E5/image smoke remain pending.
 
 ---
 
@@ -347,17 +354,16 @@ and the H4 delta are not claimed green here.
   release baseline stores 50% because shared runner hosts varied by 20–35%;
   the default is 10%, with one retry). The checker fails closed on an
   environment mismatch. The historical 2.0.0 release comparison passed on
-  `119e98b` (run 45998874503, 34 benchmarks, attempt 1); the pre-hardening
-  `a9b0928` comparison passed (run 46267502096, 34 benchmarks, attempt 1,
-  `all benchmarks are within tolerance`) but is historical after Tasks 1–17.
-  The benchmark is pending on the final frozen SHA.
+  `119e98b` (run 45998874503, 34 benchmarks, attempt 1). The final comparison
+  on `c4833dc` (run 46508132385, 34 benchmarks, 50% tolerance) passed with
+  `all benchmarks are within tolerance`; the `a9b0928` run is historical.
 * The H1 24-hour fuzz campaign (five targets × five shards × 17,280 s) was green
   historically at `39ba6da` (run 45922217501, 25/25 fuzz jobs, zero crash
   artifacts). Run
   [46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028)
   on `a9b0928` was **cancelled** (25 shards cancelled, 1 setup success, 0
-  failures), not green. The `a9b0928` H2 soak is superseded by the hardening
-  code; the 2026-11-28 `sito-soak:9d78f47` attempt was interrupted after about
-  8 minutes and is historical only. H1 and H2 are pending on the final frozen
-  hardening SHA. This review does not claim a completed 24-hour campaign or soak
-  before the transcripts are recorded.
+  failures), not green. On `c4833dc`, H1 is green (run 46508137849: 25/25
+  shards, 17,280 s each, zero crash artifacts). H2 is **waived by the release
+  owner on 2026-12-03, not green**: the attempted run had a 3.002-day span but
+  38,983 s and 46,912 s gaps from host power-offs plus 2 bad rows, so no
+  continuous soak is claimed.

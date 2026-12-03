@@ -8,7 +8,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Security
-- 2.0.0 hardening wave (Tasks 1–17, runtime candidate `2695c5e`): fail closed
+- 2.0.0 hardening wave (Tasks 1–18, final runtime `c4833dc`): fail closed
   when a scoped client's `use_global_upstreams = false` generation map lacks the
   query key (B1); require the HA bundle's raw TOML to equal the live config and
   propagate an unparseable `[ha]` secret scan instead of skipping it (B2); share
@@ -88,38 +88,41 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   already-live apply.
 
 ### Documentation
-- Final 2.0.0 operator documentation truth pass: added
-  [2.0.0 release notes](docs/release-notes-2.0.0.md), indexed BC-11 (stats
-  schema/PII migration) and BC-12 (fresh-install default-deny ACL), refreshed
-  the claim matrix and migration/config/installation truth, and labeled the
-  historical H1 24-hour fuzz run at `39ba6da` (run 45922217501, five shards ×
-  17,280 s, 25/25 jobs). H1 run 46267500028 on `a9b0928` was **cancelled**
-  (25 shards cancelled, 1 setup success, 0 failures), not 24-hour evidence.
-  The 2026-11-28 H2 attempt on runtime image `sito-soak:9d78f47` (container
-  `sito-soak-9d78f47`) started `2026-11-28T21:35:50Z` and was **interrupted by
-  a host shutdown after about 8 minutes** (`FinishedAt=2026-11-28T21:43:25Z`).
-  The container restarted at `2026-11-29T11:24:21Z`, but the evidence has a gap
-  from `2026-11-28T22:43:18+01:00` to `2026-11-29T12:24:22+01:00`, so this is
-  not a continuous soak; the CSV is that interrupted attempt and is historical
-  only. The `a9b0928` H2 soak was stopped and is superseded by the hardening
-  code; no clean soak is claimed. The final H1/H2 runs are **pending on the
-  final frozen hardening SHA**. The `v2.0.0` tag/publication (H10) has not run;
-  this changelog does not claim either.
-- Recorded the 2026-11-29 audit/hardening wave in the
+- Final 2.0.0 operator documentation truth pass on the final runtime
+  `c4833dc`: updated the [release notes](docs/release-notes-2.0.0.md), claim
+  matrix, release verification, security audit/review, SECURITY, migration
+  guide and debt register. Final local gate: all-features **66 suites, 2722
+  passed / 0 failed / 6 ignored**, default **66 suites, 2454 / 0 / 6**, no-HA
+  `sito-api` **428 / 0**, with fmt/size/clippy/deny/docs green. Final CI run
+  46508127284 is SUCCESS (20 jobs), benchmark run 46508132385 is SUCCESS, and
+  installer, 1.9.5→2.0 migration, archived-installer, Docker-upgrade and local
+  root-HA E2E all passed. H1 run 46508137849 is green on `c4833dc` (1
+  matrix-prepare + 25/25 fuzz shards, 17,280 s each, zero crash artifacts); H1
+  run 46267500028 on `a9b0928` was **cancelled** and is historical. The H4 delta
+  review is **PASS WITH RESIDUALS**: R-24 fixed in `55194f8`, R-25 fixed in
+  `a6ce6fe`, R-26/R-27/R-28 accepted/2.1.
+- **H2 is waived, not green.** The final attempted soak on `c4833dc` collected
+  2894 rows over a 3.002-day span, but host `srv-1` powered off at
+  `2026-11-30T21:41Z` and `2026-12-02T23:41Z`, producing gaps of 38,983 s and
+  46,912 s and 2 bad rows. The release owner explicitly waived H2 on
+  2026-12-03; evidence is archived at
+  `/home/ubuntu/sito-soak/evidence-c4833dc-invalid-host-poweroff/`. No
+  continuous soak is claimed, and the `a9b0928`/`9d78f47` attempts remain
+  historical only. The `v2.0.0` tag/publication (H10) has not run and still
+  requires explicit user consent.
+- Recorded the 2026-11-29 audit/hardening wave and the final evidence in the
   [2.0.0 release notes](docs/release-notes-2.0.0.md), claim matrix, release
-  verification, security audit and review, plus the new
+  verification, security audit and review, plus the
   [2.1 architecture debt register](docs/2.1-architecture-debt.md). The
-  pre-hardening `a9b0928` evidence is historical; **final CI, E2E, benchmark,
-  H1, H2 and the H4 delta review are pending on the final frozen hardening
-  SHA** (Task 19 records that SHA and its evidence). The local structural gate
-  is green after `2695c5e`: `crates/sito/src/cli.rs` is 1,896 production lines
-  and the CLI config/stats I/O helpers moved to
+  pre-hardening `a9b0928` and intermediate `58d6956`/`2695c5e` evidence is
+  historical. The structural gate is green: `crates/sito/src/cli.rs` is 1,896
+  production lines and the CLI config/stats I/O helpers moved to
   `crates/sito/src/cli/config_io.rs` (133 production lines), both under the
-  2,000-line budget. The final-review fix wave also preserves the existing
-  owner on private-file replacement, treats a post-rename parent fsync as a
-  logged durability warning, marks `config_divergence` when an oversized
-  rollback fails, and documents `ha_publish.status = "not_published"` (omitted
-  when no active HA coordinator exists).
+  2,000-line budget. The final-review wave also preserves the existing owner on
+  private-file replacement, treats a post-rename parent fsync as a logged
+  durability warning, marks `config_divergence` when an oversized rollback
+  fails, and documents `ha_publish.status = "not_published"` (omitted when no
+  active HA coordinator exists).
 
 ---
 

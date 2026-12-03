@@ -15,18 +15,20 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 `sito` is designed as a modern, rock-solid alternative to AdGuard Home and Pi-hole. Engineered in Rust (edition 2024), it combines sub-millisecond p99 latency, comprehensive ad/tracker/malware blocking (using AdGuard/ABP rule syntax), multi-protocol encryption (DoT, DoH H2, DoQ, DoH3), and automated master/slave high availability.
 
 > **Development status:** the `main` line is the **2.0.0 hardening tree**. The
-> current pre-fix runtime candidate is `2695c5e` (Tasks 1–17b; the CLI
-> config/stats I/O helpers live in `cli/config_io.rs`); the workspace version is
-> `2.0.0`. The latest stable release remains **1.9.5**; the quickstart below
-> intentionally pins the published stable installer and container image. The
-> `v2.0.0` tag/publication (H10) is pending, the tagged release workflow has not
-> run, and `latest` has not moved. The pre-hardening `a9b0928` tree and its
-> evidence are **historical**. H1 run 46267500028 was **cancelled**, and the H2
-> soak on `a9b0928` was stopped and is superseded by the hardening code. The
-> final CI/local gate, installer and H7/H8/upgrade E2E, local root-gated HA,
-> thresholded benchmark, H1, H2 and the H4 delta review are **pending** on the
-> final frozen hardening SHA, which Task 19 records with its evidence. The H4
-> review at `a9b0928` is historical and does **not** cover the hardening diff.
+> final runtime is `c4833dc` (Tasks 1–18); the docs-only commit on top is the
+> `v2.0.0` tag candidate. The workspace version is `2.0.0`. The latest stable
+> release remains **1.9.5**; the quickstart below intentionally pins the
+> published stable installer and container image. The `v2.0.0` tag/publication
+> (H10) is pending and needs explicit user consent; the tagged release workflow
+> has not run, and `latest` has not moved. The pre-hardening `a9b0928` tree, the
+> intermediate `58d6956`/`2695c5e` candidates and their evidence are
+> **historical**. Final CI (run 46508127284), installer and H7/H8/upgrade E2E,
+> local root-gated HA, the thresholded benchmark (run 46508132385), H1 (run
+> 46508137849) and the H4 delta (**PASS WITH RESIDUALS**) are green on
+> `c4833dc`. H2 is **waived by the release owner on 2026-12-03, not green**:
+> the attempted run had host power-off gaps of 38,983 s and 46,912 s, so no
+> continuous soak is claimed. The H4 review at `a9b0928` is historical and does
+> **not** cover the hardening diff.
 > The 2.0 administrative API is `/api/v2` only; `/api/v1` was
 > removed. SQLite schema/PII migration (`sito db migrate`), installer/container
 > `config.toml` auto-migration, weighted upstream balancing (global,

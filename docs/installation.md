@@ -3,16 +3,16 @@
 This guide covers deploying **sito** on Linux hosts using the automated one-line installer, manual systemd service configuration, Docker, or Docker Compose.
 
 > **Development status:** the current line is the **2.0.0 hardening tree**; the
-> current pre-fix runtime candidate is `2695c5e` (Tasks 1–17b; the final-review
-> fix wave and docs/debt-register commit sit on top; the workspace version is
-> `2.0.0`). The published stable release remains **1.9.5**, and the pinned
-> examples below intentionally target it. The `v2.0.0` tag and publication
-> (H10) are pending; prerelease/2.0 builds are not stable artifacts. The
-> 2026-11-29 audit's release blockers and fix-soon defects are fixed on the
-> hardening tree; **final CI, installer/upgrade/archive/Docker E2E, the local
-> root-gated HA lane, benchmark, H1, H2 and the H4 delta review are pending on
-> the final frozen SHA**, which Task 19 records with its evidence. The
-> pre-hardening `a9b0928` evidence is historical.
+> final runtime is `c4833dc` (Tasks 1–18; the docs-only commit on top is the
+> tag candidate; the workspace version is `2.0.0`). The published stable
+> release remains **1.9.5**, and the pinned examples below intentionally target
+> it. The `v2.0.0` tag and publication (H10) are pending and need explicit user
+> consent; prerelease/2.0 builds are not stable artifacts. The 2026-11-29
+> audit's release blockers and fix-soon defects are fixed. Final CI, installer/
+> upgrade/archive/Docker E2E, the local root-gated HA lane, benchmark, H1 and
+> the H4 delta (PASS WITH RESIDUALS) are green on `c4833dc`; **H2 is waived by
+> the release owner on 2026-12-03, not green**, so no continuous soak is
+> claimed. The pre-hardening `a9b0928` evidence is historical.
 > The claim matrix labels historical evidence separately. The only deferred
 > scope is maintained external parental/service data, per the
 > [2.0 claim matrix](2.0-claim-matrix.md); structural debt is in the

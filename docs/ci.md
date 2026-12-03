@@ -323,10 +323,11 @@ on every code change. See `crates/sito-stats/tests/prometheus_exposition.rs`.
 Before Phase 3 the scheduled `fuzz.yml` matrix was invalid and scheduled runs
 did not execute. The workflow now builds a target × shard matrix in a
 `prepare` job; the nightly smoke uses one shard, and the 24-hour checklist uses
-`shards=5` with `fuzz_seconds=17280`. The historical H1 24-hour campaign
-completed green on `39ba6da` (run 45922217501, 25/25 fuzz jobs); it must be
-re-run on the current tree, and it remains a final-tag checklist item, not a PR
-gate.
+`shards=5` with `fuzz_seconds=17280`. The final H1 campaign on `c4833dc`
+([run 46508137849](https://github.com/kubaeror/sito-dns/actions/runs/46508137849))
+completed green: 1 matrix-prepare + 25/25 fuzz shards, 17,280 s each, zero
+crash artifacts. The historical `39ba6da` run is background only. H1 remains a
+final-tag checklist item, not a PR gate.
 
 ### PR vs nightly/release split
 
