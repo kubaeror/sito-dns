@@ -8,10 +8,15 @@ description = "DNS rewrite rules, wildcard mapping, and auto-PTR generation for 
 
 [dependencies]
 serde = { workspace = true }
-toml = { workspace = true }
 tracing = { workspace = true }
 sito-core.workspace = true
 hickory-proto.workspace = true
+
+[dev-dependencies]
+# Rewrite-table tests parse TOML fixtures; the real config loader lives in
+# `sito`, so the runtime binary never links a second TOML parser through this
+# crate.
+toml = { workspace = true }
 
 [lints]
 workspace = true

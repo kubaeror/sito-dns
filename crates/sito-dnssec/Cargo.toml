@@ -23,5 +23,10 @@ toml.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 
+[features]
+# Exposes the deterministic signer/RRset helpers in `test_util`. Only test
+# crates enable this; release builds never do (see check-release-features.sh).
+test-util = []
+
 [lints]
 workspace = true

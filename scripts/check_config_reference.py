@@ -116,8 +116,21 @@ NESTED_BY_SECTION: dict[int, list[tuple[str, str, str]]] = {
             "BlockedServiceConfig",
             "crates/sito-clients/src/config.rs",
         ),
+        (
+            "acl.",
+            "ClientAclConfig",
+            "crates/sito-clients/src/config.rs",
+        ),
     ],
     10: [("entries.", "RewriteEntryConfig", "crates/sito-rewrites/src/config.rs")],
+    13: [
+        ("promotion.", "PromotionConfig", "crates/sito-ha-types/src/config.rs"),
+        (
+            "promotion.witness.",
+            "WitnessClientConfig",
+            "crates/sito-ha-types/src/config.rs",
+        ),
+    ],
     15: [("categories.", "ListSourceConfig", "crates/sito-clients/src/runtime_lists.rs")],
 }
 
@@ -125,6 +138,7 @@ NESTED_BY_SECTION: dict[int, list[tuple[str, str, str]]] = {
 # their own in that sub-table.
 NESTED_SKIP = {
     (9, "ClientGroupConfig"): {"blocked_services"},
+    (13, "PromotionConfig"): {"witness"},
     (15, "ListCategoriesConfig"): {"categories"},
 }
 
@@ -139,7 +153,7 @@ SKIP_REVERSE_BY_SECTION = {
     # Nested/array-of-table structs documented inline in a single row.
     6: {"sni_certs"},
     7: {"per_domain"},
-    9: {"entries", "groups"},
+    9: {"entries", "groups", "acl"},
     10: {"entries"},
     15: {"categories"},
 }
@@ -176,7 +190,7 @@ MAP_ONLY_DOC_KEYS: dict[int, dict[str, str]] = {
     10: {
         "entries.id": (
             "Stable rewrite identifier: the admin rewrite API preserves it and "
-            "returns it from /api/v1/rewrites; the DNS rewrite loader ignores it."
+            "returns it from /api/v2/rewrites; the DNS rewrite loader ignores it."
         ),
     },
 }

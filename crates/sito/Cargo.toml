@@ -15,6 +15,7 @@ clap.workspace = true
 dashmap.workspace = true
 rustls.workspace = true
 hickory-proto.workspace = true
+libc.workspace = true
 notify.workspace = true
 rand.workspace = true
 serde_json.workspace = true
@@ -39,12 +40,22 @@ tracing-subscriber.workspace = true
 mimalloc = { workspace = true, optional = true }
 
 [dev-dependencies]
+sito-api = { workspace = true, features = ["test-support"] }
+age.workspace = true
 async-trait.workspace = true
+# Real DoH ACL/XFF regression test.
+reqwest = { workspace = true, features = ["http2"] }
+# Enable the DNSSEC signer helpers for `cargo test -p sito`; release builds
+# never compile the `test-util` feature.
+sito-dnssec = { workspace = true, features = ["test-util"] }
 # Enable the cache's test-only accessors for `cargo test -p sito` without
 # exposing them in a normal build.
 sito-cache = { workspace = true, features = ["test-hooks"] }
 sito-test-support.workspace = true
+futures-util.workspace = true
 rcgen.workspace = true
+tokio-tungstenite.workspace = true
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 time.workspace = true
 
 [features]

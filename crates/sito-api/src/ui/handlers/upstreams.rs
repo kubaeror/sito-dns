@@ -8,12 +8,14 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub async fn upstreams_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let upstreams = get_upstreams_list(&ctx).await;
+    let per_domain = per_domain_view_items(&ctx.config.load());
 
     HtmlTemplate(UpstreamsTemplate {
         csrf_token: &csrf,
@@ -22,14 +24,154 @@ pub async fn upstreams_page(State(ctx): State<ServerContext>, headers: HeaderMap
         user_role: &user.role.to_string(),
         active_tab: "upstreams",
         version: env!("CARGO_PKG_VERSION"),
+        ha_replica,
+        ha_master_url,
+        max_upstream_weight: sito_core::config::MAX_UPSTREAM_WEIGHT,
         upstreams,
+        per_domain,
     })
     .into_response()
+}
+
+/// Renders the configured per-domain rules with effective (default-expanded)
+/// weights so an unweighted rule still shows what the resolver will use.
+fn per_domain_view_items(cfg: &Config) -> Vec<PerDomainUpstreamViewItem> {
+    cfg.upstream
+        .per_domain
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| PerDomainUpstreamViewItem {
+            index,
+            domains: rule.domains.join(", "),
+            servers: rule.servers.join(", "),
+            weights: rule
+                .effective_weights()
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        })
+        .collect()
+}
+
+/// Splits a comma-separated form field, dropping empty entries.
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Parses the optional comma-separated weight field.
+///
+/// An empty field means "use the default weight for every server". Values are
+/// bounded by [`validate_submitted_weight`]; alignment with the server list is
+/// enforced by the shared core validator so both UI and API report the same
+/// field-addressed error.
+fn parse_weight_list(value: &str) -> Result<Vec<u32>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Split positionally and reject empty entries: filtering them out would
+    // silently shift later weights onto the wrong servers.
+    let entries: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    let mut weights = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_empty() {
+            return Err(format!(
+                "Weight #{} is empty; provide one weight per server or leave the field blank",
+                index + 1
+            ));
+        }
+        let weight = entry.parse::<u32>().map_err(|_| {
+            format!(
+                "Weight #{} ('{}') is not a whole number between 1 and {}",
+                index + 1,
+                entry,
+                sito_core::config::MAX_UPSTREAM_WEIGHT
+            )
+        })?;
+        validate_submitted_weight(weight)?;
+        weights.push(weight);
+    }
+    Ok(weights)
+}
+
+/// Compares the weights echoed by an edit/delete form with the rule's effective
+/// weights, detecting a weight-only concurrent edit.
+fn form_weights_match(
+    original_weights: &str,
+    existing: &sito_core::config::PerDomainUpstream,
+) -> bool {
+    parse_weight_list(original_weights).is_ok_and(|weights| weights == existing.effective_weights())
+}
+
+/// Drops an all-default list so the persisted document stays minimal, matching
+/// the global weight editor and the serializer's `skip_serializing_if`.
+fn normalize_weights(weights: &mut Vec<u32>) {
+    if !weights.is_empty()
+        && weights
+            .iter()
+            .all(|weight| *weight == sito_core::config::DEFAULT_UPSTREAM_WEIGHT)
+    {
+        weights.clear();
+    }
+}
+
+fn parse_per_domain_rule(
+    domains: &str,
+    servers: &str,
+    weights: &str,
+) -> Result<sito_core::config::PerDomainUpstream, String> {
+    let domains = split_list(domains);
+    if domains.is_empty() {
+        return Err("At least one domain suffix is required".to_string());
+    }
+    let servers = split_list(servers);
+    if servers.is_empty() {
+        return Err("At least one upstream server is required".to_string());
+    }
+    let mut weights = parse_weight_list(weights)?;
+    normalize_weights(&mut weights);
+    Ok(sito_core::config::PerDomainUpstream {
+        domains,
+        servers,
+        weights,
+    })
+}
+
+const fn default_upstream_weight() -> u32 {
+    sito_core::config::DEFAULT_UPSTREAM_WEIGHT
+}
+
+/// Validates a submitted weight against the same bounds as the config schema.
+///
+/// Returns the operator-facing message on failure; callers map it to a 400.
+fn validate_submitted_weight(weight: u32) -> Result<(), String> {
+    if weight == 0 {
+        return Err(
+            "Weight must be between 1 and 100; 0 would silently disable the upstream. Remove the server instead."
+                .to_string(),
+        );
+    }
+    if weight > sito_core::config::MAX_UPSTREAM_WEIGHT {
+        return Err(format!(
+            "Weight must be between 1 and {}",
+            sito_core::config::MAX_UPSTREAM_WEIGHT
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
 pub struct AddUpstreamForm {
     pub address: String,
+    /// Optional so older forms keep working; the default is weight 1.
+    #[serde(default = "default_upstream_weight")]
+    pub weight: u32,
 }
 
 pub async fn upstreams_add_handler(
@@ -38,16 +180,16 @@ pub async fn upstreams_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddUpstreamForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let clean = form.address.trim().to_string();
     if clean.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "Upstream address is required");
+    }
+    if let Err(message) = validate_submitted_weight(form.weight) {
+        return error_response(StatusCode::BAD_REQUEST, &message);
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -55,18 +197,281 @@ pub async fn upstreams_add_handler(
     if new_cfg.upstream.servers.contains(&clean) {
         return error_response(StatusCode::CONFLICT, "Upstream is already configured");
     }
+    let previous_len = new_cfg.upstream.servers.len();
+    // Keep the on-disk document weight-less until the operator sets a
+    // non-default weight for at least one server.
+    if !new_cfg.upstream.weights.is_empty() {
+        if new_cfg.upstream.weights.len() != previous_len {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Stored upstream weights are not aligned with the server list",
+            );
+        }
+        new_cfg.upstream.weights.push(form.weight);
+    } else if form.weight != sito_core::config::DEFAULT_UPSTREAM_WEIGHT {
+        new_cfg.upstream.weights = vec![sito_core::config::DEFAULT_UPSTREAM_WEIGHT; previous_len];
+        new_cfg.upstream.weights.push(form.weight);
+    }
     new_cfg.upstream.servers.push(clean);
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, FilterApply::Deferred, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply upstream configuration: {e:?}");
-        return error_response(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            &format!("Failed to apply upstream configuration: {}", e.detail),
-        );
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply upstream configuration",
+            "Failed to apply upstream configuration",
+            "/upstreams",
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct UpdateUpstreamWeightForm {
+    /// Index into `upstream.servers`. Index-addressed so duplicate server
+    /// strings (validated as separate entries) can be edited independently.
+    pub index: usize,
+    /// Echoed by the form to detect a stale page after a concurrent edit.
+    pub address: String,
+    pub weight: u32,
+}
+
+/// Updates one upstream's load-balancing weight through the normal
+/// validate/apply/persist pipeline.
+pub async fn upstreams_weight_handler(
+    State(ctx): State<ServerContext>,
+    Extension(hooks): Extension<ApplyHooks>,
+    headers: HeaderMap,
+    Form(form): Form<UpdateUpstreamWeightForm>,
+) -> Response {
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
-    Redirect::to("/upstreams").into_response()
+    let address = form.address.trim();
+    if address.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "Upstream address is required");
+    }
+    if let Err(message) = validate_submitted_weight(form.weight) {
+        return error_response(StatusCode::BAD_REQUEST, &message);
+    }
+
+    let _apply_guard = ctx.lock_config_apply().await;
+    let mut new_cfg = (**ctx.config.load()).clone();
+    let Some(server) = new_cfg.upstream.servers.get(form.index) else {
+        return error_response(StatusCode::NOT_FOUND, "Upstream is not configured");
+    };
+    if server != address {
+        return error_response(
+            StatusCode::CONFLICT,
+            "Upstream list changed since this form was loaded; reload and retry",
+        );
+    }
+    let index = form.index;
+
+    if new_cfg.upstream.weights.is_empty() {
+        if form.weight == sito_core::config::DEFAULT_UPSTREAM_WEIGHT {
+            // Already at the implicit default: do not rewrite the document.
+            return Redirect::to("/upstreams").into_response();
+        }
+        new_cfg.upstream.weights =
+            vec![sito_core::config::DEFAULT_UPSTREAM_WEIGHT; new_cfg.upstream.servers.len()];
+        new_cfg.upstream.weights[index] = form.weight;
+    } else {
+        if new_cfg.upstream.weights.len() != new_cfg.upstream.servers.len() {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Stored upstream weights are not aligned with the server list",
+            );
+        }
+        new_cfg.upstream.weights[index] = form.weight;
+        // Drop an all-default list so it stays omitted from the document.
+        if new_cfg
+            .upstream
+            .weights
+            .iter()
+            .all(|weight| *weight == sito_core::config::DEFAULT_UPSTREAM_WEIGHT)
+        {
+            new_cfg.upstream.weights.clear();
+        }
+    }
+
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply upstream weight",
+            "Failed to apply upstream weight",
+            "/upstreams",
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct AddPerDomainUpstreamForm {
+    pub domains: String,
+    pub servers: String,
+    /// Optional comma-separated weights; blank means the default (1).
+    #[serde(default)]
+    pub weights: String,
+}
+
+/// Adds one per-domain routing rule through the shared apply pipeline.
+pub async fn upstreams_per_domain_add_handler(
+    State(ctx): State<ServerContext>,
+    Extension(hooks): Extension<ApplyHooks>,
+    headers: HeaderMap,
+    Form(form): Form<AddPerDomainUpstreamForm>,
+) -> Response {
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
+    }
+
+    let rule = match parse_per_domain_rule(&form.domains, &form.servers, &form.weights) {
+        Ok(rule) => rule,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
+    };
+
+    let _apply_guard = ctx.lock_config_apply().await;
+    let mut new_cfg = (**ctx.config.load()).clone();
+    new_cfg.upstream.per_domain.push(rule);
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply per-domain upstream rule",
+            "Failed to apply per-domain upstream rule",
+            "/upstreams",
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePerDomainUpstreamForm {
+    /// Index into `upstream.per_domain`.
+    pub index: usize,
+    /// Echoed by the form to detect a stale page after a concurrent edit.
+    pub original_domains: String,
+    pub original_servers: String,
+    /// Effective weights echoed by the form; a weight-only edit changes this.
+    /// Defaulted so a page loaded before this field existed is a safe 409
+    /// (an empty value never matches the non-empty effective list) instead of
+    /// an extractor 422.
+    #[serde(default)]
+    pub original_weights: String,
+    pub domains: String,
+    pub servers: String,
+    /// Optional comma-separated weights; blank means the default (1).
+    #[serde(default)]
+    pub weights: String,
+}
+
+/// Replaces one per-domain routing rule.
+pub async fn upstreams_per_domain_update_handler(
+    State(ctx): State<ServerContext>,
+    Extension(hooks): Extension<ApplyHooks>,
+    headers: HeaderMap,
+    Form(form): Form<UpdatePerDomainUpstreamForm>,
+) -> Response {
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
+    }
+
+    let rule = match parse_per_domain_rule(&form.domains, &form.servers, &form.weights) {
+        Ok(rule) => rule,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
+    };
+
+    let _apply_guard = ctx.lock_config_apply().await;
+    let mut new_cfg = (**ctx.config.load()).clone();
+    let Some(existing) = new_cfg.upstream.per_domain.get(form.index) else {
+        return error_response(StatusCode::NOT_FOUND, "Per-domain rule is not configured");
+    };
+    if split_list(&form.original_domains) != existing.domains
+        || split_list(&form.original_servers) != existing.servers
+        || !form_weights_match(&form.original_weights, existing)
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "Per-domain rules changed since this form was loaded; reload and retry",
+        );
+    }
+    new_cfg.upstream.per_domain[form.index] = rule;
+
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply per-domain upstream rule",
+            "Failed to apply per-domain upstream rule",
+            "/upstreams",
+        ),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct DeletePerDomainUpstreamForm {
+    /// Index into `upstream.per_domain`.
+    pub index: usize,
+    /// Echoed by the form to detect a stale page after a concurrent edit.
+    pub original_domains: String,
+    pub original_servers: String,
+    /// Effective weights echoed by the form; a weight-only edit changes this.
+    /// Defaulted so a page loaded before this field existed is a safe 409
+    /// instead of an extractor 422.
+    #[serde(default)]
+    pub original_weights: String,
+}
+
+/// Deletes one per-domain routing rule.
+pub async fn upstreams_per_domain_delete_handler(
+    State(ctx): State<ServerContext>,
+    Extension(hooks): Extension<ApplyHooks>,
+    headers: HeaderMap,
+    Form(form): Form<DeletePerDomainUpstreamForm>,
+) -> Response {
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
+    }
+
+    let _apply_guard = ctx.lock_config_apply().await;
+    let mut new_cfg = (**ctx.config.load()).clone();
+    let Some(existing) = new_cfg.upstream.per_domain.get(form.index) else {
+        return error_response(StatusCode::NOT_FOUND, "Per-domain rule is not configured");
+    };
+    if split_list(&form.original_domains) != existing.domains
+        || split_list(&form.original_servers) != existing.servers
+        || !form_weights_match(&form.original_weights, existing)
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "Per-domain rules changed since this form was loaded; reload and retry",
+        );
+    }
+    new_cfg.upstream.per_domain.remove(form.index);
+
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        FilterApply::Deferred,
+        hooks.as_dyn(),
+        ApplyPageAction::error(
+            "Failed to apply per-domain upstream rule deletion",
+            "Failed to apply per-domain upstream rule deletion",
+            "/upstreams",
+        ),
+    )
+    .await
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,7 @@
 //! Query log endpoints and WebSocket streaming per section 12.1.
 
 use crate::auth::client_ip::{admin_scheme_config, resolve_client_ip};
+use crate::auth::rate_limit::{BoundedKeyRateLimiter, RetryAfterError};
 use crate::auth::{MaybeConnectInfo, RequireOperator, RequireViewer};
 use crate::error::ProblemDetails;
 use crate::models::GenericMessageResponse;
@@ -12,16 +13,18 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use sito_stats::{QueryLogFilter, QueryLogPage};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use sito_stats::{
+    DEFAULT_QUERYLOG_LIMIT as STATS_DEFAULT_QUERYLOG_LIMIT,
+    MAX_QUERYLOG_LIMIT as STATS_MAX_QUERYLOG_LIMIT, QueryLogFilter, QueryLogPage, StatsError,
+};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use utoipa::IntoParams;
 
 /// Hard cap on the number of query-log rows returned by a REST request.
-pub const MAX_QUERYLOG_LIMIT: usize = 1_000;
+pub const MAX_QUERYLOG_LIMIT: usize = STATS_MAX_QUERYLOG_LIMIT;
 /// Default number of rows when no `limit` is supplied.
-pub const DEFAULT_QUERYLOG_LIMIT: usize = 100;
+pub const DEFAULT_QUERYLOG_LIMIT: usize = STATS_DEFAULT_QUERYLOG_LIMIT;
 /// Maximum REST query-log requests per client IP within `REST_RATE_WINDOW`.
 const REST_RATE_LIMIT: u32 = 120;
 const REST_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -40,11 +43,16 @@ pub struct QueryLogQueryParams {
     pub qtype: Option<u16>,
     pub from: Option<i64>,
     pub to: Option<i64>,
-    pub cursor: Option<i64>,
+    /// Opaque, server-keyed v2 cursor from the previous response's
+    /// `next_cursor`.
+    ///
+    /// Tamper-evident: the version, position and filter binding are covered by
+    /// an HMAC-SHA256 tag. Bound to the other filter parameters: reusing it
+    /// with a different filter set returns `400 Bad Request`. Treat it as an
+    /// uninterpreted string; its internal format may change.
+    pub cursor: Option<String>,
+    /// Page size, clamped to `1..=500`. Defaults to `50`.
     pub limit: Option<usize>,
-    /// Defaults to `true` for API compatibility. The live UI refresh passes
-    /// `false` so the 3 s poll does not run a whole-table `COUNT(*)`.
-    pub include_total: Option<bool>,
 }
 
 /// Query parameters for clearing the log.
@@ -57,30 +65,16 @@ pub struct ClearQueryLogParams {
     pub keep_aggregates: bool,
 }
 
-fn rest_rate_limiter() -> &'static Mutex<HashMap<String, (Instant, u32)>> {
-    static LIMITER: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
-    LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
+fn rest_rate_limiter() -> &'static BoundedKeyRateLimiter<String> {
+    static LIMITER: OnceLock<BoundedKeyRateLimiter<String>> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        BoundedKeyRateLimiter::new(REST_RATE_LIMIT, REST_RATE_WINDOW, MAX_REST_RATE_BUCKETS)
+    })
 }
 
 /// Returns true when the client exceeded the REST query-log rate limit.
 fn rest_rate_limited(client_ip: &str) -> bool {
-    let mut buckets = rest_rate_limiter()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
-    buckets.retain(|_, (start, _)| now.duration_since(*start) <= REST_RATE_WINDOW);
-    if buckets.len() >= MAX_REST_RATE_BUCKETS && !buckets.contains_key(client_ip) {
-        // Evict one (typically stale) bucket to keep the table bounded.
-        if let Some(victim) = buckets.keys().next().cloned() {
-            buckets.remove(&victim);
-        }
-    }
-    let entry = buckets.entry(client_ip.to_string()).or_insert((now, 0));
-    if now.duration_since(entry.0) > REST_RATE_WINDOW {
-        *entry = (now, 0);
-    }
-    entry.1 = entry.1.saturating_add(1);
-    entry.1 > REST_RATE_LIMIT
+    rest_rate_limiter().check(client_ip.to_string())
 }
 
 /// Error type for the query-log REST handler.
@@ -91,28 +85,30 @@ fn rest_rate_limited(client_ip: &str) -> bool {
 #[derive(Debug)]
 pub enum QueryLogHandlerError {
     Problem(ProblemDetails),
-    RateLimited(ProblemDetails),
+    RateLimited(RetryAfterError),
 }
 
 impl IntoResponse for QueryLogHandlerError {
     fn into_response(self) -> Response {
         match self {
             Self::Problem(problem) => problem.into_response(),
-            Self::RateLimited(problem) => problem.into_response_with_retry_after(),
+            Self::RateLimited(problem) => problem.into_response(),
         }
     }
 }
 
 #[utoipa::path(
     get,
-    path = "/api/v1/querylog",
+    path = "/api/v2/querylog",
     params(QueryLogQueryParams),
     responses(
         (status = 200, description = "Query logs retrieved with cursor pagination", body = QueryLogPage),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 400, description = "Invalid or filter-mismatched cursor", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
         (status = 429, description = "Rate limited", body = ProblemDetails,
-            headers(("Retry-After", description = "Seconds to wait before retrying")))
+            headers(("Retry-After", description = "Seconds to wait before retrying"))),
+        (status = 500, description = "Query log could not be read", body = ProblemDetails)
     ),
     tag = "QueryLog",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -129,9 +125,9 @@ pub async fn get_querylog(
     drop(config);
     let client_ip = resolve_client_ip(peer_addr, &headers, &trusted_proxies);
     if rest_rate_limited(&client_ip) {
-        return Err(QueryLogHandlerError::RateLimited(
+        return Err(QueryLogHandlerError::RateLimited(RetryAfterError::new(
             ProblemDetails::too_many_requests("Too many query-log requests. Please slow down."),
-        ));
+        )));
     }
 
     let limit = params
@@ -147,23 +143,32 @@ pub async fn get_querylog(
         to: params.to,
         cursor: params.cursor,
         limit: Some(limit),
-        include_total: params.include_total,
     };
 
-    let page = ctx.stats_db.query_logs(&filter).await.map_err(|e| {
-        QueryLogHandlerError::Problem(ProblemDetails::internal_error(e.to_string()))
-    })?;
+    let page = ctx
+        .stats_db
+        .query_logs(&filter)
+        .await
+        .map_err(|e| match e {
+            StatsError::InvalidCursor(message) => {
+                QueryLogHandlerError::Problem(ProblemDetails::bad_request(message))
+            }
+            other => {
+                QueryLogHandlerError::Problem(ProblemDetails::internal_error(other.to_string()))
+            }
+        })?;
     Ok(Json(page))
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/querylog",
+    path = "/api/v2/querylog",
     params(ClearQueryLogParams),
     responses(
         (status = 200, description = "Query log cleared successfully", body = GenericMessageResponse),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Query log could not be cleared", body = ProblemDetails)
     ),
     tag = "QueryLog",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -194,15 +199,16 @@ pub async fn delete_querylog(
     .into_response())
 }
 
-/// POST alias for `DELETE /api/v1/querylog` (older UI clients).
+/// POST alias for `DELETE /api/v2/querylog` (older UI clients).
 #[utoipa::path(
     post,
-    path = "/api/v1/querylog/clear",
+    path = "/api/v2/querylog/clear",
     params(ClearQueryLogParams),
     responses(
         (status = 200, description = "Query log cleared successfully", body = GenericMessageResponse),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Query log could not be cleared", body = ProblemDetails)
     ),
     tag = "QueryLog",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -224,11 +230,11 @@ pub async fn clear_querylog(
 /// and may omit it. The legacy `?token=` query parameter is not accepted.
 #[utoipa::path(
     get,
-    path = "/api/v1/querylog/stream",
+    path = "/api/v2/querylog/stream",
     responses(
         (status = 101, description = "WebSocket upgrade accepted; query log entries stream as JSON text frames"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden (including cross-origin/Origin: null)")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden (including cross-origin/Origin: null)", body = ProblemDetails)
     ),
     tag = "QueryLog",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -337,6 +343,7 @@ mod tests {
             username: "viewer".to_string(),
             role: Role::Viewer,
             token_id: None,
+            owner: None,
         });
         let peer = std::net::SocketAddr::from(([198, 51, 100, 250], 12_345));
         let Err(error) = get_querylog(
@@ -363,5 +370,253 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_querylog_page_shape_and_cursor_contract() {
+        use crate::auth::token::Role;
+        use crate::auth::{AuthUser, MaybeConnectInfo, RequireViewer};
+
+        let temp_dir = crate::test_support::temp_dir("sito_querylog_page");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let entries: Vec<_> = (0..3)
+            .map(|i| {
+                sito_stats::QueryLogEntry::new(
+                    now + i,
+                    "192.0.2.60",
+                    None,
+                    format!("page-{i}.example"),
+                    1,
+                    Some(0),
+                    "allowed",
+                    "udp",
+                )
+            })
+            .collect();
+        ctx.stats_db.insert_batch(&entries).await.unwrap();
+
+        let viewer = || {
+            RequireViewer(AuthUser {
+                username: "viewer".to_string(),
+                role: Role::Viewer,
+                token_id: None,
+                owner: None,
+            })
+        };
+        let peer = std::net::SocketAddr::from(([198, 51, 100, 251], 12_345));
+
+        let first = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("first page");
+        assert_eq!(first.0.items.len(), 2);
+        let cursor = first.0.next_cursor.clone().expect("another page exists");
+        assert_eq!(
+            first.0.items[0].qname, "page-2.example",
+            "the API must return newest rows first"
+        );
+
+        let json = serde_json::to_value(&first.0).unwrap();
+        assert!(json.get("items").is_some(), "response must expose items");
+        assert!(json.get("next_cursor").is_some());
+        assert!(
+            json.get("entries").is_none() && json.get("total_count").is_none(),
+            "the old entries/total_count shape must be gone: {json}"
+        );
+
+        let second = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(2),
+                cursor: Some(cursor.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("second page");
+        assert_eq!(second.0.items.len(), 1);
+        assert!(
+            second.0.next_cursor.is_none(),
+            "the last page must report a null cursor"
+        );
+
+        // The cursor is filter-bound; replaying it under another filter is a
+        // clear 400 rather than a silently wrong page.
+        let Err(error) = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(2),
+                cursor: Some(cursor),
+                status: Some("blocked".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("a filter-mismatched cursor must be rejected");
+        };
+        let response = error.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("filter set"),
+            "the 400 should explain the cursor/filter mismatch: {body}"
+        );
+
+        // A syntactically invalid cursor is also a 400.
+        let Err(error) = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                cursor: Some("not a cursor!!".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("a malformed cursor must be rejected");
+        };
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    /// R-20: the API reports a tampered cursor and the retired unkeyed v1
+    /// format as `400 Problem Details`, never as an accepted position.
+    #[tokio::test]
+    async fn test_querylog_rejects_tampered_and_legacy_cursor() {
+        use crate::auth::token::Role;
+        use crate::auth::{AuthUser, MaybeConnectInfo, RequireViewer};
+        use base64::Engine as _;
+        use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+
+        let temp_dir = crate::test_support::temp_dir("sito_querylog_tamper");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let entries: Vec<_> = (0..2)
+            .map(|i| {
+                sito_stats::QueryLogEntry::new(
+                    now + i,
+                    "192.0.2.61",
+                    None,
+                    format!("tamper-{i}.example"),
+                    1,
+                    Some(0),
+                    "allowed",
+                    "udp",
+                )
+            })
+            .collect();
+        ctx.stats_db.insert_batch(&entries).await.unwrap();
+
+        let viewer = || {
+            RequireViewer(AuthUser {
+                username: "viewer".to_string(),
+                role: Role::Viewer,
+                token_id: None,
+                owner: None,
+            })
+        };
+        let peer = std::net::SocketAddr::from(([198, 51, 100, 252], 12_345));
+
+        let first = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("first page");
+        let cursor = first.0.next_cursor.expect("another page exists");
+
+        let assert_400 = |error: QueryLogHandlerError, needle: &'static str| async move {
+            let response = error.into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains(needle),
+                "the 400 should mention '{needle}': {body}"
+            );
+        };
+
+        // Flip a MAC-covered position byte without re-signing.
+        let mut raw = BASE64_URL_SAFE_NO_PAD.decode(&cursor).unwrap();
+        raw[1] ^= 0x01;
+        let tampered = BASE64_URL_SAFE_NO_PAD.encode(raw);
+        let Err(error) = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(1),
+                cursor: Some(tampered),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("a tampered cursor must be rejected");
+        };
+        assert_400(error, "signature").await;
+
+        // A well-formed unkeyed v1 cursor must not be accepted either.
+        let mut legacy = [0u8; 25];
+        legacy[0] = 1;
+        let legacy = BASE64_URL_SAFE_NO_PAD.encode(legacy);
+        let Err(error) = get_querylog(
+            viewer(),
+            State(ctx.clone()),
+            MaybeConnectInfo(Some(peer)),
+            HeaderMap::new(),
+            Query(QueryLogQueryParams {
+                limit: Some(1),
+                cursor: Some(legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("a v1 cursor must be rejected");
+        };
+        assert_400(error, "version 1").await;
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_querylog_default_limit_is_fifty() {
+        assert_eq!(DEFAULT_QUERYLOG_LIMIT, 50);
+        assert_eq!(MAX_QUERYLOG_LIMIT, 500);
     }
 }

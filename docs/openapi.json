@@ -2,14 +2,14 @@
   "openapi": "3.1.0",
   "info": {
     "title": "sito DNS Administrative API",
-    "description": "Administrative REST API and OpenAPI 3.1 specification for the sito DNS server. Account, role, API-token management, and self-service TOTP enrollment are available in the web UI (/users and /account); sensitive TOTP changes require a fresh re-authentication ticket from POST /api/v1/auth/reauth. See docs/user-management.md (https://github.com/kubaeror/sito-dns/blob/main/docs/user-management.md).",
+    "description": "Administrative REST API and OpenAPI 3.1 specification for the sito DNS server. Account, role, API-token management, and self-service TOTP enrollment are available in the web UI (/users and /account); sensitive TOTP changes require a fresh re-authentication ticket from POST /api/v2/auth/reauth. See docs/user-management.md (https://github.com/kubaeror/sito-dns/blob/main/docs/user-management.md).",
     "license": {
       "name": "GPL-3.0-only"
     },
-    "version": "2.0.0-rc.2"
+    "version": "2.0.0"
   },
   "paths": {
-    "/api/v1/auth/change-password": {
+    "/api/v2/auth/change-password": {
       "post": {
         "tags": [
           "Auth"
@@ -20,8 +20,8 @@
           {
             "name": "X-Reauth-Token",
             "in": "header",
-            "description": "Session-bound re-authentication ticket; required for an Admin overriding another account",
-            "required": true,
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers when an Admin overrides another account's password; API-token callers are exempt.",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -51,7 +51,7 @@
           "400": {
             "description": "Password policy violation",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -61,7 +61,7 @@
           "401": {
             "description": "Missing/wrong current password or second factor",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -71,7 +71,27 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target user not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to persist the user store",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -89,7 +109,7 @@
         ]
       }
     },
-    "/api/v1/auth/login": {
+    "/api/v2/auth/login": {
       "post": {
         "tags": [
           "Auth"
@@ -130,7 +150,7 @@
           "401": {
             "description": "Invalid credentials",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -140,7 +160,7 @@
           "429": {
             "description": "Locked out or rate limited",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -150,7 +170,7 @@
         }
       }
     },
-    "/api/v1/auth/logout": {
+    "/api/v2/auth/logout": {
       "post": {
         "tags": [
           "Auth"
@@ -171,7 +191,7 @@
         }
       }
     },
-    "/api/v1/auth/reauth": {
+    "/api/v2/auth/reauth": {
       "post": {
         "tags": [
           "Auth"
@@ -202,7 +222,7 @@
           "401": {
             "description": "Invalid password or second factor",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -212,7 +232,7 @@
           "403": {
             "description": "A user session is required",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -222,7 +242,7 @@
           "429": {
             "description": "Locked out or rate limited",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -240,7 +260,7 @@
         ]
       }
     },
-    "/api/v1/auth/tokens": {
+    "/api/v2/auth/tokens": {
       "get": {
         "tags": [
           "Auth"
@@ -264,7 +284,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -274,7 +294,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -301,8 +321,8 @@
           {
             "name": "X-Reauth-Token",
             "in": "header",
-            "description": "Session-bound re-authentication ticket; required to mint an Admin-scoped token from a user session",
-            "required": true,
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers minting an Admin-scoped token; API-token callers are exempt.",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -330,9 +350,9 @@
             }
           },
           "400": {
-            "description": "Invalid scope",
+            "description": "Invalid scope or token expiry policy",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -342,7 +362,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -352,7 +372,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -370,7 +390,7 @@
         ]
       }
     },
-    "/api/v1/auth/tokens/{id}": {
+    "/api/v2/auth/tokens/{id}": {
       "delete": {
         "tags": [
           "Auth"
@@ -378,6 +398,15 @@
         "summary": "Revoke an API token by ID.",
         "operationId": "delete_token",
         "parameters": [
+          {
+            "name": "X-Reauth-Token",
+            "in": "header",
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers; API-token callers are exempt.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "id",
             "in": "path",
@@ -399,9 +428,9 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing/invalid/expired/used re-authentication ticket, or unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -409,9 +438,9 @@
             }
           },
           "403": {
-            "description": "Forbidden",
+            "description": "Re-authentication requires a user session, or forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -421,7 +450,7 @@
           "404": {
             "description": "Token not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -439,20 +468,20 @@
         ]
       }
     },
-    "/api/v1/auth/totp/disable": {
+    "/api/v2/auth/totp/disable": {
       "post": {
         "tags": [
           "Auth"
         ],
         "summary": "Disable TOTP 2FA.",
-        "description": "Requires a fresh re-authentication ticket (`X-Reauth-Token`) from\n`POST /api/v1/auth/reauth`; that call proves the account password and, when\nTOTP is enabled, the current TOTP or backup code. The legacy request-body\ncredentials remain accepted for client compatibility but are superseded by\nthe re-authentication ticket.",
+        "description": "Requires a fresh re-authentication ticket (`X-Reauth-Token`) from\n`POST /api/v2/auth/reauth`; that call proves the account password and, when\nTOTP is enabled, the current TOTP or backup code. The legacy request-body\ncredentials remain accepted for client compatibility but are superseded by\nthe re-authentication ticket.",
         "operationId": "disable_totp",
         "parameters": [
           {
             "name": "X-Reauth-Token",
             "in": "header",
-            "description": "Short-lived re-authentication ticket from POST /api/v1/auth/reauth",
-            "required": true,
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers only; API-token callers are exempt (API tokens cannot manage TOTP and receive 403).",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -479,10 +508,20 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid TOTP verification code",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Missing, invalid, or expired re-authentication ticket",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -492,7 +531,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -502,7 +541,17 @@
           "404": {
             "description": "User account not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to persist the user store",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -520,7 +569,7 @@
         ]
       }
     },
-    "/api/v1/auth/totp/enable": {
+    "/api/v2/auth/totp/enable": {
       "post": {
         "tags": [
           "Auth"
@@ -531,8 +580,8 @@
           {
             "name": "X-Reauth-Token",
             "in": "header",
-            "description": "Short-lived re-authentication ticket from POST /api/v1/auth/reauth",
-            "required": true,
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers only; API-token callers are exempt (API tokens cannot manage TOTP and receive 403).",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -562,7 +611,7 @@
           "400": {
             "description": "Invalid code",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -572,7 +621,7 @@
           "401": {
             "description": "Missing, invalid, or expired re-authentication ticket",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -582,7 +631,27 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User account not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to persist the user store",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -600,7 +669,7 @@
         ]
       }
     },
-    "/api/v1/auth/totp/setup": {
+    "/api/v2/auth/totp/setup": {
       "get": {
         "tags": [
           "Auth"
@@ -611,8 +680,8 @@
           {
             "name": "X-Reauth-Token",
             "in": "header",
-            "description": "Short-lived re-authentication ticket from POST /api/v1/auth/reauth",
-            "required": true,
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers only; API-token callers are exempt (API tokens cannot manage TOTP and receive 403).",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -632,7 +701,7 @@
           "401": {
             "description": "Missing, invalid, or expired re-authentication ticket",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -642,7 +711,17 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to generate TOTP credentials",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -660,7 +739,7 @@
         ]
       }
     },
-    "/api/v1/auth/totp/verify": {
+    "/api/v2/auth/totp/verify": {
       "post": {
         "tags": [
           "Auth"
@@ -691,7 +770,17 @@
           "401": {
             "description": "Invalid or expired code",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Locked out or rate limited",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -701,7 +790,7 @@
         }
       }
     },
-    "/api/v1/auth/users": {
+    "/api/v2/auth/users": {
       "get": {
         "tags": [
           "Auth"
@@ -725,7 +814,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -735,7 +824,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -762,8 +851,8 @@
           {
             "name": "X-Reauth-Token",
             "in": "header",
-            "description": "Session-bound re-authentication ticket; required to create an Admin from a user session",
-            "required": true,
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers creating an Admin user; API-token callers are exempt.",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -793,7 +882,7 @@
           "400": {
             "description": "Invalid username, password or role",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -803,7 +892,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -813,7 +902,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -823,7 +912,17 @@
           "409": {
             "description": "Username already exists",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to persist the user store",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -841,7 +940,7 @@
         ]
       }
     },
-    "/api/v1/auth/users/{username}": {
+    "/api/v2/auth/users/{username}": {
       "put": {
         "tags": [
           "Auth"
@@ -861,8 +960,8 @@
           {
             "name": "X-Reauth-Token",
             "in": "header",
-            "description": "Session-bound re-authentication ticket; required for session callers",
-            "required": true,
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers; API-token callers are exempt.",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -892,7 +991,7 @@
           "400": {
             "description": "Invalid role or last-admin protection",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -902,7 +1001,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -912,7 +1011,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -922,7 +1021,17 @@
           "404": {
             "description": "User not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to persist the user store",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -954,6 +1063,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Reauth-Token",
+            "in": "header",
+            "description": "Session-bound re-authentication ticket from POST /api/v2/auth/reauth. Required for cookie/session callers; API-token callers are exempt.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -970,7 +1088,7 @@
           "400": {
             "description": "Last-admin protection",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -978,9 +1096,9 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing/invalid/expired/used re-authentication ticket, or unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -988,9 +1106,9 @@
             }
           },
           "403": {
-            "description": "Forbidden",
+            "description": "Re-authentication requires a user session, or forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1000,7 +1118,17 @@
           "404": {
             "description": "User not found",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to persist the user store",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1018,7 +1146,7 @@
         ]
       }
     },
-    "/api/v1/cache/flush": {
+    "/api/v2/cache/flush": {
       "post": {
         "tags": [
           "Cache"
@@ -1039,7 +1167,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1049,7 +1177,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1067,7 +1195,7 @@
         ]
       }
     },
-    "/api/v1/cache/invalidate": {
+    "/api/v2/cache/invalidate": {
       "post": {
         "tags": [
           "Cache"
@@ -1098,7 +1226,7 @@
           "400": {
             "description": "Bad request",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1108,7 +1236,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1118,7 +1246,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1136,7 +1264,7 @@
         ]
       }
     },
-    "/api/v1/clients": {
+    "/api/v2/clients": {
       "get": {
         "tags": [
           "Clients"
@@ -1157,10 +1285,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1199,13 +1341,54 @@
             }
           },
           "400": {
-            "description": "Bad Request"
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Client name or shared secret already exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1218,7 +1401,7 @@
         ]
       }
     },
-    "/api/v1/clients/groups": {
+    "/api/v2/clients/groups": {
       "get": {
         "tags": [
           "Clients"
@@ -1239,10 +1422,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1258,7 +1455,23 @@
         "tags": [
           "Clients"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "add_client_group",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1272,6 +1485,17 @@
         "responses": {
           "201": {
             "description": "Client group added",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1280,16 +1504,86 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "409": {
-            "description": "Group already exists",
+            "description": "Group already exists With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1307,7 +1601,7 @@
         ]
       }
     },
-    "/api/v1/clients/groups/{name}": {
+    "/api/v2/clients/groups/{name}": {
       "get": {
         "tags": [
           "Clients"
@@ -1336,13 +1630,34 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1358,6 +1673,7 @@
         "tags": [
           "Clients"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_client_group",
         "parameters": [
           {
@@ -1367,6 +1683,19 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
             }
           }
         ],
@@ -1383,6 +1712,17 @@
         "responses": {
           "200": {
             "description": "Client group updated (partial merge; fields absent keep current values)",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1391,11 +1731,91 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1434,14 +1854,65 @@
               }
             }
           },
+          "400": {
+            "description": "The default group cannot be deleted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Group not found"
+            "description": "Group not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Group is still referenced by clients",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1454,7 +1925,7 @@
         ]
       }
     },
-    "/api/v1/clients/unidentified": {
+    "/api/v2/clients/unidentified": {
       "get": {
         "tags": [
           "Clients"
@@ -1487,10 +1958,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1503,7 +1988,7 @@
         ]
       }
     },
-    "/api/v1/clients/{name}": {
+    "/api/v2/clients/{name}": {
       "get": {
         "tags": [
           "Clients"
@@ -1544,13 +2029,34 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1599,17 +2105,65 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "409": {
-            "description": "Renaming onto an existing client name"
+            "description": "Renaming onto an existing client name",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1649,13 +2203,44 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1668,7 +2253,7 @@
         ]
       }
     },
-    "/api/v1/config": {
+    "/api/v2/config": {
       "get": {
         "tags": [
           "Config"
@@ -1689,7 +2274,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1699,7 +2284,17 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The configuration file could not be read",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1721,7 +2316,23 @@
           "Config"
         ],
         "summary": "Update full configuration atomically after pre-commit validation.",
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_config",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -1735,10 +2346,21 @@
         "responses": {
           "200": {
             "description": "Configuration updated successfully",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GenericMessageResponse"
+                  "$ref": "#/components/schemas/ConfigUpdateResponse"
                 }
               }
             }
@@ -1746,7 +2368,7 @@
           "400": {
             "description": "Invalid configuration",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1756,7 +2378,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1766,7 +2388,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1774,9 +2396,55 @@
             }
           },
           "409": {
-            "description": "Configuration changes restart-only fields; nothing was persisted",
+            "description": "Configuration changes restart-only fields; nothing was persisted With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1794,7 +2462,7 @@
         ]
       }
     },
-    "/api/v1/config/backup": {
+    "/api/v2/config/backup": {
       "get": {
         "tags": [
           "Config"
@@ -1811,7 +2479,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1821,7 +2489,17 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The backup could not be read or archived",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1839,7 +2517,7 @@
         ]
       }
     },
-    "/api/v1/config/reload": {
+    "/api/v2/config/reload": {
       "post": {
         "tags": [
           "Config"
@@ -1848,11 +2526,11 @@
         "operationId": "reload_config",
         "responses": {
           "200": {
-            "description": "Configuration reloaded",
+            "description": "Configuration reloaded and applied, or restart-only fields changed and nothing was applied",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GenericMessageResponse"
+                  "$ref": "#/components/schemas/ConfigUpdateResponse"
                 }
               }
             }
@@ -1860,7 +2538,7 @@
           "400": {
             "description": "Invalid configuration on disk",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1870,7 +2548,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1880,7 +2558,17 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Configuration could not be read, applied, or persisted",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1898,7 +2586,7 @@
         ]
       }
     },
-    "/api/v1/config/restart-required": {
+    "/api/v2/config/restart-required": {
       "get": {
         "tags": [
           "Config"
@@ -1919,7 +2607,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1929,7 +2617,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1947,7 +2635,7 @@
         ]
       }
     },
-    "/api/v1/config/restore": {
+    "/api/v2/config/restore": {
       "post": {
         "tags": [
           "Config"
@@ -1979,7 +2667,7 @@
           "400": {
             "description": "Corrupted or invalid backup",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1989,7 +2677,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -1999,7 +2687,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2017,7 +2705,7 @@
         ]
       }
     },
-    "/api/v1/config/restore/confirm": {
+    "/api/v2/config/restore/confirm": {
       "post": {
         "tags": [
           "Config"
@@ -2048,7 +2736,7 @@
           "400": {
             "description": "Invalid or expired confirmation token",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2058,7 +2746,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2068,7 +2756,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2078,7 +2766,17 @@
           "409": {
             "description": "Restored configuration changes restart-only fields; nothing was persisted",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Restored configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2096,7 +2794,7 @@
         ]
       }
     },
-    "/api/v1/filtering/check": {
+    "/api/v2/filtering/check": {
       "post": {
         "tags": [
           "Filtering"
@@ -2124,13 +2822,34 @@
             }
           },
           "400": {
-            "description": "Bad Request"
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2143,7 +2862,7 @@
         ]
       }
     },
-    "/api/v1/filtering/lists": {
+    "/api/v2/filtering/lists": {
       "get": {
         "tags": [
           "Filtering"
@@ -2164,10 +2883,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2206,13 +2939,54 @@
             }
           },
           "400": {
-            "description": "Bad Request"
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Filter list already exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Filter configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2225,7 +2999,7 @@
         ]
       }
     },
-    "/api/v1/filtering/lists/{id}": {
+    "/api/v2/filtering/lists/{id}": {
       "put": {
         "tags": [
           "Filtering"
@@ -2264,14 +3038,65 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid list name or URL",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "List name already exists, or a client group still references the list",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Filter configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2312,13 +3137,54 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A client group still references the list",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Filter configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2331,7 +3197,7 @@
         ]
       }
     },
-    "/api/v1/filtering/refresh": {
+    "/api/v2/filtering/refresh": {
       "post": {
         "tags": [
           "Filtering"
@@ -2349,10 +3215,34 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Refresh failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2365,7 +3255,7 @@
         ]
       }
     },
-    "/api/v1/filtering/rules": {
+    "/api/v2/filtering/rules": {
       "get": {
         "tags": [
           "Filtering"
@@ -2383,10 +3273,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2424,11 +3328,45 @@
               }
             }
           },
+          "400": {
+            "description": "Configuration exceeds the HA replication bundle limit and was not applied",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Filter configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2441,7 +3379,7 @@
         ]
       }
     },
-    "/api/v1/filtering/status": {
+    "/api/v2/filtering/status": {
       "get": {
         "tags": [
           "Filtering"
@@ -2459,10 +3397,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2475,7 +3427,7 @@
         ]
       }
     },
-    "/api/v1/ha/resync": {
+    "/api/v2/ha/resync": {
       "post": {
         "tags": [
           "HA"
@@ -2496,7 +3448,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2506,7 +3458,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2516,7 +3468,7 @@
           "429": {
             "description": "A resync is already queued",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2526,7 +3478,7 @@
           "503": {
             "description": "HA replication is not active or the resync could not be queued",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2544,7 +3496,7 @@
         ]
       }
     },
-    "/api/v1/ha/slaves": {
+    "/api/v2/ha/slaves": {
       "get": {
         "tags": [
           "HA"
@@ -2568,7 +3520,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2578,7 +3530,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2596,7 +3548,7 @@
         ]
       }
     },
-    "/api/v1/ha/status": {
+    "/api/v2/ha/status": {
       "get": {
         "tags": [
           "HA"
@@ -2617,7 +3569,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2627,7 +3579,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2645,7 +3597,7 @@
         ]
       }
     },
-    "/api/v1/integrations/lists": {
+    "/api/v2/integrations/lists": {
       "get": {
         "tags": [
           "Integrations"
@@ -2666,10 +3618,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2682,7 +3648,7 @@
         ]
       }
     },
-    "/api/v1/integrations/lists/{category}/refresh": {
+    "/api/v2/integrations/lists/{category}/refresh": {
       "post": {
         "tags": [
           "Integrations"
@@ -2711,19 +3677,64 @@
             }
           },
           "400": {
-            "description": "Downloaded content could not be applied"
+            "description": "Downloaded content could not be applied",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Category is not configured in [integrations.lists]"
+            "description": "Category is not configured in [integrations.lists]",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The category state could not be read after refresh",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "502": {
-            "description": "Source could not be fetched"
+            "description": "Source could not be fetched",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2736,7 +3747,7 @@
         ]
       }
     },
-    "/api/v1/querylog": {
+    "/api/v2/querylog": {
       "get": {
         "tags": [
           "QueryLog"
@@ -2816,18 +3827,19 @@
           {
             "name": "cursor",
             "in": "query",
+            "description": "Opaque, server-keyed v2 cursor from the previous response's\n`next_cursor`.\n\nTamper-evident: the version, position and filter binding are covered by\nan HMAC-SHA256 tag. Bound to the other filter parameters: reusing it\nwith a different filter set returns `400 Bad Request`. Treat it as an\nuninterpreted string; its internal format may change.",
             "required": false,
             "schema": {
               "type": [
-                "integer",
+                "string",
                 "null"
-              ],
-              "format": "int64"
+              ]
             }
           },
           {
             "name": "limit",
             "in": "query",
+            "description": "Page size, clamped to `1..=500`. Defaults to `50`.",
             "required": false,
             "schema": {
               "type": [
@@ -2835,18 +3847,6 @@
                 "null"
               ],
               "minimum": 0
-            }
-          },
-          {
-            "name": "include_total",
-            "in": "query",
-            "description": "Defaults to `true` for API compatibility. The live UI refresh passes\n`false` so the 3 s poll does not run a whole-table `COUNT(*)`.",
-            "required": false,
-            "schema": {
-              "type": [
-                "boolean",
-                "null"
-              ]
             }
           }
         ],
@@ -2861,11 +3861,35 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid or filter-mismatched cursor",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "429": {
             "description": "Rate limited",
@@ -2878,7 +3902,17 @@
               }
             },
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Query log could not be read",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -2923,10 +3957,34 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Query log could not be cleared",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2939,12 +3997,12 @@
         ]
       }
     },
-    "/api/v1/querylog/clear": {
+    "/api/v2/querylog/clear": {
       "post": {
         "tags": [
           "QueryLog"
         ],
-        "summary": "POST alias for `DELETE /api/v1/querylog` (older UI clients).",
+        "summary": "POST alias for `DELETE /api/v2/querylog` (older UI clients).",
         "operationId": "clear_querylog",
         "parameters": [
           {
@@ -2969,10 +4027,34 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Query log could not be cleared",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2985,7 +4067,7 @@
         ]
       }
     },
-    "/api/v1/querylog/stream": {
+    "/api/v2/querylog/stream": {
       "get": {
         "tags": [
           "QueryLog"
@@ -2998,10 +4080,24 @@
             "description": "WebSocket upgrade accepted; query log entries stream as JSON text frames"
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden (including cross-origin/Origin: null)"
+            "description": "Forbidden (including cross-origin/Origin: null)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3014,7 +4110,7 @@
         ]
       }
     },
-    "/api/v1/rewrites": {
+    "/api/v2/rewrites": {
       "get": {
         "tags": [
           "Rewrites"
@@ -3035,10 +4131,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3054,7 +4164,23 @@
         "tags": [
           "Rewrites"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "add_rewrite",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -3068,6 +4194,17 @@
         "responses": {
           "201": {
             "description": "DNS rewrite created",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -3077,13 +4214,90 @@
             }
           },
           "400": {
-            "description": "Bad Request"
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Rewrite configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3096,11 +4310,12 @@
         ]
       }
     },
-    "/api/v1/rewrites/{id}": {
+    "/api/v2/rewrites/{id}": {
       "put": {
         "tags": [
           "Rewrites"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "update_rewrite",
         "parameters": [
           {
@@ -3110,6 +4325,19 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
             }
           }
         ],
@@ -3126,6 +4354,17 @@
         "responses": {
           "200": {
             "description": "DNS rewrite updated",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -3135,16 +4374,100 @@
             }
           },
           "400": {
-            "description": "Bad Request"
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Rewrite configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3160,6 +4483,7 @@
         "tags": [
           "Rewrites"
         ],
+        "description": "Supports the optional Idempotency-Key header (per-node replay; see ADR-0012). Deterministic handler 4xx responses are stored and replayed. A handler 5xx/429 is recorded as urn:sito:api:idempotency_unknown and returned unchanged on the first response; a retry with the same key returns 409 urn:sito:api:idempotency_unknown and is never re-executed.",
         "operationId": "delete_rewrite",
         "parameters": [
           {
@@ -3170,11 +4494,35 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional client-generated key for safe retries. Scope is (principal, method, path, key); the request fingerprint is method + path + canonical query + raw body. Same key and same body replays the original response; a different body returns 409. Value: 8-255 characters from [A-Za-z0-9._:-].",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "3f1c0a0e-8f0d-4a4c-9f7f-2f6a1d0b9c11",
+              "maxLength": 255,
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "DNS rewrite deleted",
+            "headers": {
+              "Idempotency-Replayed": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                },
+                "description": "true when this response was replayed from the idempotency store."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -3183,14 +4531,101 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid Idempotency-Key (empty, malformed, repeated or over-long): urn:sito:api:invalid_idempotency_key.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Not Found"
+            "description": "Not Found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency-Key conflict. With Idempotency-Key: reused key/different body (urn:sito:api:idempotency_key_reused), in progress (urn:sito:api:idempotency_in_progress), unknown outcome on retry after the original handler 5xx/429 or an uncommittable completion (urn:sito:api:idempotency_unknown), or an over-cap replay (urn:sito:api:idempotency_replay_unavailable).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds before the same key may be retried. Populated with 1 for urn:sito:api:idempotency_in_progress; other conflicts are terminal for this key."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "A keyed idempotent request body exceeds the 1 MiB buffer; no record is created: urn:sito:api:idempotency_body_too_large.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Rewrite configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The idempotency replay store is unavailable or full; the mutation was not re-executed (urn:sito:api:idempotency_store_unavailable or urn:sito:api:idempotency_store_full).",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "5 seconds for idempotency_store_full"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3203,7 +4638,7 @@
         ]
       }
     },
-    "/api/v1/stats": {
+    "/api/v2/stats": {
       "get": {
         "tags": [
           "Stats"
@@ -3237,7 +4672,7 @@
           "400": {
             "description": "Invalid window",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3245,10 +4680,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "429": {
             "description": "Rate limited",
@@ -3261,7 +4710,17 @@
               }
             },
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Statistics could not be read",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3279,7 +4738,7 @@
         ]
       }
     },
-    "/api/v1/stats/clients": {
+    "/api/v2/stats/clients": {
       "get": {
         "tags": [
           "Stats"
@@ -3324,7 +4783,7 @@
           "400": {
             "description": "Invalid window",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3332,10 +4791,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "429": {
             "description": "Rate limited",
@@ -3348,7 +4821,17 @@
               }
             },
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Statistics could not be read",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3366,7 +4849,7 @@
         ]
       }
     },
-    "/api/v1/stats/upstreams": {
+    "/api/v2/stats/upstreams": {
       "get": {
         "tags": [
           "Stats"
@@ -3411,7 +4894,7 @@
           "400": {
             "description": "Invalid window",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3419,10 +4902,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "429": {
             "description": "Rate limited",
@@ -3435,7 +4932,17 @@
               }
             },
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Statistics could not be read",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3453,7 +4960,7 @@
         ]
       }
     },
-    "/api/v1/status": {
+    "/api/v2/status": {
       "get": {
         "tags": [
           "System"
@@ -3471,10 +4978,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3487,7 +5008,7 @@
         ]
       }
     },
-    "/api/v1/system/update/apply": {
+    "/api/v2/system/update/apply": {
       "post": {
         "tags": [
           "System"
@@ -3525,7 +5046,7 @@
           "400": {
             "description": "Invalid request or running in Docker",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3535,7 +5056,7 @@
           "409": {
             "description": "Another update is running, the version comparison is unknown, or the service is managed by systemd",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3545,7 +5066,7 @@
           "500": {
             "description": "Update process failed",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3563,7 +5084,7 @@
         ]
       }
     },
-    "/api/v1/system/update/check": {
+    "/api/v2/system/update/check": {
       "get": {
         "tags": [
           "System"
@@ -3597,7 +5118,17 @@
           "400": {
             "description": "Invalid repository parameter",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another update is already in progress",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3607,7 +5138,7 @@
           "500": {
             "description": "Failed to query release info",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3625,7 +5156,7 @@
         ]
       }
     },
-    "/api/v1/upstream": {
+    "/api/v2/upstream": {
       "get": {
         "tags": [
           "Upstream"
@@ -3646,7 +5177,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3656,7 +5187,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3703,7 +5234,7 @@
           "400": {
             "description": "Invalid configuration",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3713,7 +5244,7 @@
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3723,7 +5254,17 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Upstream configuration could not be applied or persisted",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3741,16 +5282,16 @@
         ]
       }
     },
-    "/api/v1/upstream/config": {
+    "/api/v2/upstream/config": {
       "get": {
         "tags": [
           "Upstream"
         ],
-        "summary": "Documented GET alias for `/api/v1/upstream`.",
+        "summary": "Documented GET alias for `/api/v2/upstream`.",
         "operationId": "redirect_upstream_config_get",
         "responses": {
           "308": {
-            "description": "Permanent redirect to /api/v1/upstream",
+            "description": "Permanent redirect to /api/v2/upstream",
             "headers": {
               "Location": {
                 "schema": {
@@ -3761,10 +5302,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3780,11 +5335,11 @@
         "tags": [
           "Upstream"
         ],
-        "summary": "Documented PUT alias for `/api/v1/upstream`.",
+        "summary": "Documented PUT alias for `/api/v2/upstream`.",
         "operationId": "redirect_upstream_config_put",
         "responses": {
           "308": {
-            "description": "Permanent redirect to /api/v1/upstream",
+            "description": "Permanent redirect to /api/v2/upstream",
             "headers": {
               "Location": {
                 "schema": {
@@ -3795,10 +5350,24 @@
             }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Unauthorized",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -3811,7 +5380,7 @@
         ]
       }
     },
-    "/api/v1/upstream/test": {
+    "/api/v2/upstream/test": {
       "post": {
         "tags": [
           "Upstream"
@@ -3839,10 +5408,20 @@
               }
             }
           },
+          "400": {
+            "description": "Too many upstream servers in one request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -3852,7 +5431,7 @@
           "403": {
             "description": "Forbidden",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -4150,6 +5729,19 @@
             ],
             "description": "Whether the client is a trusted resolver; only changed when present."
           },
+          "upstream_weights": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Per-client upstream weights keyed by an exact entry from `upstreams`.\nOnly changed when present; an empty map clears explicit weights.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/UpstreamWeight"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "upstreams": {
             "type": [
               "array",
@@ -4279,7 +5871,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Settings that changed but only take effect after a process restart."
+            "description": "Settings that changed but only take effect after a process restart.\nFor `POST /api/v2/config/reload`, a non-empty list means no live\nchanges were applied."
           }
         }
       },
@@ -4291,6 +5883,15 @@
           "scope"
         ],
         "properties": {
+          "expires_in_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional lifetime in days. Omitted/`null` uses\n`auth.token_default_ttl_days`; `0` requests a non-expiring token and is\naccepted only when `auth.token_max_ttl_days = 0`. A positive value must\nnot exceed `auth.token_max_ttl_days` when a maximum is configured.",
+            "minimum": 0
+          },
           "name": {
             "type": "string"
           },
@@ -4693,13 +6294,13 @@
           },
           "status": {
             "type": "string",
-            "description": "`queued`, `connected_no_delivery`, `no_slaves` or `failed`. Neither\n`queued` nor `connected_no_delivery` is delivery proof; delivery is\nconfirmed by the slave ACK."
+            "description": "`queued`, `connected_no_delivery`, `no_slaves`, `failed` or\n`not_published`. Neither `queued` nor `connected_no_delivery` is\ndelivery proof; delivery is confirmed by the slave ACK.\n\n`not_published` is returned by `POST /api/v2/config/reload` when the\ndocument changed restart-only fields: the reload is fail-closed, so no\nlive value is applied and the document is deliberately not published to\nHA slaves until the process restarts. The whole `ha_publish` object is\nomitted when the node has no active HA coordinator, so `not_published`\nnever claims an HA publish that could not happen."
           }
         }
       },
       "HaResyncResponse": {
         "type": "object",
-        "description": "Response for `POST /api/v1/ha/resync`.",
+        "description": "Response for `POST /api/v2/ha/resync`.",
         "required": [
           "status",
           "role",
@@ -4726,6 +6327,46 @@
           },
           "status": {
             "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "HaSlaveAckRecord": {
+        "type": "object",
+        "description": "One bounded per-slave ACK/publish record.",
+        "required": [
+          "version",
+          "term",
+          "applied",
+          "at"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "at": {
+            "type": "string"
+          },
+          "conflict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "term": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "version": {
             "type": "integer",
@@ -4767,7 +6408,7 @@
       },
       "HaSlaveSummary": {
         "type": "object",
-        "description": "Summary of a connected replica slave node for `GET /api/v1/ha/slaves`.",
+        "description": "Summary of a connected replica slave node for `GET /api/v2/ha/slaves`.",
         "required": [
           "instance",
           "remote_addr",
@@ -4777,6 +6418,10 @@
           "connected_at"
         ],
         "properties": {
+          "bundle_hash_known": {
+            "type": "boolean",
+            "description": "True when the peer advertised `have_bundle_hash` in its Hello."
+          },
           "connected_at": {
             "type": "string"
           },
@@ -4807,6 +6452,13 @@
               }
             ]
           },
+          "recent_acks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HaSlaveAckRecord"
+            },
+            "description": "Bounded recent ACK history, newest last."
+          },
           "remote_addr": {
             "type": "string"
           },
@@ -4819,7 +6471,7 @@
       },
       "HaStatusResponse": {
         "type": "object",
-        "description": "HA cluster status response for `GET /api/v1/ha/status`.",
+        "description": "HA cluster status response for `GET /api/v2/ha/status`.",
         "required": [
           "role",
           "instance_name",
@@ -4866,6 +6518,10 @@
               "string",
               "null"
             ]
+          },
+          "promotion": {
+            "$ref": "#/components/schemas/PromotionStatus",
+            "description": "ADR-0010 automatic-promotion status. Always present; disabled clusters\nget the stable `state = \"disabled\"` shape."
           },
           "readiness_reason": {
             "type": [
@@ -5000,6 +6656,45 @@
           }
         }
       },
+      "PerDomainUpstreamDto": {
+        "type": "object",
+        "description": "One per-domain upstream routing rule.",
+        "required": [
+          "domains",
+          "servers"
+        ],
+        "properties": {
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Domain suffixes routed by this rule. At least one entry is required;\neach value is validated with the core domain normalizer (IDNA,\nUTS46 dot equivalents, trailing dots and `*.suffix` accepted) and\nnormalized at runtime.",
+            "minItems": 1
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Upstream targets for the matching domains (same syntax and SSRF rules\nas the global `servers` list). At least one entry is required.",
+            "minItems": 1
+          },
+          "weights": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            },
+            "description": "Optional weights index-aligned with `servers`, each in `1..=100`.\n\n`None` (or an omitted field) means the default weight `1` for every\nserver, unless an update keeps the same server list at the same index,\nin which case the stored weights are preserved even when only the\ndomains change. An explicit `[]` clears the stored list. A non-empty\nlist must contain exactly one value per server; `0` is rejected instead\nof silently disabling a server."
+          }
+        }
+      },
       "ProblemDetails": {
         "type": "object",
         "description": "RFC 7807 Problem Details response object.",
@@ -5031,6 +6726,16 @@
             },
             "description": "Restart-only configuration fields that caused a 409 Conflict (D11).\n\nPresent only on configuration writes rejected because they change a\nsetting that is read at process start."
           },
+          "shared_config_fields": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Shared configuration field paths that caused a 409 Conflict on an HA\nreplica slave (`urn:sito:ha:shared_config_read_only`).\n\nPresent only when a local write tried to change master-managed shared\nconfiguration; the write persisted nothing."
+          },
           "status": {
             "type": "integer",
             "format": "int32",
@@ -5044,6 +6749,144 @@
           "type": {
             "type": "string",
             "description": "URI reference identifying the problem type."
+          }
+        }
+      },
+      "PromotionStatus": {
+        "type": "object",
+        "description": "ADR-0010 automatic-promotion status exposed by `GET /api/v2/ha/status`.\n\nThe object is always present. With promotion disabled every field keeps a\nstable, secret-free default and `state = \"disabled\"` /\n`reason = \"promotion_disabled\"`. `version`/`bundle_hash` describe the active\nbundle (which may be pending during a promotion); `publication_state` and\n`published_version` identify the last bundle actually published, which is the\nonly witness baseline.",
+        "required": [
+          "enabled",
+          "candidate",
+          "backend",
+          "state",
+          "term",
+          "version",
+          "bundle_hash",
+          "publication_state",
+          "published_version",
+          "witness_reachable",
+          "quiesce_remaining_secs",
+          "reconcile_remaining_secs",
+          "fenced"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string",
+            "description": "Lease backend; always `\"witness\"` in 2.0."
+          },
+          "bundle_hash": {
+            "type": "string",
+            "description": "Active bundle signed-payload hash, or `\"none\"`."
+          },
+          "candidate": {
+            "type": "boolean",
+            "description": "Designated candidate node."
+          },
+          "cluster_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable cluster identifier, when configured."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "`ha.promotion.enabled`."
+          },
+          "fenced": {
+            "type": "boolean",
+            "description": "A durable fence marker is present."
+          },
+          "last_attempt_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix milliseconds of the last acquisition or renewal attempt."
+          },
+          "lease_expires_in_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds until the witness lease expires, from the last observation.\nDisplay-only: computed from the node's local wall clock and never used\nas a safety input.",
+            "minimum": 0
+          },
+          "lease_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Witness revision of the current grant.",
+            "minimum": 0
+          },
+          "node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable node identifier, when configured."
+          },
+          "promoted_at_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix milliseconds at which this promotion started."
+          },
+          "publication_state": {
+            "type": "string",
+            "description": "`pending`, `publishing` or `published`."
+          },
+          "published_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last published version (the witness baseline).",
+            "minimum": 0
+          },
+          "quiesce_remaining_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Remaining pre-publish quiesce window.",
+            "minimum": 0
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable reason code, or `null`."
+          },
+          "reconcile_remaining_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Remaining reconciliation window.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`disabled`, `waiting_for_master_loss`, `manual_confirmation_required`,\n`acquiring`, `quiescing`, `reconciling`, `publishing`, `master`,\n`fenced`, `aborted` or `unavailable`."
+          },
+          "term": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Term held or attempted.",
+            "minimum": 0
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active bundle version.",
+            "minimum": 0
+          },
+          "witness_reachable": {
+            "type": "boolean",
+            "description": "Last witness probe succeeded; observability only, not a safety input."
           }
         }
       },
@@ -5159,10 +7002,10 @@
           },
           "cursor": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "format": "int64"
+            "description": "Opaque, server-keyed v2 cursor from the previous page's\n[`QueryLogPage::next_cursor`].\n\nTamper-evident: an HMAC-SHA256 tag covers the version, position and\nfilter binding, so a changed position or filter set is rejected with\n[`StatsError::InvalidCursor`]. The string is bound to the other filter\nfields: replaying it with a different filter set is rejected. Its wire\nformat is internal and may change between releases."
           },
           "domain": {
             "type": [
@@ -5177,18 +7020,12 @@
             ],
             "format": "int64"
           },
-          "include_total": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Whether to run the `COUNT(*)` used for `total_count`. Defaults to\n`true` for API compatibility; the live UI refresh sets it to `false`\nso the 3 s poll does not scan the filtered table."
-          },
           "limit": {
             "type": [
               "integer",
               "null"
             ],
+            "description": "Page size. Clamped to `1..=`[`MAX_QUERYLOG_LIMIT`]; defaults to\n[`DEFAULT_QUERYLOG_LIMIT`]. Not part of the cursor's filter binding.",
             "minimum": 0
           },
           "qtype": {
@@ -5216,29 +7053,24 @@
       },
       "QueryLogPage": {
         "type": "object",
-        "description": "Paginated page of query logs.",
+        "description": "Paginated page of query logs, newest first.",
         "required": [
-          "entries"
+          "items"
         ],
         "properties": {
-          "entries": {
+          "items": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/QueryLogEntry"
-            }
+            },
+            "description": "Rows for this page, ordered by `(ts, id)` descending."
           },
           "next_cursor": {
             "type": [
               "string",
               "null"
-            ]
-          },
-          "total_count": {
-            "type": [
-              "integer",
-              "null"
             ],
-            "format": "int64"
+            "description": "Opaque, server-keyed v2 cursor for the next page, or `None` when this\nis the last page."
           }
         }
       },
@@ -5746,6 +7578,18 @@
               "null"
             ]
           },
+          "upstream_weights": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/UpstreamWeight"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "upstreams": {
             "type": [
               "array",
@@ -5903,6 +7747,16 @@
               "type": "string"
             }
           },
+          "per_domain": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PerDomainUpstreamDto"
+            },
+            "description": "Per-domain routing rules.\n\n`None` on update preserves the stored rules (so older clients and\npartial updates do not delete them). `Some([])` explicitly clears every\nrule. A present list replaces the whole rule set 1:1, so rules are not\nsilently merged or dropped. Per-rule `weights` use the same bounds and\nindex alignment rules as the global list."
+          },
           "pool_size": {
             "type": "integer",
             "description": "Persistent connections per endpoint; bounded to 1..=64 by core\nvalidation (`MAX_UPSTREAM_POOL_SIZE`).",
@@ -5927,6 +7781,19 @@
             "description": "Overall per-query budget; bounded to 1..=60000 ms by core validation\n(`MAX_UPSTREAM_TIMEOUT_MS`).",
             "maximum": 60000,
             "minimum": 1
+          },
+          "weights": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            },
+            "description": "Optional load-balancing weights, index-aligned with the global\n`servers` list.\n\n`None` on update preserves the stored list (so older clients and\npartial updates do not reset weights). `Some([])` explicitly clears it\nback to the default weight 1 for every server. A non-empty list must\ncontain one value per server, each in `1..=100`; `0` is rejected\nrather than silently disabling a server. Weights apply to\n`strategy = \"load_balance\"`."
           }
         }
       },
@@ -6023,6 +7890,13 @@
           }
         }
       },
+      "UpstreamWeight": {
+        "type": "integer",
+        "format": "int32",
+        "description": "Schema-only representation of one per-client upstream weight.\n\nThe DTO stores plain `u32` values; a distinct schema type keeps the\n`1..=100` bounds on the map's `additionalProperties` instead of leaking\nnumeric constraints onto the string `propertyNames` schema.",
+        "maximum": 100,
+        "minimum": 1
+      },
       "UserDto": {
         "type": "object",
         "description": "User account record (never includes password hashes or TOTP secrets).",
@@ -6048,13 +7922,14 @@
       "bearer_auth": {
         "type": "http",
         "scheme": "bearer",
-        "bearerFormat": "JWT",
-        "description": "API token in `Authorization: Bearer <token>`"
+        "bearerFormat": "API token",
+        "description": "API token in `Authorization: Bearer <token>`. API-token callers are exempt from `X-Reauth-Token` on sensitive mutations."
       },
       "cookie_auth": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "sito_session"
+        "name": "__Host-sito_session",
+        "description": "Browser session cookie. The canonical secure cookie is `__Host-sito_session`; `sito_session` is only the plaintext/loopback fallback used when TLS is not active. Session callers need a fresh `X-Reauth-Token` for sensitive mutations."
       }
     }
   },

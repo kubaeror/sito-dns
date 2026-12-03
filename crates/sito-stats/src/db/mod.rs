@@ -20,10 +20,26 @@ use std::time::{Duration, Instant};
 
 use utoipa::ToSchema;
 
+mod anonymize;
+mod backup;
+#[cfg(test)]
+mod capacity_tests;
+mod cursor;
 mod querylog;
 mod retention;
 mod schema;
 mod support;
+
+pub use anonymize::{
+    ANONYMIZE_QUERYLOG_CHUNK_ROWS, QueryLogAnonymizeChunk, QueryLogAnonymizePlan,
+    QueryLogAnonymizeReport,
+};
+
+/// Default number of query-log rows returned by [`StatsDb::query_logs`].
+pub const DEFAULT_QUERYLOG_LIMIT: usize = 50;
+
+/// Hard cap on the number of query-log rows in one page.
+pub const MAX_QUERYLOG_LIMIT: usize = 500;
 
 /// Maximum number of rows returned by the per-client/per-upstream aggregate
 /// queries. The endpoints used to return one row per distinct client or
@@ -50,13 +66,92 @@ const ROLLUP_HASH_PREFIX: &str = "blake3:";
 /// `b3::1` is still hashed rather than mistaken for a stored digest.
 const LEGACY_ROLLUP_HASH_PREFIX: &str = "b3:";
 
-/// Maximum number of detailed query-log rows processed in one retention
+/// Maximum number of detailed query-log rows processed in one rollup/delete
 /// transaction. A single busy hour is sub-chunked by `id` to keep the writer
-/// lock short even when millions of rows share one hour.
+/// lock short even when millions of rows share one hour. Shared by the normal
+/// retention sweep and the bounded `keep_aggregates` clear.
 const RETENTION_ROWS_PER_CHUNK: i64 = 5_000;
+
+/// Length of one rollup bucket in milliseconds.
+const HOUR_MS: i64 = 3_600_000;
+
+/// Reason recorded in `stats_dirty_hours` for a detailed row inserted after
+/// its hour closed. A fixed, bounded string: no client or query data is stored
+/// in the marker table.
+const DIRTY_HOUR_REASON_CLOSED_HOUR_INSERT: &str = "closed_hour_insert";
 
 /// Per-install salt file name under the stats data directory.
 const SALT_FILE_NAME: &str = "stats-salt";
+
+/// Per-install HMAC key for query-log cursors, under the stats data directory.
+const CURSOR_KEY_FILE_NAME: &str = "querylog_cursor.key";
+
+/// Schema version written by this binary into `stats_meta.schema_version`.
+///
+/// Version 1 is implicit: databases written by 1.9.x do not have the marker.
+/// Version 2 adds the persisted schema marker (plus the additive `stats_meta`
+/// table and runtime indexes). The version is deliberately **not** a sqlx
+/// migration row so a 1.9.3 binary can still open an upgraded database.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Schema version assumed for a database without a `schema_version` marker.
+pub const LEGACY_SCHEMA_VERSION: i64 = 1;
+
+/// How [`StatsDb::open_with_options`] treats a database that is older than
+/// [`SCHEMA_VERSION`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MigrationMode {
+    /// Upgrade an older database on open. This is the pre-2.0 behavior and the
+    /// default for [`StatsDb::open`].
+    #[default]
+    Auto,
+    /// Refuse to open an older database without changing it. The operator is
+    /// expected to run the explicit migration command first.
+    RequireCurrent,
+}
+
+/// Options controlling how a [`StatsDb`] is opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatsOpenOptions {
+    /// Whether rollups may retain client names. Matches the existing
+    /// `rollup_client_names` setting.
+    pub rollup_client_names: bool,
+    /// Migration policy applied during open.
+    pub migration_mode: MigrationMode,
+}
+
+/// Read-only view of a database's schema version.
+///
+/// Produced by [`StatsDb::inspect_schema_version`] so callers (for example an
+/// upcoming `sito db migrate` command) can decide whether a migration is
+/// needed without opening the database read-write or running any DDL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaInspection {
+    /// Version recorded in the database (legacy databases report version 1).
+    pub found: i64,
+    /// Version supported by this binary.
+    pub supported: i64,
+}
+
+impl SchemaInspection {
+    /// Whether the database is exactly at the supported schema version.
+    #[must_use]
+    pub fn is_current(self) -> bool {
+        self.found == self.supported
+    }
+
+    /// Whether the database was written by a newer binary.
+    #[must_use]
+    pub fn is_too_new(self) -> bool {
+        self.found > self.supported
+    }
+
+    /// Whether an auto-migration would upgrade the database.
+    #[must_use]
+    pub fn needs_migration(self) -> bool {
+        self.found < self.supported
+    }
+}
 
 /// How long dashboard aggregates may be served from memory before a fresh
 /// scan is allowed. Keeps 5 s UI polling from repeatedly scanning SQLite while
@@ -72,6 +167,95 @@ struct RetentionChunk {
     hour: i64,
     lower: (i64, i64),
     upper: (i64, i64),
+}
+
+/// Floors a millisecond timestamp to its hour bucket and returns the
+/// `[start, end)` bounds.
+///
+/// A plain `ts.div_euclid(HOUR_MS) * HOUR_MS` is less than `i64::MIN` for
+/// `ts == i64::MIN`, which panics in debug builds and wraps into a bogus
+/// positive bucket in release builds. The `i128` intermediate makes the floor
+/// exact for every input. The unrepresentable start below `i64::MIN` is
+/// clamped to `i64::MIN`, and the end above `i64::MAX` is clamped to
+/// `i64::MAX`, so the representable part of the extreme buckets is still
+/// processed exactly once (only malformed timestamps can reach them).
+fn hour_bounds(ts: i64) -> (i64, i64) {
+    let start = i128::from(ts).div_euclid(i128::from(HOUR_MS)) * i128::from(HOUR_MS);
+    let end = start + i128::from(HOUR_MS);
+    (
+        i64::try_from(start).unwrap_or(i64::MIN),
+        i64::try_from(end).unwrap_or(i64::MAX),
+    )
+}
+
+/// Stored top lists for one `stats_hourly` row:
+/// `(top_domains, top_clients, top_upstreams)`.
+type StoredTops = (Option<String>, Option<String>, Option<String>);
+
+/// Complete stored value of one `stats_hourly` row for retention: counters plus
+/// top lists.
+type StoredHourRollup = ((i64, i64, i64), StoredTops);
+
+/// Raw `sqlx` row shape for [`load_existing_hour_rollup`].
+type StoredHourRow = (
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Where a rollup/delete chunk takes its baseline top lists from.
+enum ChunkRollupBase<'a> {
+    /// Normal retention: write the **complete** hour value from the pre-sweep
+    /// rollup plus the chunks processed so far. Counters and top lists are
+    /// replacement values, not blind increments, so a reopened hour is
+    /// recomputed exactly if a chunk is retried.
+    Retention(&'a mut RetentionRollupState),
+    /// Bounded keep-aggregates clear: merge the run's cumulative temp counts
+    /// into the pre-clear snapshot, plus any external updates observed since
+    /// the previous chunk. `state` carries those per-hour values across chunks.
+    CurrentRow(&'a mut ClearRollupState),
+}
+
+/// Per-hour merge state for the normal retention sweep.
+///
+/// `existing` is the durable rollup when the sweep reaches the hour (possibly
+/// zero if the hour was never aggregated or its rollup was deleted). Each
+/// committed chunk writes `existing + cumulative`, a replacement value, so a
+/// late/backdated row reopens the hour without double counting on a retry or a
+/// repeated sweep.
+struct RetentionRollupState {
+    /// Top lists stored for the hour before this sweep.
+    existing: StoredTops,
+    /// `(queries, blocked, cached)` stored for the hour before this sweep.
+    existing_counts: (i64, i64, i64),
+    /// Counters aggregated by the chunks this epoch has committed so far.
+    cumulative: (i64, i64, i64),
+    /// The conceptual complete value (`existing + cumulative`) last written.
+    /// Used to add only the progress since that write to the row read inside
+    /// the next chunk transaction, and to detect a concurrent rollup deletion.
+    last_written: Option<StoredHourRollup>,
+}
+
+/// Per-hour merge state for the bounded keep-aggregates clear.
+struct ClearRollupState {
+    /// Top lists stored for the hour before this run (or before the retry).
+    existing: StoredTops,
+    /// Positive-only top-list deltas made by another writer between chunks.
+    /// Under the maintenance lock this is normally empty, but preserving it
+    /// keeps an external (for example operator/retention) update from being
+    /// replaced by our pre-run snapshot.
+    external: HourRollup,
+    /// Exactly the top lists written by the previous chunk of this run, used
+    /// to derive `external` deltas.
+    last_written: Option<StoredTops>,
+    /// Whether a missing row may be inserted. `false` when the row existed at
+    /// hour start but was deleted in the meantime: the clear only deletes
+    /// detailed rows then, and does not resurrect a rollup that rollup
+    /// retention removed.
+    allow_insert: bool,
 }
 
 /// Bounded per-hour rollup payloads extracted from rows about to be pruned.
@@ -198,20 +382,28 @@ pub struct QueryLogFilter {
     pub qtype: Option<u16>,
     pub from: Option<i64>,
     pub to: Option<i64>,
-    pub cursor: Option<i64>,
+    /// Opaque, server-keyed v2 cursor from the previous page's
+    /// [`QueryLogPage::next_cursor`].
+    ///
+    /// Tamper-evident: an HMAC-SHA256 tag covers the version, position and
+    /// filter binding, so a changed position or filter set is rejected with
+    /// [`StatsError::InvalidCursor`]. The string is bound to the other filter
+    /// fields: replaying it with a different filter set is rejected. Its wire
+    /// format is internal and may change between releases.
+    pub cursor: Option<String>,
+    /// Page size. Clamped to `1..=`[`MAX_QUERYLOG_LIMIT`]; defaults to
+    /// [`DEFAULT_QUERYLOG_LIMIT`]. Not part of the cursor's filter binding.
     pub limit: Option<usize>,
-    /// Whether to run the `COUNT(*)` used for `total_count`. Defaults to
-    /// `true` for API compatibility; the live UI refresh sets it to `false`
-    /// so the 3 s poll does not scan the filtered table.
-    pub include_total: Option<bool>,
 }
 
-/// Paginated page of query logs.
+/// Paginated page of query logs, newest first.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct QueryLogPage {
-    pub entries: Vec<QueryLogEntry>,
+    /// Rows for this page, ordered by `(ts, id)` descending.
+    pub items: Vec<QueryLogEntry>,
+    /// Opaque, server-keyed v2 cursor for the next page, or `None` when this
+    /// is the last page.
     pub next_cursor: Option<String>,
-    pub total_count: Option<i64>,
 }
 
 /// Aggregated global statistics.
@@ -261,6 +453,30 @@ pub struct RetentionReport {
     /// Number of short retention transactions/batches committed.
     #[serde(default)]
     pub chunks: usize,
+    /// Closed, row-free hours the conservative skip guard skipped. Near zero in
+    /// normal operation: discovery starts from rows, so only a candidate whose
+    /// rows disappeared after discovery can be skipped. This is **not** a
+    /// performance signal.
+    #[serde(default)]
+    pub skipped_hours: usize,
+    /// Hours processed while a `stats_dirty_hours` marker was present (a late
+    /// row reopened them). Zero when `stats.watermark_skip` is disabled.
+    #[serde(default)]
+    pub reopened_hours: usize,
+    /// Stale no-row dirty markers removed by the explicit bounded cleanup.
+    #[serde(default)]
+    pub markers_cleaned: u64,
+    /// Remaining dirty markers after the sweep (a gauge input).
+    #[serde(default)]
+    pub dirty_hours: i64,
+    /// `now - stats_watermark.last_ts` in seconds, when a watermark exists.
+    /// Diagnostic only; never a skip input.
+    #[serde(default)]
+    pub watermark_lag_seconds: Option<i64>,
+    /// Why the skip guard was disabled for this sweep, if it was. The sweep
+    /// then ran the normal full path.
+    #[serde(default)]
+    pub skip_error: Option<String>,
 }
 
 /// Cached dashboard aggregates. Each entry is keyed by the requested window
@@ -297,16 +513,25 @@ pub struct StatsDb {
     db_path: Option<PathBuf>,
     /// Per-install key for hashing rollup client identifiers.
     salt: Arc<[u8; 32]>,
+    /// Per-install HMAC key for query-log cursors. Never exposed to callers;
+    /// only the cursor encode/decode helpers receive it.
+    cursor_key: Arc<cursor::CursorKey>,
     /// Live policy used by the compatibility retention wrapper, rollup merge
     /// and one-time rollup backfill. Shared across clones so a hot config
     /// apply changes the policy for every handle without a restart.
     rollup_client_names: Arc<AtomicBool>,
+    /// Serializes rollup-writing maintenance (retention sweeps and the
+    /// keep-aggregates clear) inside this process. Both paths read existing
+    /// rollup state and then replace top lists; without this lock a live API
+    /// clear could race the retention scheduler and overwrite each other's
+    /// contributions. The CLI path holds the service lease, so no cross-process
+    /// clear can run while the server (and its scheduler) is up.
+    maintenance_lock: Arc<tokio::sync::Mutex<()>>,
     cache: Arc<StatsCache>,
 }
 
-/// Builds the shared `query_log` filter predicate used by both the page query
-/// and the `total_count` query. Cursor pagination and `LIMIT` are deliberately
-/// not part of this predicate.
+/// Builds the shared `query_log` filter predicate used by the page query.
+/// Cursor pagination and `LIMIT` are deliberately not part of this predicate.
 fn filtered_query(base: &str, filter: &QueryLogFilter) -> sqlx::QueryBuilder<Sqlite> {
     let mut builder = sqlx::QueryBuilder::new(base);
 
@@ -349,146 +574,7 @@ fn filtered_query(base: &str, filter: &QueryLogFilter) -> sqlx::QueryBuilder<Sql
 
 /// Existing `stats_hourly` top lists for the hours being rolled up again:
 /// `hour -> (top_domains, top_clients, top_upstreams)`.
-type ExistingRollups = HashMap<i64, (Option<String>, Option<String>, Option<String>)>;
-
-/// Extracts bounded per-hour top lists for the rows in `[start, end)` and
-/// `[id_start, id_end]` inside the retention transaction.
-async fn collect_hour_rollups(
-    conn: &mut SqliteConnection,
-    start: i64,
-    end: i64,
-    id_start: i64,
-    id_end: i64,
-    rollups: &mut HashMap<i64, HourRollup>,
-) -> Result<(), StatsError> {
-    let limit = i64::try_from(ROLLUP_TOP_N).unwrap_or(100);
-
-    // Domains: union of the top-N by total and by blocked count, so both
-    // `top_domains` and `top_blocked_domains` stay representative after the
-    // per-hour lists are merged.
-    let domain_rows = sqlx::query(
-        r"
-        SELECT hour, qname, total, blocked FROM (
-            SELECT
-                (ts / 3600000) * 3600000 AS hour,
-                qname,
-                COUNT(*) AS total,
-                SUM(CASE WHEN verdict = 'blocked' THEN 1 ELSE 0 END) AS blocked,
-                ROW_NUMBER() OVER (
-                    PARTITION BY (ts / 3600000) * 3600000
-                    ORDER BY COUNT(*) DESC, qname ASC
-                ) AS rn_total,
-                ROW_NUMBER() OVER (
-                    PARTITION BY (ts / 3600000) * 3600000
-                    ORDER BY SUM(CASE WHEN verdict = 'blocked' THEN 1 ELSE 0 END) DESC, qname ASC
-                ) AS rn_blocked
-            FROM query_log
-            WHERE ts >= ? AND ts < ? AND id >= ? AND id <= ?
-            GROUP BY (ts / 3600000) * 3600000, qname
-        )
-        WHERE rn_total <= ? OR rn_blocked <= ?
-        ",
-    )
-    .bind(start)
-    .bind(end)
-    .bind(id_start)
-    .bind(id_end)
-    .bind(limit)
-    .bind(limit)
-    .fetch_all(&mut *conn)
-    .await?;
-
-    for row in domain_rows {
-        let hour: i64 = row.get("hour");
-        rollups.entry(hour).or_default().domains.push((
-            row.get::<String, _>("qname"),
-            row.get::<Option<i64>, _>("total").unwrap_or(0),
-            row.get::<Option<i64>, _>("blocked").unwrap_or(0),
-        ));
-    }
-
-    // Clients: top-N by total with a deterministic name per IP.
-    let client_rows = sqlx::query(
-        r"
-        SELECT hour, client_ip, client_name, total, blocked, last_seen FROM (
-            SELECT
-                (ts / 3600000) * 3600000 AS hour,
-                client_ip,
-                MAX(client_name) AS client_name,
-                COUNT(*) AS total,
-                SUM(CASE WHEN verdict = 'blocked' THEN 1 ELSE 0 END) AS blocked,
-                MAX(ts) AS last_seen,
-                ROW_NUMBER() OVER (
-                    PARTITION BY (ts / 3600000) * 3600000
-                    ORDER BY COUNT(*) DESC, client_ip ASC
-                ) AS rn
-            FROM query_log
-            WHERE ts >= ? AND ts < ? AND id >= ? AND id <= ?
-            GROUP BY (ts / 3600000) * 3600000, client_ip
-        )
-        WHERE rn <= ?
-        ",
-    )
-    .bind(start)
-    .bind(end)
-    .bind(id_start)
-    .bind(id_end)
-    .bind(limit)
-    .fetch_all(&mut *conn)
-    .await?;
-
-    for row in client_rows {
-        let hour: i64 = row.get("hour");
-        rollups.entry(hour).or_default().clients.push((
-            row.get::<String, _>("client_ip"),
-            row.get::<Option<String>, _>("client_name"),
-            row.get::<Option<i64>, _>("total").unwrap_or(0),
-            row.get::<Option<i64>, _>("blocked").unwrap_or(0),
-            row.get::<Option<i64>, _>("last_seen").unwrap_or(0),
-        ));
-    }
-
-    // Upstreams: top-N by total.
-    let upstream_rows = sqlx::query(
-        r"
-        SELECT hour, upstream, total, errors, elapsed_sum FROM (
-            SELECT
-                (ts / 3600000) * 3600000 AS hour,
-                upstream,
-                COUNT(*) AS total,
-                SUM(CASE WHEN rcode IS NOT NULL AND rcode NOT IN (0, 3) THEN 1 ELSE 0 END) AS errors,
-                SUM(COALESCE(elapsed_us, 0)) AS elapsed_sum,
-                ROW_NUMBER() OVER (
-                    PARTITION BY (ts / 3600000) * 3600000
-                    ORDER BY COUNT(*) DESC, upstream ASC
-                ) AS rn
-            FROM query_log
-            WHERE ts >= ? AND ts < ? AND id >= ? AND id <= ? AND upstream IS NOT NULL
-            GROUP BY (ts / 3600000) * 3600000, upstream
-        )
-        WHERE rn <= ?
-        ",
-    )
-    .bind(start)
-    .bind(end)
-    .bind(id_start)
-    .bind(id_end)
-    .bind(limit)
-    .fetch_all(&mut *conn)
-    .await?;
-
-    for row in upstream_rows {
-        let hour: i64 = row.get("hour");
-        rollups.entry(hour).or_default().upstreams.push((
-            row.get::<String, _>("upstream"),
-            row.get::<Option<i64>, _>("total").unwrap_or(0),
-            row.get::<Option<i64>, _>("errors").unwrap_or(0),
-            row.get::<Option<i64>, _>("elapsed_sum").unwrap_or(0),
-        ));
-    }
-
-    Ok(())
-}
+type ExistingRollups = HashMap<i64, StoredTops>;
 
 /// Loads the already-stored top lists for the hours being rolled up. Queries
 /// are chunked so a very long retention period cannot exceed SQLite's bound
@@ -528,10 +614,33 @@ async fn load_existing_rollups(
     Ok(existing)
 }
 
-fn random_salt() -> [u8; 32] {
-    let mut salt = [0u8; 32];
-    rand::rng().fill(&mut salt);
-    salt
+/// Loads the complete stored value of one hourly rollup: `(queries, blocked,
+/// cached)` plus its top lists. Used by the retention sweep, which replaces the
+/// hour's value with `stored + chunks processed so far`.
+async fn load_existing_hour_rollup(
+    conn: &mut SqliteConnection,
+    hour: i64,
+) -> Result<Option<StoredHourRollup>, StatsError> {
+    let row: Option<StoredHourRow> = sqlx::query_as(
+        r"
+        SELECT queries, blocked, cached, top_domains, top_clients, top_upstreams
+        FROM stats_hourly WHERE hour = ?
+        ",
+    )
+    .bind(hour)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(
+        row.map(|(queries, blocked, cached, domains, clients, upstreams)| {
+            ((queries, blocked, cached), (domains, clients, upstreams))
+        }),
+    )
+}
+
+fn random_secret() -> [u8; 32] {
+    let mut secret = [0u8; 32];
+    rand::rng().fill(&mut secret);
+    secret
 }
 
 #[cfg(unix)]
@@ -602,16 +711,47 @@ fn ensure_private_db_file(path: &Path) -> Result<(), StatsError> {
 /// when it does not exist. A short/corrupt salt is a hard error: regenerating
 /// it would silently change every stored rollup hash.
 fn load_or_create_salt(directory: &Path) -> Result<[u8; 32], StatsError> {
+    load_or_create_secret(
+        directory,
+        SALT_FILE_NAME,
+        "stats salt",
+        "Restore the original salt; deleting it changes every stored rollup hash.",
+    )
+}
+
+/// Loads the per-install cursor HMAC key, creating it atomically with mode
+/// 0600 when it does not exist. A short/corrupt key is a hard error (fail
+/// closed): regenerating it silently would invalidate every outstanding cursor
+/// without the operator asking for a rotation.
+fn load_or_create_cursor_key(directory: &Path) -> Result<[u8; 32], StatsError> {
+    load_or_create_secret(
+        directory,
+        CURSOR_KEY_FILE_NAME,
+        "query-log cursor key",
+        "Restore the original key, or delete this file to generate a new one. \
+         A new key rotates the cursor secret and invalidates every outstanding \
+         cursor (clients restart from the first page).",
+    )
+}
+
+/// Shared 32-byte secret loader: atomic `create_new` at mode 0600, symlinks
+/// refused, existing permissions repaired, and corrupt lengths rejected.
+fn load_or_create_secret(
+    directory: &Path,
+    file_name: &str,
+    label: &str,
+    recovery_hint: &str,
+) -> Result<[u8; 32], StatsError> {
     use std::io::Write;
 
-    let path = directory.join(SALT_FILE_NAME);
+    let path = directory.join(file_name);
     std::fs::create_dir_all(directory)?;
     if let Ok(meta) = std::fs::symlink_metadata(&path)
         && meta.file_type().is_symlink()
     {
         return Err(StatsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("refusing to use symlinked stats salt '{}'", path.display()),
+            format!("refusing to use symlinked {label} '{}'", path.display()),
         )));
     }
 
@@ -627,26 +767,26 @@ fn load_or_create_salt(directory: &Path) -> Result<[u8; 32], StatsError> {
 
     match options.write(true).create_new(true).open(&path) {
         Ok(mut file) => {
-            let salt = random_salt();
-            file.write_all(&salt)?;
+            let secret = random_secret();
+            file.write_all(&secret)?;
             file.sync_all()?;
             set_private_permissions(&path)?;
-            Ok(salt)
+            Ok(secret)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Repair permissions on an existing file before reading it.
             set_private_permissions(&path)?;
             let bytes = std::fs::read(&path)?;
-            let salt: [u8; 32] = bytes.try_into().map_err(|_| {
+            let secret: [u8; 32] = bytes.try_into().map_err(|_| {
                 StatsError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
-                        "stats salt '{}' must contain exactly 32 bytes",
+                        "{label} '{}' must contain exactly 32 bytes. {recovery_hint}",
                         path.display()
                     ),
                 ))
             })?;
-            Ok(salt)
+            Ok(secret)
         }
         Err(e) => Err(e.into()),
     }

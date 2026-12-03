@@ -22,6 +22,12 @@ pub(super) struct PipelineContext<'a> {
 
     pub(super) effective_upstream: Arc<UpstreamManager>,
     pub(super) cache_enabled: bool,
+    /// The client opted out of the global upstreams but this generation's
+    /// scoped map has no manager for its key. Set during a config apply when
+    /// the client policy and the scoped map are observed from different
+    /// generations; the query must fail closed rather than fall back to the
+    /// global upstreams.
+    pub(super) upstream_scope_missing: bool,
 
     pub(super) cache_policy_epoch: Option<sito_cache::CachePolicyEpoch>,
     pub(super) cache_filter_epoch: Option<u64>,
@@ -67,15 +73,23 @@ impl<'a> PipelineContext<'a> {
                 // every inherited `[upstream]` setting the manager was built
                 // with. A plain `servers.join(",")` lookup silently fell back
                 // to the global upstreams in production.
-                let key = sito_runtime::scoped_upstream_key(config, servers);
+                let weights = config
+                    .upstream
+                    .resolve_client_weights(servers, &policy.upstream_weights);
+                let key = sito_runtime::scoped_upstream_key(config, servers, &weights);
                 pipeline.scoped_upstreams.load().get(&key).cloned()
             })
         };
         let effective_upstream = scoped_upstream
             .clone()
             .unwrap_or_else(|| Arc::clone(&pipeline.upstream));
+        // A scoped client whose manager is missing from this generation must
+        // not silently use the global upstreams (policy bypass during a
+        // config apply). `use_global_upstreams = true` clients are unaffected.
+        let upstream_scope_missing = !policy.use_global_upstreams && scoped_upstream.is_none();
         // Answers from per-client upstreams must not be shared via the global cache.
-        let cache_enabled = config.dns.cache.enabled && scoped_upstream.is_none();
+        let cache_enabled =
+            config.dns.cache.enabled && scoped_upstream.is_none() && !upstream_scope_missing;
         Self {
             pipeline,
             query,
@@ -89,6 +103,7 @@ impl<'a> PipelineContext<'a> {
             start,
             effective_upstream,
             cache_enabled,
+            upstream_scope_missing,
             cache_policy_epoch: None,
             cache_filter_epoch: None,
             dnssec_mode: sito_dnssec::DnssecMode::Disabled,
@@ -121,16 +136,63 @@ impl<'a> PipelineContext<'a> {
         if query.metadata.op_code != OpCode::Query {
             return QueryOutcome::notimp(query, self.domain_str.clone(), self.qtype);
         }
+        // A scoped client whose generation has no manager must fail closed
+        // before any filter/cache/upstream stage so it cannot leak to the
+        // global upstreams or read a global cache entry.
+        if self.upstream_scope_missing {
+            debug!(
+                domain = %self.domain_str,
+                "No scoped upstream manager for this client's generation; failing closed"
+            );
+            return QueryOutcome::servfail(&self.query, self.domain_str.clone(), self.qtype);
+        }
         if let Some(outcome) = self.prepare_filtering() {
             return outcome;
         }
         if let Some(outcome) = self.filter_and_rewrite() {
             return outcome;
         }
+        // `prepare_filtering` always captures the cache query and both policy
+        // epochs; a cache-enabled query that reaches this point without them
+        // is an internal stage-order violation. Fail closed instead of
+        // panicking in the cache/shaping stages, because a response shaped
+        // under an unknown epoch must not be inserted or served as cached.
+        if self.cache_enabled && self.cache_preparation_missing() {
+            error!(
+                domain = %self.domain_str,
+                qname = %self.qname,
+                "Cache-enabled query has no prepared cache state; failing closed"
+            );
+            return QueryOutcome::servfail(&self.query, self.domain_str.clone(), self.qtype);
+        }
         if let Some(outcome) = self.cache_stage().await {
             return outcome;
         }
         self.upstream_stage().await
+    }
+
+    /// Whether a cache-enabled query is missing any value captured by
+    /// [`Self::prepare_filtering`] before the cache/shaping stages.
+    fn cache_preparation_missing(&self) -> bool {
+        self.cache_query.is_none()
+            || self.cache_policy_epoch.is_none()
+            || self.cache_filter_epoch.is_none()
+    }
+
+    /// Returns the cache query and the epoch pair captured before the cache
+    /// stage, or `None` when the stage-order invariant was violated.
+    ///
+    /// `execute` fails a cache-enabled query closed before this point, so
+    /// `None` is only reachable from a direct stage call (for example a
+    /// future caller or a test hook). Callers skip the cache work and log
+    /// instead of panicking under `panic = "abort"`.
+    pub(super) fn prepared_cache_state(
+        &self,
+    ) -> Option<(&Message, sito_cache::CachePolicyEpoch, u64)> {
+        let cache_query = self.cache_query.as_ref()?;
+        let policy_epoch = self.cache_policy_epoch?;
+        let filter_epoch = self.cache_filter_epoch?;
+        Some((cache_query, policy_epoch, filter_epoch))
     }
 
     pub(super) fn prepare_filtering(&mut self) -> Option<QueryOutcome> {
@@ -147,6 +209,14 @@ impl<'a> PipelineContext<'a> {
         self.validation_active = !self.query.metadata.checking_disabled
             && self.dnssec_mode != sito_dnssec::DnssecMode::Disabled;
         self.cache_query = Some(build_cache_query(&self.query, config));
+        #[cfg(test)]
+        if self
+            .pipeline
+            .force_missing_cache_preparation
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.cache_query = None;
+        }
         self.is_filtering_active = config.filtering.enabled && policy.is_filtering_enabled;
 
         let (normalized, filter_snapshot, candidates) = if self.is_filtering_active {

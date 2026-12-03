@@ -3,7 +3,33 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+const MAX_SLAVE_ACK_HISTORY: usize = 8;
+
 impl MasterCoordinator {
+    fn record_ack_history(
+        &self,
+        slave_instance: &str,
+        version: u64,
+        term: u64,
+        applied: bool,
+        conflict: Option<AckConflict>,
+        error: Option<&String>,
+    ) {
+        let mut history = sito_core::sync::lock_or_recover(&self.ack_history);
+        let entries = history.entry(slave_instance.to_string()).or_default();
+        entries.push_back(SlaveAckRecord {
+            version,
+            term,
+            applied,
+            conflict: conflict.map(|value| format!("{value:?}")),
+            error: error.cloned(),
+            at: Utc::now().to_rfc3339(),
+        });
+        while entries.len() > MAX_SLAVE_ACK_HISTORY {
+            entries.pop_front();
+        }
+    }
+
     /// Parses one incoming frame and dispatches it to a classified handler.
     pub(super) fn process_slave_msg(
         &self,
@@ -56,6 +82,41 @@ impl MasterCoordinator {
                 self.process_hello(slave_instance, connection_id);
                 true
             }
+            HaMessage::StateDistributionRequest {
+                node_id,
+                have_term,
+                have_version,
+                ..
+            } => self.process_distribution_request(
+                slave_instance,
+                connection_id,
+                &node_id,
+                have_term,
+                have_version,
+            ),
+            HaMessage::StateDistributionAck {
+                distribution_id,
+                applied,
+                pending,
+                reason,
+            } => {
+                if applied || pending {
+                    info!(
+                        instance = %slave_instance,
+                        distribution_id = %distribution_id,
+                        pending,
+                        "ha.state_distribution.acknowledged: candidate verified the signed distribution"
+                    );
+                } else {
+                    warn!(
+                        instance = %slave_instance,
+                        distribution_id = %distribution_id,
+                        reason = ?reason,
+                        "ha.state_distribution.rejected: candidate refused the signed distribution"
+                    );
+                }
+                true
+            }
             _ => true,
         }
     }
@@ -82,6 +143,8 @@ impl MasterCoordinator {
         if !owned {
             return true;
         }
+
+        self.record_ack_history(slave_instance, version, term, applied, conflict, error);
 
         let current = self.get_current_version();
         let current_term = self.get_current_term();
@@ -288,6 +351,11 @@ impl MasterCoordinator {
         }
     }
     fn process_hello(&self, slave_instance: &str, connection_id: u64) {
+        // A resync Hello must obey the same gates as registration: never push
+        // while read-only, hello-only, or to a latched ahead peer.
+        if !self.is_serving() || self.is_hello_only() || self.is_late_peer_latched(slave_instance) {
+            return;
+        }
         if let Some(ref push) = *sito_core::sync::lock_or_recover(&self.active_push) {
             let sender = {
                 let slaves = sito_core::sync::lock_or_recover(&self.slaves);

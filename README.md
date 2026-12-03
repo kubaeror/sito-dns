@@ -14,27 +14,41 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 
 `sito` is designed as a modern, rock-solid alternative to AdGuard Home and Pi-hole. Engineered in Rust (edition 2024), it combines sub-millisecond p99 latency, comprehensive ad/tracker/malware blocking (using AdGuard/ABP rule syntax), multi-protocol encryption (DoT, DoH H2, DoQ, DoH3), and automated master/slave high availability.
 
-> **Development status:** the `main` line is the **2.0.0-rc.2 candidate**
-> (workspace version `2.0.0-rc.2`; Phase 2 core hardening and Phase 3
-> verification are delivered on this tree). The
-> latest stable release remains **1.9.5**; the quickstart below intentionally
-> pins the published stable installer and container image. Alpha/rc builds are
-> not published as stable artifacts.
->
-> Remaining release work is the rc.1 tag/publication; the 24-hour fuzz campaign
-> is explicitly deferred by the operator. Deferred work includes `/api/v2`
-> and the API v1 compatibility facade, the SQLite schema/PII migration
-> (`sito db migrate`), installer/Docker auto-migration, a default-deny DNS
-> client ACL, weighted upstream balancing, a second proof for user/token
-> deletion, edit-time read-only HA enforcement, and the optional external
-> parental/service data. The current evidence matrix is
-> [`docs/2.0-claim-matrix.md`](docs/2.0-claim-matrix.md).
+> **Development status:** the `main` line is the **2.0.0 hardening tree**. The
+> final runtime is `c4833dc` (Tasks 1–18); the docs-only commit on top is the
+> `v2.0.0` tag candidate. The workspace version is `2.0.0`. The latest stable
+> release remains **1.9.5**; the quickstart below intentionally pins the
+> published stable installer and container image. The `v2.0.0` tag/publication
+> (H10) is pending and needs explicit user consent; the tagged release workflow
+> has not run, and `latest` has not moved. The pre-hardening `a9b0928` tree, the
+> intermediate `58d6956`/`2695c5e` candidates and their evidence are
+> **historical**. Final CI (run 46508127284), installer and H7/H8/upgrade E2E,
+> local root-gated HA, the thresholded benchmark (run 46508132385), H1 (run
+> 46508137849) and the H4 delta (**PASS WITH RESIDUALS**) are green on
+> `c4833dc`. H2 is **waived by the release owner on 2026-12-03, not green**:
+> the attempted run had host power-off gaps of 38,983 s and 46,912 s, so no
+> continuous soak is claimed. The H4 review at `a9b0928` is historical and does
+> **not** cover the hardening diff.
+> The 2.0 administrative API is `/api/v2` only; `/api/v1` was
+> removed. SQLite schema/PII migration (`sito db migrate`), installer/container
+> `config.toml` auto-migration, weighted upstream balancing (global,
+> per-domain API/UI, and per-client config/REST weights), edit-time read-only
+> HA enforcement, HA public state/certificate distribution (phase 1; the
+> operator TLS-key step still applies), opt-in `encrypted_key` signing-key
+> distribution (phase 2), and the ADR-0011 default-deny ACL for fresh wizard
+> installs are delivered. Per-client weights are config-file and
+> `/api/v2/clients` only; the 2.0 web UI has no client-weight editor.
+> Genuinely deferred: maintained external parental/service data. The tagged
+> release-profile image E2E remains H10 (a distroless runtime smoke passed). The
+> current evidence matrix is
+> [`docs/2.0-claim-matrix.md`](docs/2.0-claim-matrix.md), and the final
+> operator notes are [`docs/release-notes-2.0.0.md`](docs/release-notes-2.0.0.md).
 
 ---
 
 ## 📊 Feature Comparison: sito vs. AdGuard Home vs. Pi-hole
 
-| Feature / Capability | **sito** (2.0 rc) | **AdGuard Home** | **Pi-hole (FTL)** |
+| Feature / Capability | **sito** (2.0) | **AdGuard Home** | **Pi-hole (FTL)** |
 |---|---|---|---|
 | **Language & Runtime** | **Rust (edition 2024, zero GC, zero Node.js)** | Go (GC overhead under load) | C (FTL) + PHP Web UI |
 | **Max Cache Throughput** | **≥ 500,000 QPS** (v1.0 reference run: 584k) | ~100,000 QPS | ~50,000 QPS |
@@ -51,7 +65,7 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 
 > Throughput, latency, and memory figures are from the **v1.0.0**
 > reference-hardware run recorded in [docs/benchmarks.md](docs/benchmarks.md).
-> They are historical reference numbers, not a measurement of the 2.0 rc line.
+> They are historical reference numbers, not a measurement of the 2.0 line.
 > Pull requests only compile the Criterion benches; the nightly `bench.yml`
 > comparison is active on GitHub-hosted `ubuntu-24.04` against the committed
 > `github-ubuntu-24.04` baseline and fails above its tolerance. A local
@@ -70,7 +84,7 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 - **Zero-Consensus High Availability:** Real-time master/slave push replication over mTLS WebSockets with Ed25519 cryptographic signatures, a required certificate pin or CA validation (`allow_unpinned_tls` is the explicit no-verification opt-out when neither is configured), shared token authentication, master-loss heartbeat detection, and instant mutation push.
 - **Hardened Security & RBAC:** Audited security posture including setup wizard credential validation, default-authenticated Prometheus `/metrics` (`metrics_auth = true`), trusted proxy X-Forwarded-For verification, Argon2id passwords with BLAKE3-hashed TOTP backup codes and bounded auth maps with active background pruners, cosign-verified self-updates (`update_require_signature = true` by default; SHA-256 archives are still checked), constant-time authentication via `subtle`, parameterized SQL query builders, SSRF protection, ReDoS protection via dense DFA compilation bounds, and systemd sandbox directives.
 - **Robust Telemetry:** Non-blocking query logging to SQLite in WAL mode with real upstream identification and querylog privacy anonymization, Prometheus metrics exposition ([ADR-003](docs/adr/0003-log-store-sqlite-wal.md)), and Grafana dashboard.
-- **Unix & Linux Platform Support:** Engineered for Unix-based operating systems (Linux kernel 5.4+ strongly recommended for production; macOS supported for development) utilizing `SO_REUSEPORT`, `IP_PKTINFO`, and raw POSIX socket file descriptors. Windows is not supported natively.
+- **Unix & Linux Platform Support:** Linux is the supported production and test platform (kernel 5.4+ strongly recommended; CI/release artifacts cover `linux/amd64`, `linux/arm64` and `linux/arm/v7`) using `SO_REUSEPORT`, `IP_PKTINFO` and raw POSIX socket file descriptors. macOS is supported for development builds only: the `pktinfo` and wizard `getifaddrs` paths are compile-gated for Unix but are not CI-covered. Windows is not supported and the UDP/packet-info modules emit a compile error.
 
 ---
 
@@ -113,7 +127,8 @@ Client Query ──▶ [sito-transport] (UDP / TCP / DoT / DoH / DoQ / DoH3)
 
 ### Option 1: Automated One-Line Installer (Linux)
 The examples below install the latest **stable** release (1.9.5). The
-`2.0.0-rc.2` release-candidate line is not published as a stable artifact yet.
+`2.0.0` final tree (workspace version `2.0.0`) is not published as a stable
+artifact until the `v2.0.0` tag is created.
 ```bash
 # Download and inspect the pinned installer, then run it for the same version.
 curl -fsSL https://raw.githubusercontent.com/kubaeror/sito-dns/v1.9.5/contrib/install.sh -o sito-install.sh
@@ -138,11 +153,16 @@ tunnel or a TLS reverse proxy. The server logs a startup warning for each
 exposed listener.
 
 The **2.0 line** already defaults `web.bind` to `127.0.0.1` (config v2 safe
-defaults), but still has no default-deny DNS client ACL: `dns.bind` remains
-`["0.0.0.0", "::"]`. A DNS client ACL remains future work. New 2.0 installs
-should keep the loopback admin bind; upgraded v1 files keep their old bind
-unless `--adopt-safe-defaults` is used. See the
-[2.0 migration guide](docs/2.0-migration.md).
+defaults) and adds the ADR-0011 source-address DNS client ACL. Only a fresh
+install completed through the first-boot wizard starts with
+`clients.default_policy = "deny"`; its **Client Access Control** step preselects
+loopback only and requires you to choose the client networks. Upgrades keep the
+compatibility default `default_policy = "allow"`, and `dns.bind` remains
+`["0.0.0.0", "::"]`, so keep the firewall guidance until you configure
+`[clients.acl]`. New 2.0 installs should keep the loopback admin bind; upgraded
+v1 files keep their old bind unless `--adopt-safe-defaults` is used. See the
+[2.0 migration guide](docs/2.0-migration.md) and the
+[ACL reference](docs/configuration-reference.md#clientsacl--dns-client-admission).
 
 ### Option 2: Docker / Docker Compose
 ```yaml
@@ -189,15 +209,15 @@ Docker can forward the port, and publish it only on loopback:
 `-p 127.0.0.1:8080:8080`. Use an SSH tunnel or a TLS reverse proxy for remote
 access. See [Docker Compose deployment](docs/installation.md#4-docker-compose-deployment).
 
-### Option 3: Manual Binary Build (2.0 rc)
-This builds the current `2.0.0-rc.2` release-candidate line, which uses config v2
-and rejects a v1 `config.toml` until it is migrated. For a stable production
-install, use the pinned 1.9.5 installer or image above and follow the
-[2.0 migration guide](docs/2.0-migration.md) when moving to 2.0.
+### Option 3: Manual Binary Build (2.0)
+This builds the current `2.0.0` final tree (workspace version `2.0.0`),
+which uses config v2 and rejects a v1 `config.toml` until it is migrated. For a
+stable production install, use the pinned 1.9.5 installer or image above and
+follow the [2.0 migration guide](docs/2.0-migration.md) when moving to 2.0.
 
 ```bash
 # Build release binary with embedded Web UI, HA replication and mimalloc allocator
-cargo build --release --locked --features "embed-ui,ha,mimalloc"
+cargo build --release --locked -p sito --features "embed-ui,ha,mimalloc"
 
 # Verify configuration (if an existing config.toml is provided)
 ./target/release/sito check-config --config /etc/sito/config.toml
@@ -215,7 +235,7 @@ The command above matches the official release archives and container image,
 which are built with `embed-ui,ha,mimalloc`. HA is **opt-in** for source builds:
 omit `ha` if you intentionally want a no-HA binary. A no-HA `sito` still runs as
 a master, but rejects `[ha]` and `server.role = "slave"` and answers
-`/api/v1/ha/*` with `501 ha_not_supported`; `sito ha gen-certs` is not present.
+`/api/v2/ha/*` with `501 ha_not_supported`; `sito ha gen-certs` is not present.
 
 ### 🧙 First-Time Setup Wizard
 On a fresh installation without a configuration file, **sito** starts in **setup-pending mode** on port `8080` (DNS listener ports 53/853/443 remain closed until initial setup is confirmed).
@@ -227,6 +247,10 @@ Open **`http://<server-ip>:8080`** from a trusted LAN host (or through an SSH tu
 * **Cache & DNSSEC:** Tune in-memory cache and cryptographic DNSSEC validation.
 * **Filtering:** Choose blocking modes, enable CNAME cloaking defense, and subscribe to popular blocklists (OISD, StevenBlack, HaGeZi).
 * **Web Panel & Statistics:** Configure web bind and retention policies.
+
+The wizard does not create client groups or enable parental controls; groups
+and their filters are configured after setup, and parental control stays off
+unless you enable it per group (see [parental controls](docs/parental-controls.md)).
 
 While setup is pending, the server prints a one-time setup token to the console. Open `/wizard?setup_token=<token>` (or send the `X-Setup-Token` header). Login, API tokens and every non-wizard route stay disabled until setup completes, including when `config.toml` exists but `users.toml` still contains the bootstrap `admin` / `adminadmin` credential.
 
@@ -253,9 +277,11 @@ Swagger UI / OpenAPI documentation is available at `http://localhost:8080/api/do
 
 ## 📖 Comprehensive Documentation
 
-* **[2.0 Migration Guide](docs/2.0-migration.md):** Stable 1.9.5 → 2.0 rc upgrade, breaking-change IDs, config/API/DB/HA boundary, and rollback.
+* **[2.0.0 Release Notes](docs/release-notes-2.0.0.md):** Final feature set, BC-1..BC-12, upgrade/rollback, verification evidence status and accepted residuals.
+* **[2.0 Migration Guide](docs/2.0-migration.md):** Stable 1.9.5 → 2.0 upgrade, breaking-change IDs, config/API/DB/HA boundary, and rollback.
 * **[Installation Guide](docs/installation.md):** Step-by-step setup for Linux systemd, Docker, Docker Compose, and HA macvlan.
 * **[Configuration Reference](docs/configuration-reference.md):** Exhaustive documentation of every TOML configuration key, default and hot-reload/restart behavior. See also [Config v2](docs/config-v2.md) and the [2.0 public API diff](docs/2.0-public-api-diff.md).
+* **[Parental Controls](docs/parental-controls.md):** Per-client-group `adult`/`gambling` category blocking, bundled-data limits, manual catalog lists, `[integrations.lists]` coverage, and off-by-default/HA/audit rules.
 * **[Benchmarking Report](docs/benchmarks.md):** Empirical benchmark results vs. Plan Section 16.1 and ADR-0008 contracts.
 * **[Performance Tuning Guide](docs/performance.md):** Kernel sysctl parameters, NIC RSS hashing, and PGO instructions.
 * **[Security Review & Threat Model](docs/security-audit.md):** Security vectors, SSRF allowlists, ReDoS DFA bounds, and constant-time auth.

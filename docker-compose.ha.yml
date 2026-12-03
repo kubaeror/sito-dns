@@ -49,7 +49,7 @@
 # ready (mTLS/key permissions, listener bind, initial slave handshake), so a
 # healthy DNS probe can no longer mask a broken HA node. Check
 # `docker inspect --format '{{json .State.Health}}' sito-master` and
-# GET /api/v1/ha/status (`ready` / `readiness_reason`) for the cause.
+# GET /api/v2/ha/status (`ready` / `readiness_reason`) for the cause.
 #
 # DHCP CONFIGURATION (MikroTik RouterOS Option 6):
 # Configure RouterOS DHCP server to hand out both redundant DNS IPs:
@@ -67,6 +67,11 @@ services:
   # ---------------------------------------------------------------------------
   sito-master:
     # Pinned release image; pin the digest as well for reproducible deploys.
+    # The image entrypoint migrates an existing v1 config.toml and then runs
+    # `sito db migrate` before the server when the stats DB needs it. Set
+    # SITO_NO_MIGRATE=1 to skip only the database step and keep the fail-closed
+    # startup policy for a controlled upgrade; SITO_NO_CONFIG_MIGRATE=1 fails
+    # closed on a v1 config.
     image: ghcr.io/kubaeror/sito-dns:1.9.5
     container_name: sito-master
     cap_add:

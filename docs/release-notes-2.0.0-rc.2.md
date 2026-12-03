@@ -12,8 +12,8 @@ tag must not move. Use an explicit version/tag for evaluation.
 - **Database:** the 1.9.x SQLite schema remains readable/usable; there is no new
   schema migration command in this release
 - **HA:** protocol v2; a coordinated cluster upgrade is required
-- **API:** `/api/v1` remains canonical; `/api/v2` and a compatibility facade are
-  not part of this release
+- **API:** `/api/v1` was canonical for rc.2; the final 2.0 line mounts `/api/v2`
+  only (see the migration guide)
 
 ## Highlights
 
@@ -31,6 +31,12 @@ tag must not move. Use an explicit version/tag for evaluation.
   re-clamping and per-transport oversize truncation.
 - HA protocol v2 with signed config digest/signing-key fingerprint, explicit v1
   rejection, truthful publish outcomes and bounded queues/history.
+- Opt-in HA automatic promotion (ADR-0010, default `false`): witness lease,
+  pre-publish quiesce, hello-only reconciliation, durable self-fencing,
+  `promotion` status, bounded-label metrics/audit events and the local
+  `confirm-promotion`/`clear-fence` CLI. The witness is a single point of
+  availability: an outage fences the master after the TTL and blocks promotion
+  until it returns, while DNS keeps serving the last snapshot.
 - Self-service password/2FA for every role; session-bound re-authentication for
   sensitive Admin mutations; bounded Argon2 work.
 - OpenAPI security/tag/path coverage, fail-closed config apply, `no-store` API
@@ -61,7 +67,7 @@ WebSocket `?token=` removal, and the updater/validation tightening.
    sudo sito check-config --config /etc/sito/config.toml
    ```
 
-4. Start 2.0 and verify DNS, `/health`, and authenticated `/api/v1/status`.
+4. Start 2.0 and verify DNS, `/health`, and authenticated `/api/v2/status`.
 5. HA only: follow the coordinated v1→v2 procedure in
    [`docs/runbook-ha.md`](runbook-ha.md#7-ha-protocol-v2-upgrade-and-downgrade).
    Move the v1 `ha_state.toml`/`ha_watermark.toml` aside after backing them up;
@@ -132,12 +138,35 @@ See [`docs/release-verification.md`](release-verification.md) and the
   full 24-hour checklist is not a blocker for this RC by operator decision.
 - **DNAME (P1-1)** remains a documented DNSSEC residual; the validator fails
   closed. See the security review for the risk acceptance.
-- **SQLite schema/PII migration and API v2** are deferred; `/api/v1` is
-  canonical and the 1.9.x schema is compatibility-only.
-- **Weighted upstream balancing**, a second proof for user/token deletion,
-  edit-time read-only HA enforcement and per-client upstream metric pruning are
-  deferred.
+- **SQLite schema/PII migration and API v2** were deferred for rc.2; both
+  shipped in the final 2.0 line (`sito db migrate`, `/api/v2` only). The 1.9.x
+  schema remains compatibility-only.
+- **Weighted upstream balancing and edit-time read-only HA enforcement** were
+  deferred for rc.2 and shipped in the final 2.0 line. Per-client upstream
+  metric pruning also landed with the upstream metrics work.
 - **Query-log anonymization** is forward-only; historical rows are not rewritten.
+- **Dirty/reopen guard is delivered but off by default; `stats_watermark` is
+  diagnostic (B7).** Retention writes the watermark for progress diagnostics and
+  v1.9 schema compatibility but never reads it to skip rows. Late/backdated rows
+  leave one `closed_hour_insert` marker per hour in the additive
+  `stats_dirty_hours` table; the next sweep re-aggregates and **replaces** the
+  hour rollup exactly once. `stats.watermark_skip = false` is the supported
+  default: the optional guard may skip only a closed, not-dirty, row-free
+  candidate, keeps `MIN(ts)` discovery, does not enumerate empty hours and
+  claims **no speedup**. A missing/unexpected marker table falls back to the
+  full sweep. The `--keep-aggregates` clear is unchanged and does not use the
+  skip; its documented deleted-rollup exception still applies. See
+  [migration §10.1](2.0-migration.md#101-backendstats-residual-b7).
+- **Superseded in 2.0.0 — a TTL-only live cache apply was cold by design in
+  rc.2 (B8).** 2.0.0 delivers warm lazy re-clamping; this item is kept as
+  historical rc.2 behavior only. In rc.2 the runtime apply advanced the
+  cache-policy epoch instead of re-clamping warm
+  entries, so old-generation entries are unservable and the cache refills; new
+  inserts use the new TTL policy. `DnsCache::update_config` keeps the warm
+  re-clamp for direct cache users. Expect a transient hit-rate drop only; there
+  is no correctness issue. See
+  [migration §10.2](2.0-migration.md#102-ttl-only-cache-applies-keep-warm-entries-b8)
+  and the [cache configuration reference](configuration-reference.md#4-dnscache--caching-layer).
 - **Release-image vulnerability scanning** covers linux/amd64 only; arm64/armv7
   are executed by artifact E2E. Root-gated HA ownership checks are manual.
 - **In-app update locking** is process-wide; a cross-process file lock is

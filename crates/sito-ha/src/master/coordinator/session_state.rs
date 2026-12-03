@@ -16,6 +16,8 @@ pub(super) struct HelloFields {
     pub token: Option<String>,
     pub role: Option<String>,
     pub protocol_version: Option<u32>,
+    /// Applied signed-payload hash advertised by the slave, if any.
+    pub have_bundle_hash: Option<String>,
 }
 
 /// The per-connection identity and negotiated state.
@@ -25,15 +27,22 @@ pub(super) struct SessionState {
     pub peer_addr: SocketAddr,
     pub capabilities: Vec<String>,
     pub have_version: u64,
+    pub have_term: u64,
+    pub have_bundle_hash: Option<String>,
+    pub peer_certificate_fingerprint: Option<String>,
 }
 
 impl SessionState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         slave_instance: String,
         connection_id: u64,
         peer_addr: SocketAddr,
         capabilities: Vec<String>,
         have_version: u64,
+        have_term: u64,
+        have_bundle_hash: Option<String>,
+        peer_certificate_fingerprint: Option<String>,
     ) -> Self {
         Self {
             slave_instance,
@@ -41,6 +50,9 @@ impl SessionState {
             peer_addr,
             capabilities,
             have_version,
+            have_term,
+            have_bundle_hash,
+            peer_certificate_fingerprint,
         }
     }
 }
@@ -66,11 +78,27 @@ impl<'a> SessionMachine<'a> {
     /// operator-facing, actionable `protocol_mismatch: ...` explanation where
     /// applicable. A rejected peer is never registered and never affects the
     /// coordinator's own readiness; the listener keeps serving other slaves.
+    #[cfg(test)]
     pub(super) fn admit(
         coordinator: &'a MasterCoordinator,
         peer_addr: SocketAddr,
         hello: HelloFields,
     ) -> Result<Self, String> {
+        Self::admit_with_peer_certificate(coordinator, peer_addr, hello, None)
+    }
+
+    pub(super) fn admit_with_peer_certificate(
+        coordinator: &'a MasterCoordinator,
+        peer_addr: SocketAddr,
+        hello: HelloFields,
+        peer_certificate_fingerprint: Option<String>,
+    ) -> Result<Self, String> {
+        if !coordinator.is_accepting_sessions() {
+            return Err(format!(
+                "{}: the master is read-only; new slave sessions are refused",
+                coordinator.session_refusal_reason()
+            ));
+        }
         let HelloFields {
             instance: slave_instance,
             have_version,
@@ -79,6 +107,7 @@ impl<'a> SessionMachine<'a> {
             token,
             role,
             protocol_version,
+            have_bundle_hash,
         } = hello;
 
         // Protocol version negotiation: a Hello without the field comes from a
@@ -134,9 +163,23 @@ impl<'a> SessionMachine<'a> {
         info!(
             instance = %slave_instance,
             have_version,
+            have_bundle_hash = ?have_bundle_hash,
             peer = %peer_addr,
             "Received authenticated Hello from replica slave"
         );
+
+        if coordinator.acl_enforcement.load(Ordering::SeqCst)
+            && !capabilities
+                .iter()
+                .any(|capability| capability == crate::protocol::CAPABILITY_CLIENT_ACL)
+        {
+            warn!(
+                instance = %slave_instance,
+                peer = %peer_addr,
+                "acl_capability_missing: connected slave does not advertise the '{}' capability while this master enforces a default-deny DNS client ACL; the slave would serve denied clients. Upgrade the slave or keep clients.default_policy = \"allow\"",
+                crate::protocol::CAPABILITY_CLIENT_ACL
+            );
+        }
 
         // Reject implausible peer versions before they can influence the local
         // sequence. An authenticated replica reporting `u64::MAX` (or any
@@ -202,6 +245,15 @@ impl<'a> SessionMachine<'a> {
         }
 
         let ping_secs = coordinator.ping_interval_secs.max(1);
+        // A Hello after the reconcile window that is ahead of this master is a
+        // late ahead peer. Queue it for the promotion engine, which latches it
+        // and suppresses every push to it.
+        coordinator.record_late_peer_report(
+            &slave_instance,
+            have_version,
+            have_term,
+            have_bundle_hash.clone(),
+        );
         let state = SessionState::new(
             slave_instance,
             coordinator
@@ -210,6 +262,9 @@ impl<'a> SessionMachine<'a> {
             peer_addr,
             capabilities,
             have_version,
+            have_term,
+            have_bundle_hash,
+            peer_certificate_fingerprint,
         );
         Ok(Self {
             coordinator,
@@ -250,6 +305,9 @@ impl<'a> SessionMachine<'a> {
                     last_stats: None,
                     sender: tx.clone(),
                     capabilities: self.state.capabilities.clone(),
+                    have_term: self.state.have_term,
+                    have_version: self.state.have_version,
+                    have_bundle_hash: self.state.have_bundle_hash.clone(),
                     connection_id,
                 },
             );
@@ -260,6 +318,43 @@ impl<'a> SessionMachine<'a> {
             self.coordinator
                 .metrics
                 .set_ha_config_version(slave_instance, 0.0);
+            if let Some(fingerprint) = self.state.peer_certificate_fingerprint.clone() {
+                sito_core::sync::lock_or_recover(&self.coordinator.peer_certificate_fingerprints)
+                    .insert((slave_instance.clone(), connection_id), fingerprint);
+            }
+        }
+
+        // A node that is read-only/quiescing/fenced must not replicate, even if
+        // it accepted the TCP/WebSocket handshake before the gate closed.
+        if !self.coordinator.is_serving() {
+            info!(
+                instance = %slave_instance,
+                "Master is not serving replication; refusing to enqueue a push"
+            );
+            return rx;
+        }
+
+        // A latched late-ahead peer is never overwritten and receives no push.
+        if self.coordinator.is_late_peer_latched(slave_instance) {
+            info!(
+                instance = %slave_instance,
+                "Slave is latched as a late ahead peer; no push will be queued"
+            );
+            return rx;
+        }
+
+        // Hello-only reconciliation mode accepts the connection and records
+        // the peer's report but sends no `ConfigPush`: a forked slave must not
+        // apply a pending bundle before the window's checks complete.
+        if self.coordinator.is_hello_only() {
+            info!(
+                instance = %slave_instance,
+                have_version = self.state.have_version,
+                have_term = self.state.have_term,
+                have_bundle_hash = ?self.state.have_bundle_hash,
+                "Reconciliation window: registered hello-only slave; no push queued"
+            );
+            return rx;
         }
 
         // Always enqueue the current push on connect; a slave that is already

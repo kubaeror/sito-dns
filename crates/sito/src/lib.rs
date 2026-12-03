@@ -3,6 +3,11 @@
 //! Fast, memory-efficient, filtering DNS resolver server and CLI.
 
 pub mod cli;
+pub mod config_auto_migrate;
+pub mod container_entrypoint;
+mod db_anonymize;
+mod db_maintenance;
+mod db_startup;
 pub mod logging;
 pub mod pipeline;
 pub mod server;
@@ -28,7 +33,6 @@ mod tests {
     use sito_rewrites::{RewriteTable, RewritesConfig};
     use sito_transport::QueryHandler;
     use sito_upstream::{BootstrapResolver, UpstreamManager};
-    use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::str::FromStr;
     use std::sync::Arc;
@@ -290,7 +294,7 @@ mod tests {
             .await
             .unwrap();
         let upstream_log = logs
-            .entries
+            .items
             .iter()
             .find(|e| e.qname == "example.com")
             .expect("should find example.com query log");
@@ -501,6 +505,7 @@ mod tests {
                     ignore_stats: true,
                     use_global_upstreams: false,
                     upstreams: Some(vec![addr_a.to_string()]),
+                    upstream_weights: Default::default(),
                     trusted: false,
                 },
                 ClientEntryConfig {
@@ -511,6 +516,7 @@ mod tests {
                     ignore_stats: false,
                     use_global_upstreams: false,
                     upstreams: Some(vec![addr_b.to_string()]),
+                    upstream_weights: Default::default(),
                     trusted: false,
                 },
             ],
@@ -520,9 +526,13 @@ mod tests {
         // Build the map exactly as the server does, instead of hand-keying it:
         // the production key is an inherited-upstream fingerprint, and a plain
         // `servers.join(",")` lookup silently falls back to the global manager.
-        let scoped = crate::server::build_scoped_upstreams(&base, &clients_cfg, &HashMap::new())
-            .await
-            .expect("the production scoped-upstream builder must accept valid scopes");
+        let scoped = crate::server::build_scoped_upstreams(
+            &base,
+            &clients_cfg,
+            &crate::server::ScopedUpstreams::default(),
+        )
+        .await
+        .expect("the production scoped-upstream builder must accept valid scopes");
 
         let filter =
             Arc::new(HostsFilterEngine::init(base.filtering.clone(), temp_dir.clone()).await);
@@ -550,7 +560,7 @@ mod tests {
             Arc::new(arc_swap::ArcSwap::new(rewrites.clone())),
             Arc::new(AtomicUsize::new(0)),
         )
-        .with_scoped_upstreams(Arc::new(scoped))
+        .with_scoped_upstreams(Arc::new(scoped.managers))
         .with_stats(writer.sender(), metrics.clone());
 
         assert_eq!(
@@ -737,8 +747,9 @@ mod tests {
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-        let server_task =
-            tokio::spawn(async move { run_server_with_shutdown(config, Some(shutdown_rx)).await });
+        let server_task = tokio::spawn(async move {
+            Box::pin(run_server_with_shutdown(config, Some(shutdown_rx))).await
+        });
 
         // Verify listener responds via UDP with retry loop (allowing server time to finish startup on busy CI runners)
         let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -792,7 +803,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                !logs.entries.is_empty(),
+                !logs.items.is_empty(),
                 "Query log batch should be flushed on graceful shutdown"
             );
         }
@@ -946,7 +957,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let server_config = config.clone();
         let server_task = tokio::spawn(async move {
-            run_server_with_shutdown(server_config, Some(shutdown_rx)).await
+            Box::pin(run_server_with_shutdown(server_config, Some(shutdown_rx))).await
         });
 
         // Wait for the initial listener to come up.

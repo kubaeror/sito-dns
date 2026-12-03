@@ -90,11 +90,11 @@ async fn filter_list_dto(ctx: &ServerContext, list: &FilterListConfig) -> Filter
 
 #[utoipa::path(
     get,
-    path = "/api/v1/filtering/status",
+    path = "/api/v2/filtering/status",
     responses(
         (status = 200, description = "Filter engine lifecycle and per-list health", body = FilterStatusDto),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -127,11 +127,11 @@ pub async fn get_filtering_status(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/filtering/lists",
+    path = "/api/v2/filtering/lists",
     responses(
         (status = 200, description = "Subscription lists retrieved with real rule counts", body = Vec<FilterListDto>),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -150,11 +150,11 @@ pub async fn get_filter_lists(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/integrations/lists",
+    path = "/api/v2/integrations/lists",
     responses(
         (status = 200, description = "Runtime state of every curated parental/service category", body = Vec<IntegrationListStatusDto>),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Integrations",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -175,15 +175,16 @@ pub async fn get_integration_lists(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/integrations/lists/{category}/refresh",
+    path = "/api/v2/integrations/lists/{category}/refresh",
     params(("category" = String, Path, description = "Curated category id (case-insensitive)")),
     responses(
         (status = 200, description = "Category force-refreshed; the >50% shrink guard is bypassed", body = IntegrationListStatusDto),
-        (status = 400, description = "Downloaded content could not be applied"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
-        (status = 404, description = "Category is not configured in [integrations.lists]"),
-        (status = 502, description = "Source could not be fetched")
+        (status = 400, description = "Downloaded content could not be applied", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 404, description = "Category is not configured in [integrations.lists]", body = ProblemDetails),
+        (status = 500, description = "The category state could not be read after refresh", body = ProblemDetails),
+        (status = 502, description = "Source could not be fetched", body = ProblemDetails)
     ),
     tag = "Integrations",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -283,13 +284,15 @@ pub async fn refresh_integration_list(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/filtering/lists",
+    path = "/api/v2/filtering/lists",
     request_body = AddFilterListRequest,
     responses(
         (status = 201, description = "Filter list added", body = FilterListDto),
-        (status = 400, description = "Bad Request"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "Bad Request", body = ProblemDetails),
+        (status = 409, description = "Filter list already exists", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Filter configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -333,14 +336,17 @@ pub async fn add_filter_list(
 
 #[utoipa::path(
     put,
-    path = "/api/v1/filtering/lists/{id}",
+    path = "/api/v2/filtering/lists/{id}",
     request_body = UpdateFilterListRequest,
     params(("id" = usize, Path, description = "Filter list index ID")),
     responses(
         (status = 200, description = "Filter list updated", body = FilterListDto),
-        (status = 404, description = "Not Found"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "Invalid list name or URL", body = ProblemDetails),
+        (status = 404, description = "Not Found", body = ProblemDetails),
+        (status = 409, description = "List name already exists, or a client group still references the list", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Filter configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -407,13 +413,15 @@ pub async fn update_filter_list(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/filtering/lists/{id}",
+    path = "/api/v2/filtering/lists/{id}",
     params(("id" = usize, Path, description = "Filter list index ID")),
     responses(
         (status = 200, description = "Filter list deleted", body = GenericMessageResponse),
-        (status = 404, description = "Not Found"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 404, description = "Not Found", body = ProblemDetails),
+        (status = 409, description = "A client group still references the list", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Filter configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -447,11 +455,12 @@ pub async fn delete_filter_list(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/filtering/refresh",
+    path = "/api/v2/filtering/refresh",
     responses(
         (status = 200, description = "Filter lists refreshed", body = GenericMessageResponse),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Refresh failed", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -498,11 +507,11 @@ pub async fn refresh_filtering(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/filtering/rules",
+    path = "/api/v2/filtering/rules",
     responses(
         (status = 200, description = "Custom rules retrieved", body = CustomRulesDto),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -519,12 +528,14 @@ pub async fn get_filtering_rules(
 
 #[utoipa::path(
     put,
-    path = "/api/v1/filtering/rules",
+    path = "/api/v2/filtering/rules",
     request_body = CustomRulesDto,
     responses(
         (status = 200, description = "Custom rules updated", body = CustomRulesDto),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "Configuration exceeds the HA replication bundle limit and was not applied", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Filter configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -547,13 +558,13 @@ pub async fn set_filtering_rules(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/filtering/check",
+    path = "/api/v2/filtering/check",
     request_body = FilterCheckRequest,
     responses(
         (status = 200, description = "Filtering check result simulated", body = FilterCheckResponse),
-        (status = 400, description = "Bad Request"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "Bad Request", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Filtering",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -643,6 +654,7 @@ mod tests {
             username: "operator".to_string(),
             role: Role::Operator,
             token_id: None,
+            owner: None,
         })
     }
 
@@ -699,6 +711,110 @@ mod tests {
         let missing = dtos.iter().find(|d| d.name == "Missing").unwrap();
         assert_eq!(local.rule_count, 3);
         assert_eq!(missing.rule_count, 0);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Route-level coverage for `POST /api/v2/filtering/refresh`: a successful
+    /// refresh reports the compiled rules, and a failed staged load returns
+    /// 500 while the previous snapshot stays live.
+    #[tokio::test]
+    async fn test_filtering_refresh_route_success_and_failure() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let temp_dir = crate::test_support::temp_dir("sito_filter_refresh_route");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        // Rotate the bootstrap password so the setup gate lets API requests
+        // reach the normal auth layer.
+        ctx.auth_mgr
+            .update_user_password("admin", "TestPassword123!")
+            .await;
+        let token = ctx
+            .auth_mgr
+            .create_token("filter-refresh-test", Role::Operator, None)
+            .await
+            .expect("create operator token")
+            .1
+            .token;
+
+        let list_path = temp_dir.join("refresh.txt");
+        tokio::fs::write(&list_path, "||refresh.example^\n")
+            .await
+            .unwrap();
+        let mut config = (**ctx.config.load()).clone();
+        config.server.data_dir = temp_dir.clone();
+        config.filtering.enabled = true;
+        config.filtering.lists = vec![FilterListConfig {
+            name: "refresh".to_string(),
+            url: format!("file://{}", list_path.display()),
+            enabled: true,
+            refresh_hours: None,
+        }];
+        ctx.set_config(config);
+
+        let app = crate::create_router(ctx.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/filtering/refresh")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let message: GenericMessageResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            message.message.contains("1 active rules compiled"),
+            "unexpected refresh response: {message:?}"
+        );
+        assert_eq!(ctx.filter.rule_count(), 1);
+
+        // Two rules under a max_rules cap of one makes the staged load fail.
+        // The route returns 500 and the previously published rule survives.
+        let failing_path = temp_dir.join("refresh-fail.txt");
+        tokio::fs::write(&failing_path, "||one.example^\n||two.example^\n")
+            .await
+            .unwrap();
+        let mut failing = (**ctx.config.load()).clone();
+        failing.filtering.max_rules = 1;
+        failing.filtering.lists = vec![FilterListConfig {
+            name: "refresh-fail".to_string(),
+            url: format!("file://{}", failing_path.display()),
+            enabled: true,
+            refresh_hours: None,
+        }];
+        ctx.set_config(failing);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/filtering/refresh")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let problem: ProblemDetails = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            problem.detail.contains("Refresh failed"),
+            "unexpected refresh failure: {problem:?}"
+        );
+        assert_eq!(
+            ctx.filter.rule_count(),
+            1,
+            "a failed refresh must retain the previous snapshot"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -869,7 +985,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/integrations/lists")
+                    .uri("/api/v2/integrations/lists")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -883,7 +999,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/integrations/lists/adult/refresh")
+                    .uri("/api/v2/integrations/lists/adult/refresh")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -895,7 +1011,7 @@ mod tests {
             let response = app
                 .oneshot(
                     Request::builder()
-                        .uri("/api/v1/integrations/lists")
+                        .uri("/api/v2/integrations/lists")
                         .header(header::AUTHORIZATION, format!("Bearer {token}"))
                         .body(Body::empty())
                         .unwrap(),
@@ -921,7 +1037,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/integrations/lists/Adult/refresh")
+                    .uri("/api/v2/integrations/lists/Adult/refresh")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -944,7 +1060,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/integrations/lists/unknown/refresh")
+                    .uri("/api/v2/integrations/lists/unknown/refresh")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -959,7 +1075,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/integrations/lists/gambling/refresh")
+                    .uri("/api/v2/integrations/lists/gambling/refresh")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -980,7 +1096,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/integrations/lists/services/refresh")
+                    .uri("/api/v2/integrations/lists/services/refresh")
                     .header(header::AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -1026,6 +1142,7 @@ mod tests {
                 username: "viewer".to_string(),
                 role: Role::Viewer,
                 token_id: None,
+                owner: None,
             }),
             State(ctx.clone()),
         )

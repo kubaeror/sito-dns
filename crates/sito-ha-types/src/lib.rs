@@ -6,17 +6,28 @@
 
 pub mod bundle;
 pub mod config;
+pub mod distribution;
 pub mod error;
+pub mod hash;
 pub mod protocol;
 pub mod readiness;
 pub mod status;
 
 pub use bundle::{AppliedWatermark, ConfigBundle, FilterListMetadata};
 pub use config::HaConfig;
+pub use distribution::{
+    CAPABILITY_STATE_DISTRIBUTION, CertificateBundle, DISTRIBUTION_PHASE_PUBLIC_ARTIFACTS,
+    DISTRIBUTION_SCHEMA, StateDistributionManifest, StateDistributionPayload,
+};
 pub use error::HaError;
+pub use hash::{
+    BundleHashError, normalize_blake3_hash, normalize_bundle_hash, normalize_optional_hash,
+};
 pub use protocol::{AckConflict, HaMessage, PROTOCOL_VERSION, UpstreamReport};
 pub use readiness::{HaReadiness, HaReadinessState};
-pub use status::{PublishOutcome, ResyncOutcome, SlaveState, SlaveStatsSummary, SlaveSummary};
+pub use status::{
+    PublicationState, PublishOutcome, ResyncOutcome, SlaveState, SlaveStatsSummary, SlaveSummary,
+};
 
 /// Parses a 32-byte Ed25519 public key from hex or standard base64.
 ///

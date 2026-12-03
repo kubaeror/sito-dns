@@ -23,17 +23,27 @@
 //! families). Sharding by label would add memory/indirection without removing
 //! the per-label serialization that the exposition requires, so the per-label
 //! mutex is kept deliberately. `metrics_bench` records the single-threaded
-//! per-update cost of `observe_query_duration("allowed", ...)`; the actual
-//! contention evidence is `test_histogram_concurrent_updates_are_not_lost`,
-//! which pins losslessness for same-label writers.
+//! per-update cost of `observe_query_duration("allowed", ...)` and a
+//! multi-threaded same-label contended throughput group; the losslessness
+//! guarantee is pinned by `test_histogram_concurrent_updates_are_not_lost`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::fmt::Write;
 #[cfg(test)]
 use std::sync::PoisonError;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+use crate::RetentionReport;
+mod labels;
+mod observe;
+mod render;
+
+use labels::{
+    bounded_distribution_reason, bounded_distribution_result, bounded_promotion_op,
+    bounded_promotion_reason, bounded_promotion_result,
+};
+use observe::{increment_counter, observe_histogram};
 
 /// Standard latency buckets for DNS query duration and upstream RTT (in seconds).
 const LATENCY_BUCKETS: &[f64] = &[
@@ -84,6 +94,8 @@ impl HistogramState {
 type Counter = Arc<AtomicU64>;
 /// Map of interned-label counters.
 type CounterMap<K> = RwLock<HashMap<K, Counter>>;
+/// Rendered (label, label, label, count) tuple for three-label families.
+type ThreeLabelCount = (Arc<str>, Arc<str>, Arc<str>, u64);
 /// Map of interned-label histograms; only the first observation for a label
 /// allocates and takes the outer write lock.
 type HistogramMap = RwLock<HashMap<u32, Arc<Mutex<HistogramState>>>>;
@@ -100,6 +112,12 @@ struct InternerState {
 const MAX_INTERNER_LABELS: usize = 4_096;
 /// Label value used once [`MAX_INTERNER_LABELS`] is reached.
 const INTERNER_OVERFLOW_LABEL: &str = "__other__";
+
+/// Maximum distinct `prefix` label values on
+/// `sito_dns_acl_matched_prefix_total`. Prefixes come from operator
+/// configuration, but opted-in client entry ids are not covered by the 1024
+/// explicit-list cap, so the exporter collapses beyond this many.
+const MAX_ACL_PREFIX_LABELS: usize = 256;
 
 /// Maximum distinct upstream labels in `sito_dnssec_bogus_total`.
 ///
@@ -219,12 +237,25 @@ fn bounded_qtype(qtype: u16) -> u16 {
 /// only assigned (and a `String` only allocated) when a label value is seen for
 /// the first time. This keeps the DNS hot path free of per-query `format!` /
 /// `to_string()` calls.
-#[derive(Default)]
 struct LabelInterner {
+    cap: usize,
     state: RwLock<InternerState>,
 }
 
+impl Default for LabelInterner {
+    fn default() -> Self {
+        Self::new(MAX_INTERNER_LABELS)
+    }
+}
+
 impl LabelInterner {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            state: RwLock::new(InternerState::default()),
+        }
+    }
+
     fn intern(&self, value: &str) -> u32 {
         if let Ok(state) = self.state.read()
             && let Some(&id) = state.ids.get(value)
@@ -238,7 +269,7 @@ impl LabelInterner {
         }
         // Collapse new values into a single overflow label once the cap is
         // reached; existing (known) labels keep their ids.
-        let value = if state.labels.len() >= MAX_INTERNER_LABELS {
+        let value = if state.labels.len() >= self.cap {
             INTERNER_OVERFLOW_LABEL
         } else {
             value
@@ -270,52 +301,6 @@ impl LabelInterner {
     }
 }
 
-/// Increments the counter for `key`, creating it on first use.
-///
-/// The common path only takes a shared read lock; the write lock is taken once
-/// per distinct key (cardinality is bounded by the label sets in use).
-fn increment_counter<K>(map: &CounterMap<K>, key: K)
-where
-    K: std::hash::Hash + Eq,
-{
-    if let Ok(guard) = map.read()
-        && let Some(counter) = guard.get(&key)
-    {
-        counter.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-
-    let mut guard = sito_core::sync::write_or_recover(map);
-    guard
-        .entry(key)
-        .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-/// Observes `value` in the histogram for interned label id `id`.
-///
-/// The map lookup takes a shared lock on the hot path; the per-label mutex is
-/// then held only for [`HistogramState::observe`]'s fixed bucket loop. See the
-/// module documentation for why per-verdict/per-upstream serialization is
-/// bounded and preferable to sharding this small state.
-fn observe_histogram(map: &HistogramMap, id: u32, value: f64) {
-    let histogram = {
-        if let Ok(guard) = map.read()
-            && let Some(histogram) = guard.get(&id)
-        {
-            Arc::clone(histogram)
-        } else {
-            let mut guard = sito_core::sync::write_or_recover(map);
-            Arc::clone(
-                guard
-                    .entry(id)
-                    .or_insert_with(|| Arc::new(Mutex::new(HistogramState::new()))),
-            )
-        }
-    };
-    sito_core::sync::lock_or_recover(&histogram).observe(value);
-}
-
 /// Thread-safe registry maintaining all Prometheus metrics specified in Table 14.2.
 #[derive(Clone)]
 pub struct MetricsRegistry {
@@ -328,11 +313,14 @@ pub struct MetricsRegistry {
     upstream_rtt: Arc<HistogramMap>,
     /// (upstream id, kind id) -> error count
     upstream_errors: Arc<CounterMap<(u32, u32)>>,
+    /// upstream id -> cancelled-attempt count
+    upstream_cancelled: Arc<CounterMap<u32>>,
     /// upstream id -> health gauge (f64 bits)
     upstream_health: Arc<RwLock<HashMap<u32, AtomicU64>>>,
     cache_hits: Arc<AtomicU64>,
     cache_misses: Arc<AtomicU64>,
     cache_size_bytes: Arc<AtomicI64>,
+    cache_ttl_reclamps: Arc<AtomicU64>,
     dnssec_key_cache_hits: Arc<AtomicU64>,
     dnssec_key_cache_misses: Arc<AtomicU64>,
     dnssec_validations_secure: Arc<AtomicU64>,
@@ -344,6 +332,15 @@ pub struct MetricsRegistry {
     cache_stale_served: Arc<AtomicU64>,
     dnssec_bogus: Arc<Mutex<BTreeMap<String, u64>>>,
     clients_identified: Arc<CounterMap<u32>>,
+    /// (action id, reason id, family id) -> count (ADR-0011).
+    acl_decisions: Arc<CounterMap<(u32, u32, u32)>>,
+    /// (action id, prefix id, family id) -> count (ADR-0011). The prefix
+    /// interner is dedicated and capped so entry-derived ids stay bounded.
+    acl_matched_prefix: Arc<CounterMap<(u32, u32, u32)>>,
+    acl_prefix_labels: Arc<LabelInterner>,
+    /// Denied-and-dropped queries by family (ADR-0011).
+    acl_dropped_ipv4: Arc<AtomicU64>,
+    acl_dropped_ipv6: Arc<AtomicU64>,
     doh_bypass_blocked: Arc<AtomicU64>,
     /// proto id -> count
     transport_queries_total: Arc<CounterMap<u32>>,
@@ -356,6 +353,34 @@ pub struct MetricsRegistry {
     /// HA peers rejected for an incompatible protocol version, keyed by
     /// (role, reason code).
     ha_protocol_rejections: Arc<Mutex<BTreeMap<(String, String), u64>>>,
+    /// ADR-0010 promotion configured in this process (HA build only).
+    ha_promotion_configured: Arc<AtomicBool>,
+    ha_promotion_enabled: Arc<AtomicBool>,
+    ha_promotion_lease_held: Arc<AtomicBool>,
+    ha_promotion_term: Arc<AtomicU64>,
+    /// Promotion acquisition attempt outcomes, keyed by bounded result.
+    ha_promotion_attempts: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Witness requests, keyed by bounded (op, result).
+    ha_promotion_witness_requests: Arc<Mutex<BTreeMap<(String, String), u64>>>,
+    ha_promotion_lease_renew_failures: Arc<AtomicU64>,
+    /// Durable fences, keyed by bounded reason.
+    ha_promotion_fenced: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Promotion refusals, keyed by bounded reason.
+    ha_promotion_refusals: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// First-publish aborts, keyed by bounded reason.
+    ha_promotion_publish_aborts: Arc<Mutex<BTreeMap<String, u64>>>,
+    ha_promotion_quiesce_remaining_seconds: Arc<AtomicU64>,
+    ha_promotion_reconcile_remaining_seconds: Arc<AtomicU64>,
+    ha_promotion_last_success_seconds: Arc<AtomicU64>,
+    ha_state_distribution_configured: Arc<AtomicBool>,
+    ha_state_distribution_enabled: Arc<AtomicBool>,
+    ha_state_distribution_requests: Arc<Mutex<BTreeMap<String, u64>>>,
+    ha_state_distribution_bytes_sent: Arc<AtomicU64>,
+    ha_state_distribution_bytes_received: Arc<AtomicU64>,
+    ha_state_distribution_last_success_seconds: Arc<AtomicU64>,
+    ha_state_distribution_rejections: Arc<Mutex<BTreeMap<String, u64>>>,
+    ha_state_distribution_capability_missing: Arc<AtomicU64>,
+    ha_state_distribution_key_unwrap_failures: Arc<AtomicU64>,
     querylog_dropped: Arc<AtomicU64>,
     stats_retention_last_success_seconds: Arc<AtomicU64>,
     stats_retention_last_failure_seconds: Arc<AtomicU64>,
@@ -363,6 +388,14 @@ pub struct MetricsRegistry {
     stats_retention_deleted_rows_total: Arc<AtomicU64>,
     stats_retention_rollup_deleted_rows_total: Arc<AtomicU64>,
     stats_retention_failures_total: Arc<AtomicU64>,
+    stats_retention_skipped_hours_total: Arc<AtomicU64>,
+    stats_retention_reopened_hours_total: Arc<AtomicU64>,
+    stats_retention_markers_cleaned_total: Arc<AtomicU64>,
+    stats_retention_dirty_hours: Arc<AtomicI64>,
+    stats_retention_watermark_lag_seconds: Arc<AtomicI64>,
+    /// Skip-guard failures keyed by bounded reason. See
+    /// [`Self::record_retention_guard`].
+    stats_retention_skip_errors: Arc<Mutex<BTreeMap<String, u64>>>,
     stats_rollup_retention_days: Arc<AtomicU64>,
     filter_rules: Arc<AtomicU64>,
     filter_state: Arc<AtomicU64>,
@@ -410,10 +443,12 @@ impl MetricsRegistry {
             query_duration: Arc::new(RwLock::new(HashMap::new())),
             upstream_rtt: Arc::new(RwLock::new(HashMap::new())),
             upstream_errors: Arc::new(RwLock::new(HashMap::new())),
+            upstream_cancelled: Arc::new(RwLock::new(HashMap::new())),
             upstream_health: Arc::new(RwLock::new(HashMap::new())),
             cache_hits: Arc::new(AtomicU64::new(0)),
             cache_misses: Arc::new(AtomicU64::new(0)),
             cache_size_bytes: Arc::new(AtomicI64::new(0)),
+            cache_ttl_reclamps: Arc::new(AtomicU64::new(0)),
             dnssec_key_cache_hits: Arc::new(AtomicU64::new(0)),
             dnssec_key_cache_misses: Arc::new(AtomicU64::new(0)),
             dnssec_validations_secure: Arc::new(AtomicU64::new(0)),
@@ -425,6 +460,11 @@ impl MetricsRegistry {
             cache_stale_served: Arc::new(AtomicU64::new(0)),
             dnssec_bogus: Arc::new(Mutex::new(BTreeMap::new())),
             clients_identified: Arc::new(RwLock::new(HashMap::new())),
+            acl_decisions: Arc::new(RwLock::new(HashMap::new())),
+            acl_matched_prefix: Arc::new(RwLock::new(HashMap::new())),
+            acl_prefix_labels: Arc::new(LabelInterner::new(MAX_ACL_PREFIX_LABELS)),
+            acl_dropped_ipv4: Arc::new(AtomicU64::new(0)),
+            acl_dropped_ipv6: Arc::new(AtomicU64::new(0)),
             doh_bypass_blocked: Arc::new(AtomicU64::new(0)),
             transport_queries_total: Arc::new(RwLock::new(HashMap::new())),
             ha_slaves_connected: Arc::new(AtomicI64::new(0)),
@@ -432,6 +472,28 @@ impl MetricsRegistry {
             ha_diverged: Arc::new(Mutex::new(BTreeMap::new())),
             ha_startup_noop: Arc::new(Mutex::new(BTreeMap::new())),
             ha_protocol_rejections: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_promotion_configured: Arc::new(AtomicBool::new(false)),
+            ha_promotion_enabled: Arc::new(AtomicBool::new(false)),
+            ha_promotion_lease_held: Arc::new(AtomicBool::new(false)),
+            ha_promotion_term: Arc::new(AtomicU64::new(0)),
+            ha_promotion_attempts: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_promotion_witness_requests: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_promotion_lease_renew_failures: Arc::new(AtomicU64::new(0)),
+            ha_promotion_fenced: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_promotion_refusals: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_promotion_publish_aborts: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_promotion_quiesce_remaining_seconds: Arc::new(AtomicU64::new(0)),
+            ha_promotion_reconcile_remaining_seconds: Arc::new(AtomicU64::new(0)),
+            ha_promotion_last_success_seconds: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_configured: Arc::new(AtomicBool::new(false)),
+            ha_state_distribution_enabled: Arc::new(AtomicBool::new(false)),
+            ha_state_distribution_requests: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_state_distribution_bytes_sent: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_bytes_received: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_last_success_seconds: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_rejections: Arc::new(Mutex::new(BTreeMap::new())),
+            ha_state_distribution_capability_missing: Arc::new(AtomicU64::new(0)),
+            ha_state_distribution_key_unwrap_failures: Arc::new(AtomicU64::new(0)),
             querylog_dropped: Arc::new(AtomicU64::new(0)),
             stats_retention_last_success_seconds: Arc::new(AtomicU64::new(0)),
             stats_retention_last_failure_seconds: Arc::new(AtomicU64::new(0)),
@@ -439,6 +501,12 @@ impl MetricsRegistry {
             stats_retention_deleted_rows_total: Arc::new(AtomicU64::new(0)),
             stats_retention_rollup_deleted_rows_total: Arc::new(AtomicU64::new(0)),
             stats_retention_failures_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_skipped_hours_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_reopened_hours_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_markers_cleaned_total: Arc::new(AtomicU64::new(0)),
+            stats_retention_dirty_hours: Arc::new(AtomicI64::new(0)),
+            stats_retention_watermark_lag_seconds: Arc::new(AtomicI64::new(0)),
+            stats_retention_skip_errors: Arc::new(Mutex::new(BTreeMap::new())),
             stats_rollup_retention_days: Arc::new(AtomicU64::new(0)),
             filter_rules: Arc::new(AtomicU64::new(0)),
             filter_state: Arc::new(AtomicU64::new(0)),
@@ -479,8 +547,23 @@ impl MetricsRegistry {
         increment_counter(&self.upstream_errors, (upstream_id, kind_id));
     }
 
+    /// Counts one cancelled upstream attempt.
+    ///
+    /// A parallel race drops candidates that are still in flight once another
+    /// candidate wins or the overall deadline fires. Those attempts are
+    /// observable here, but they are **not** failures: they get no RTT sample
+    /// and do not change [`Self::set_upstream_health`]. The single `upstream`
+    /// label is the configured name and passes through the registry's shared
+    /// bounded label interner (4,096 distinct values, then `__other__`), so
+    /// unbounded input cannot grow this family without limit.
+    pub fn inc_upstream_cancelled(&self, upstream: &str) {
+        let upstream_id = self.labels.intern(upstream);
+        increment_counter(&self.upstream_cancelled, upstream_id);
+    }
+
     /// Removes every per-upstream series for `upstream`: the health gauge, the
-    /// RTT histogram, all error-kind counters and the DNSSEC bogus counter.
+    /// RTT histogram, all error-kind counters, the cancelled-attempt counter
+    /// and the DNSSEC bogus counter.
     ///
     /// Called after a config apply/publish for upstream names that no longer
     /// exist, so removed servers cannot leave stale labels in the exposition
@@ -496,6 +579,7 @@ impl MetricsRegistry {
 
         sito_core::sync::write_or_recover(&self.upstream_health).remove(&upstream_id);
         sito_core::sync::write_or_recover(&self.upstream_rtt).remove(&upstream_id);
+        sito_core::sync::write_or_recover(&self.upstream_cancelled).remove(&upstream_id);
         sito_core::sync::write_or_recover(&self.upstream_errors)
             .retain(|(label, _kind), _| *label != upstream_id);
     }
@@ -529,6 +613,12 @@ impl MetricsRegistry {
 
     pub fn set_cache_size_bytes(&self, bytes: i64) {
         self.cache_size_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Publishes the cumulative count of entries re-clamped by a TTL-only
+    /// cache apply (eager direct reloads plus lazy per-entry write-backs).
+    pub fn set_cache_ttl_reclamps(&self, count: u64) {
+        self.cache_ttl_reclamps.store(count, Ordering::Relaxed);
     }
 
     /// Publishes DNSSEC validated-key cache hit/miss counters.
@@ -605,6 +695,46 @@ impl MetricsRegistry {
         increment_counter(&self.clients_identified, method_id);
     }
 
+    /// Records one DNS client ACL decision (ADR-0011).
+    ///
+    /// `action` is `allow`/`deny`, `reason` is one of the four bounded reason
+    /// labels and `family` is `ipv4`/`ipv6`. No client address or query name
+    /// is ever a label.
+    pub fn inc_acl_decision(&self, action: &str, reason: &str, family: &str) {
+        increment_counter(
+            &self.acl_decisions,
+            (
+                self.labels.intern(action),
+                self.labels.intern(reason),
+                self.labels.intern(family),
+            ),
+        );
+    }
+
+    /// Records the most specific configured prefix that matched. The value
+    /// must already be canonical (`network/prefix` with host bits masked) and
+    /// comes only from operator configuration.
+    pub fn inc_acl_matched_prefix(&self, action: &str, prefix: &str, family: &str) {
+        increment_counter(
+            &self.acl_matched_prefix,
+            (
+                self.labels.intern(action),
+                self.acl_prefix_labels.intern(prefix),
+                self.labels.intern(family),
+            ),
+        );
+    }
+
+    /// Records a denied query that was silently dropped (`deny_response =
+    /// "drop"`). Synthesized REFUSED responses use
+    /// `sito_queries_total{verdict="refused"}` instead.
+    pub fn inc_acl_dropped(&self, family: &str) {
+        match family {
+            "ipv6" => self.acl_dropped_ipv6.fetch_add(1, Ordering::Relaxed),
+            _ => self.acl_dropped_ipv4.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
     pub fn inc_doh_bypass_blocked(&self) {
         self.doh_bypass_blocked.fetch_add(1, Ordering::Relaxed);
     }
@@ -661,6 +791,147 @@ impl MetricsRegistry {
             .or_insert(0) += 1;
     }
 
+    /// Marks ADR-0010 promotion metrics as configured for this process.
+    ///
+    /// Called by the HA startup path even when promotion is disabled, so the
+    /// exposition can truthfully report `sito_ha_promotion_enabled 0` without
+    /// inventing a misleading lease/term series for a cluster that never opted
+    /// in. A build without HA never calls this and emits no promotion series.
+    pub fn init_ha_promotion_metrics(&self, enabled: bool) {
+        self.ha_promotion_configured.store(true, Ordering::Relaxed);
+        self.ha_promotion_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Publishes the promotion gauge snapshot.
+    pub fn observe_ha_promotion_status(
+        &self,
+        enabled: bool,
+        lease_held: bool,
+        term: u64,
+        quiesce_remaining_secs: u64,
+        reconcile_remaining_secs: u64,
+    ) {
+        self.ha_promotion_configured.store(true, Ordering::Relaxed);
+        self.ha_promotion_enabled.store(enabled, Ordering::Relaxed);
+        self.ha_promotion_lease_held
+            .store(lease_held, Ordering::Relaxed);
+        self.ha_promotion_term.store(term, Ordering::Relaxed);
+        self.ha_promotion_quiesce_remaining_seconds
+            .store(quiesce_remaining_secs, Ordering::Relaxed);
+        self.ha_promotion_reconcile_remaining_seconds
+            .store(reconcile_remaining_secs, Ordering::Relaxed);
+    }
+
+    /// Counts one acquisition attempt outcome.
+    ///
+    /// `result` is bounded to `success`, `refused`, `conflict`,
+    /// `witness_error`, `fenced` or `other`.
+    pub fn inc_ha_promotion_attempt(&self, result: &str) {
+        let result = bounded_promotion_result(result);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_promotion_attempts);
+        *map.entry(result.to_string()).or_insert(0) += 1;
+    }
+
+    /// Counts one witness request by bounded operation and result.
+    pub fn inc_ha_promotion_witness_request(&self, op: &str, result: &str) {
+        let op = bounded_promotion_op(op);
+        let result = bounded_promotion_result(result);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_promotion_witness_requests);
+        *map.entry((op.to_string(), result.to_string())).or_insert(0) += 1;
+    }
+
+    /// Counts a failed lease renewal attempt.
+    pub fn inc_ha_promotion_lease_renew_failure(&self) {
+        self.ha_promotion_lease_renew_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a durable fence by bounded reason.
+    pub fn inc_ha_promotion_fenced(&self, reason: &str) {
+        let reason = bounded_promotion_reason(reason);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_promotion_fenced);
+        *map.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// Counts a promotion refusal by bounded reason.
+    pub fn inc_ha_promotion_refusal(&self, reason: &str) {
+        let reason = bounded_promotion_reason(reason);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_promotion_refusals);
+        *map.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// Counts a first-publish abort by bounded reason.
+    pub fn inc_ha_promotion_publish_abort(&self, reason: &str) {
+        let reason = bounded_promotion_reason(reason);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_promotion_publish_aborts);
+        *map.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// Records the Unix timestamp of the last successful lease operation.
+    pub fn set_ha_promotion_last_success_seconds(&self, seconds: u64) {
+        self.ha_promotion_last_success_seconds
+            .store(seconds, Ordering::Relaxed);
+    }
+
+    /// Marks the ADR-0010 phase-1 distribution metrics as configured.
+    ///
+    /// Called once at HA startup so a promotion-disabled node reports
+    /// `sito_ha_state_distribution_enabled 0` instead of omitting the family.
+    pub fn init_ha_state_distribution_metrics(&self, enabled: bool) {
+        self.ha_state_distribution_configured
+            .store(true, Ordering::Relaxed);
+        self.ha_state_distribution_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Counts one distribution event by bounded result.
+    ///
+    /// `result` is bounded to `sent`, `installed`, `rejected`,
+    /// `fallback_manual` or `other`.
+    pub fn inc_ha_state_distribution_request(&self, result: &str) {
+        let result = bounded_distribution_result(result);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_state_distribution_requests);
+        *map.entry(result.to_string()).or_insert(0) += 1;
+    }
+
+    /// Adds distributed payload bytes by direction (`sent`/`received`).
+    pub fn add_ha_state_distribution_bytes(&self, direction: &str, bytes: f64) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bytes = bytes.max(0.0) as u64;
+        let counter = if direction == "received" {
+            &self.ha_state_distribution_bytes_received
+        } else {
+            &self.ha_state_distribution_bytes_sent
+        };
+        counter.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Records the Unix timestamp of the last successful distribution.
+    pub fn set_ha_state_distribution_last_success_seconds(&self, seconds: u64) {
+        self.ha_state_distribution_last_success_seconds
+            .store(seconds, Ordering::Relaxed);
+    }
+
+    /// Counts one rejected distribution by bounded reason.
+    pub fn inc_ha_state_distribution_rejection(&self, reason: &str) {
+        let reason = bounded_distribution_reason(reason);
+        let mut map = sito_core::sync::lock_or_recover(&self.ha_state_distribution_rejections);
+        *map.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// Counts a peer that lacked `ha_state_distribution_v1`.
+    pub fn inc_ha_state_distribution_capability_missing(&self) {
+        self.ha_state_distribution_capability_missing
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a failed phase-2 signing-key unwrap (missing, wrong, revoked or
+    /// tampered recipient key). Never records key material.
+    pub fn inc_ha_state_distribution_key_unwrap_failure(&self) {
+        self.ha_state_distribution_key_unwrap_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_querylog_dropped(&self, dropped: u64) {
         self.querylog_dropped.store(dropped, Ordering::Relaxed);
     }
@@ -715,6 +986,34 @@ impl MetricsRegistry {
             .store(duration_millis, Ordering::Relaxed);
         self.stats_retention_failures_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publishes the conservative dirty/no-rows guard outcome of a sweep.
+    ///
+    /// The counters are cumulative; the dirty-hour, watermark-lag and
+    /// skip-error values describe the latest sweep. Label values are the four
+    /// bounded skip-error reasons from ADR-0013, so cardinality stays fixed.
+    pub fn record_retention_guard(&self, report: &RetentionReport) {
+        self.stats_retention_skipped_hours_total.fetch_add(
+            u64::try_from(report.skipped_hours).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.stats_retention_reopened_hours_total.fetch_add(
+            u64::try_from(report.reopened_hours).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.stats_retention_markers_cleaned_total
+            .fetch_add(report.markers_cleaned, Ordering::Relaxed);
+        self.stats_retention_dirty_hours
+            .store(report.dirty_hours, Ordering::Relaxed);
+        if let Some(lag) = report.watermark_lag_seconds {
+            self.stats_retention_watermark_lag_seconds
+                .store(lag, Ordering::Relaxed);
+        }
+        if let Some(reason) = report.skip_error.as_deref() {
+            let mut errors = sito_core::sync::lock_or_recover(&self.stats_retention_skip_errors);
+            *errors.entry(reason.to_string()).or_insert(0) += 1;
+        }
     }
 
     /// Publishes the number of active compiled filter rules.
@@ -863,664 +1162,6 @@ impl MetricsRegistry {
             upstreams,
         }
     }
-
-    /// Generates the Prometheus text exposition representation conforming to Table 14.2.
-    pub fn render_prometheus(&self) -> String {
-        let mut out = String::new();
-        self.render_query_family(&mut out);
-        self.render_upstream_family(&mut out);
-        self.render_cache_family(&mut out);
-        self.render_filter_family(&mut out);
-        self.render_dnssec_client_family(&mut out);
-        self.render_ha_retention_family(&mut out);
-        self.render_build_info(&mut out);
-        out
-    }
-
-    /// Query counters and latency histogram.
-    fn render_query_family(&self, out: &mut String) {
-        // 1. sito_queries_total
-        out.push_str("# HELP sito_queries_total Total DNS queries processed\n");
-        out.push_str("# TYPE sito_queries_total counter\n");
-        {
-            let map = sito_core::sync::read_or_recover(&self.queries_total);
-            if map.is_empty() {
-                out.push_str(
-                    "sito_queries_total{proto=\"udp\",qtype=\"1\",verdict=\"allowed\"} 0\n",
-                );
-            } else {
-                let mut entries: Vec<(Arc<str>, u16, Arc<str>, u64)> = map
-                    .iter()
-                    .map(|(&(proto, qtype, verdict), count)| {
-                        (
-                            self.labels.label(proto),
-                            qtype,
-                            self.labels.label(verdict),
-                            count.load(Ordering::Relaxed),
-                        )
-                    })
-                    .collect();
-                // BTreeMap ordering: proto, qtype rendered as string, verdict.
-                entries.sort_by(|a, b| {
-                    a.0.as_ref()
-                        .cmp(b.0.as_ref())
-                        .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
-                        .then_with(|| a.2.as_ref().cmp(b.2.as_ref()))
-                });
-                for (proto, qtype, verdict, count) in entries {
-                    let qtype_label = if qtype == QTYPE_OTHER {
-                        QTYPE_OTHER_LABEL.to_string()
-                    } else {
-                        qtype.to_string()
-                    };
-                    let _ = writeln!(
-                        out,
-                        "sito_queries_total{{proto=\"{}\",qtype=\"{}\",verdict=\"{}\"}} {count}",
-                        escape_label_value(&proto),
-                        qtype_label,
-                        escape_label_value(&verdict)
-                    );
-                }
-            }
-        }
-
-        // 1b. sito_transport_queries_total
-        out.push_str("# HELP sito_transport_queries_total Total DNS queries by transport\n");
-        out.push_str("# TYPE sito_transport_queries_total counter\n");
-        {
-            let map = sito_core::sync::read_or_recover(&self.transport_queries_total);
-            if map.is_empty() {
-                out.push_str("sito_transport_queries_total{proto=\"udp\"} 0\n");
-            } else {
-                let mut entries: Vec<(Arc<str>, u64)> = map
-                    .iter()
-                    .map(|(&proto, count)| {
-                        (self.labels.label(proto), count.load(Ordering::Relaxed))
-                    })
-                    .collect();
-                entries.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-                for (proto, count) in entries {
-                    let _ = writeln!(
-                        out,
-                        "sito_transport_queries_total{{proto=\"{}\"}} {count}",
-                        escape_label_value(&proto)
-                    );
-                }
-            }
-        }
-
-        // 2. sito_query_duration_seconds
-        out.push_str("# HELP sito_query_duration_seconds Histogram of query duration in seconds\n");
-        out.push_str("# TYPE sito_query_duration_seconds histogram\n");
-        {
-            let map = sito_core::sync::read_or_recover(&self.query_duration);
-            if map.is_empty() {
-                for &b in LATENCY_BUCKETS {
-                    let _ = writeln!(
-                        out,
-                        "sito_query_duration_seconds_bucket{{verdict=\"allowed\",le=\"{b}\"}} 0"
-                    );
-                }
-                out.push_str(
-                    "sito_query_duration_seconds_bucket{verdict=\"allowed\",le=\"+Inf\"} 0\n",
-                );
-                out.push_str("sito_query_duration_seconds_sum{verdict=\"allowed\"} 0\n");
-                out.push_str("sito_query_duration_seconds_count{verdict=\"allowed\"} 0\n");
-            } else {
-                let mut entries: Vec<(Arc<str>, Arc<Mutex<HistogramState>>)> = map
-                    .iter()
-                    .map(|(&verdict, hist)| (self.labels.label(verdict), Arc::clone(hist)))
-                    .collect();
-                entries.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-                for (verdict, hist) in entries {
-                    let hist = sito_core::sync::lock_or_recover(&hist);
-                    for (i, &b) in LATENCY_BUCKETS.iter().enumerate() {
-                        let c = hist.counts[i];
-                        let _ = writeln!(
-                            out,
-                            "sito_query_duration_seconds_bucket{{verdict=\"{}\",le=\"{b}\"}} {c}",
-                            escape_label_value(&verdict)
-                        );
-                    }
-                    let _ = writeln!(
-                        out,
-                        "sito_query_duration_seconds_bucket{{verdict=\"{}\",le=\"+Inf\"}} {}",
-                        escape_label_value(&verdict),
-                        hist.count
-                    );
-                    let _ = writeln!(
-                        out,
-                        "sito_query_duration_seconds_sum{{verdict=\"{}\"}} {}",
-                        escape_label_value(&verdict),
-                        hist.sum
-                    );
-                    let _ = writeln!(
-                        out,
-                        "sito_query_duration_seconds_count{{verdict=\"{}\"}} {}",
-                        escape_label_value(&verdict),
-                        hist.count
-                    );
-                }
-            }
-        }
-    }
-
-    /// Upstream latency, error, and health families.
-    fn render_upstream_family(&self, out: &mut String) {
-        // 3. sito_upstream_rtt_seconds
-        out.push_str("# HELP sito_upstream_rtt_seconds Upstream round-trip time in seconds\n");
-        out.push_str("# TYPE sito_upstream_rtt_seconds histogram\n");
-        {
-            let map = sito_core::sync::read_or_recover(&self.upstream_rtt);
-            if map.is_empty() {
-                for &b in LATENCY_BUCKETS {
-                    let _ = writeln!(
-                        out,
-                        "sito_upstream_rtt_seconds_bucket{{upstream=\"default\",le=\"{b}\"}} 0"
-                    );
-                }
-                out.push_str(
-                    "sito_upstream_rtt_seconds_bucket{upstream=\"default\",le=\"+Inf\"} 0\n",
-                );
-                out.push_str("sito_upstream_rtt_seconds_sum{upstream=\"default\"} 0\n");
-                out.push_str("sito_upstream_rtt_seconds_count{upstream=\"default\"} 0\n");
-            } else {
-                let mut entries: Vec<(Arc<str>, Arc<Mutex<HistogramState>>)> = map
-                    .iter()
-                    .map(|(&upstream, hist)| (self.labels.label(upstream), Arc::clone(hist)))
-                    .collect();
-                entries.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-                for (upstream, hist) in entries {
-                    let hist = sito_core::sync::lock_or_recover(&hist);
-                    for (i, &b) in LATENCY_BUCKETS.iter().enumerate() {
-                        let c = hist.counts[i];
-                        let _ = writeln!(
-                            out,
-                            "sito_upstream_rtt_seconds_bucket{{upstream=\"{}\",le=\"{b}\"}} {c}",
-                            escape_label_value(&upstream)
-                        );
-                    }
-                    let _ = writeln!(
-                        out,
-                        "sito_upstream_rtt_seconds_bucket{{upstream=\"{}\",le=\"+Inf\"}} {}",
-                        escape_label_value(&upstream),
-                        hist.count
-                    );
-                    let _ = writeln!(
-                        out,
-                        "sito_upstream_rtt_seconds_sum{{upstream=\"{}\"}} {}",
-                        escape_label_value(&upstream),
-                        hist.sum
-                    );
-                    let _ = writeln!(
-                        out,
-                        "sito_upstream_rtt_seconds_count{{upstream=\"{}\"}} {}",
-                        escape_label_value(&upstream),
-                        hist.count
-                    );
-                }
-            }
-        }
-
-        // 4. sito_upstream_errors_total
-        out.push_str("# HELP sito_upstream_errors_total Total errors encountered per upstream\n");
-        out.push_str("# TYPE sito_upstream_errors_total counter\n");
-        {
-            let map = sito_core::sync::read_or_recover(&self.upstream_errors);
-            if map.is_empty() {
-                out.push_str(
-                    "sito_upstream_errors_total{upstream=\"default\",kind=\"timeout\"} 0\n",
-                );
-            } else {
-                let mut entries: Vec<(Arc<str>, Arc<str>, u64)> = map
-                    .iter()
-                    .map(|(&(upstream, kind), count)| {
-                        (
-                            self.labels.label(upstream),
-                            self.labels.label(kind),
-                            count.load(Ordering::Relaxed),
-                        )
-                    })
-                    .collect();
-                entries.sort_by(|a, b| {
-                    a.0.as_ref()
-                        .cmp(b.0.as_ref())
-                        .then_with(|| a.1.as_ref().cmp(b.1.as_ref()))
-                });
-                for (upstream, kind, count) in entries {
-                    let _ = writeln!(
-                        out,
-                        "sito_upstream_errors_total{{upstream=\"{}\",kind=\"{}\"}} {count}",
-                        escape_label_value(&upstream),
-                        escape_label_value(&kind)
-                    );
-                }
-            }
-        }
-
-        // 5. sito_upstream_health
-        out.push_str("# HELP sito_upstream_health Upstream resolver health status (1 = healthy, 0 = degraded/down)\n");
-        out.push_str("# TYPE sito_upstream_health gauge\n");
-        {
-            let map = sito_core::sync::read_or_recover(&self.upstream_health);
-            if map.is_empty() {
-                out.push_str("sito_upstream_health{upstream=\"default\"} 1\n");
-            } else {
-                let mut entries: Vec<(Arc<str>, f64)> = map
-                    .iter()
-                    .map(|(&upstream, health)| {
-                        (
-                            self.labels.label(upstream),
-                            f64::from_bits(health.load(Ordering::Relaxed)),
-                        )
-                    })
-                    .collect();
-                entries.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-                for (upstream, health) in entries {
-                    let _ = writeln!(
-                        out,
-                        "sito_upstream_health{{upstream=\"{}\"}} {health}",
-                        escape_label_value(&upstream)
-                    );
-                }
-            }
-        }
-    }
-
-    /// Cache hit/miss, DNSSEC key-cache, and stale-serve families.
-    fn render_cache_family(&self, out: &mut String) {
-        // 6. sito_cache_hits_total & misses
-        out.push_str("# HELP sito_cache_hits_total Total DNS cache hits\n");
-        out.push_str("# TYPE sito_cache_hits_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_cache_hits_total {}",
-            self.cache_hits.load(Ordering::Relaxed)
-        );
-
-        out.push_str("# HELP sito_cache_misses_total Total DNS cache misses\n");
-        out.push_str("# TYPE sito_cache_misses_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_cache_misses_total {}",
-            self.cache_misses.load(Ordering::Relaxed)
-        );
-
-        // 7. sito_dnssec_key_cache_* and sito_cache_size_bytes
-        out.push_str("# HELP sito_dnssec_key_cache_hits_total DNSSEC validated-key cache hits\n");
-        out.push_str("# TYPE sito_dnssec_key_cache_hits_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_dnssec_key_cache_hits_total {}",
-            self.dnssec_key_cache_hits.load(Ordering::Relaxed)
-        );
-        out.push_str(
-            "# HELP sito_dnssec_key_cache_misses_total DNSSEC validated-key cache misses\n",
-        );
-        out.push_str("# TYPE sito_dnssec_key_cache_misses_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_dnssec_key_cache_misses_total {}",
-            self.dnssec_key_cache_misses.load(Ordering::Relaxed)
-        );
-        out.push_str("# HELP sito_cache_size_bytes Current memory size of cache in bytes\n");
-        out.push_str("# TYPE sito_cache_size_bytes gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_cache_size_bytes {}",
-            self.cache_size_bytes.load(Ordering::Relaxed)
-        );
-
-        // 8. sito_cache_stale_served_total
-        out.push_str("# HELP sito_cache_stale_served_total Total stale cache answers served\n");
-        out.push_str("# TYPE sito_cache_stale_served_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_cache_stale_served_total {}",
-            self.cache_stale_served.load(Ordering::Relaxed)
-        );
-    }
-
-    /// Filter rule and compile-duration families.
-    fn render_filter_family(&self, out: &mut String) {
-        // 9. sito_filter_rules
-        out.push_str("# HELP sito_filter_rules Number of active filter rules per list\n");
-        out.push_str("# TYPE sito_filter_rules gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_filter_rules{{list=\"total\"}} {}",
-            self.filter_rules.load(Ordering::Relaxed)
-        );
-
-        out.push_str(
-            "# HELP sito_filter_state Filter engine lifecycle (0 disabled, 1 loading, 2 ready, 3 failed)\n",
-        );
-        out.push_str("# TYPE sito_filter_state gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_filter_state {}",
-            self.filter_state.load(Ordering::Relaxed)
-        );
-        out.push_str(
-            "# HELP sito_filter_lists_loaded Configured filter lists loaded in the last reload\n",
-        );
-        out.push_str("# TYPE sito_filter_lists_loaded gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_filter_lists_loaded {}",
-            self.filter_lists_loaded.load(Ordering::Relaxed)
-        );
-        out.push_str("# HELP sito_filter_lists_failed Configured filter lists that failed in the last reload\n");
-        out.push_str("# TYPE sito_filter_lists_failed gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_filter_lists_failed {}",
-            self.filter_lists_failed.load(Ordering::Relaxed)
-        );
-        out.push_str(
-            "# HELP sito_filter_degraded_groups Groups with degraded or unpublishable rules (budget/limit, missing list, invalid-only)\n",
-        );
-        out.push_str("# TYPE sito_filter_degraded_groups gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_filter_degraded_groups {}",
-            self.filter_degraded_groups.load(Ordering::Relaxed)
-        );
-        out.push_str(
-            "# HELP sito_filter_dropped_regex_patterns Regex/wildcard patterns dropped from the active snapshot\n",
-        );
-        out.push_str("# TYPE sito_filter_dropped_regex_patterns gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_filter_dropped_regex_patterns {}",
-            self.filter_dropped_regex.load(Ordering::Relaxed)
-        );
-        out.push_str(
-            "# HELP sito_filter_unavailable No usable filter snapshot is active (1 = unavailable; fail_closed answers SERVFAIL)\n",
-        );
-        out.push_str("# TYPE sito_filter_unavailable gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_filter_unavailable {}",
-            self.filter_unavailable.load(Ordering::Relaxed)
-        );
-
-        // 10. sito_filter_compile_seconds
-        out.push_str(
-            "# HELP sito_filter_compile_seconds Compilation duration for filter rule trie\n",
-        );
-        out.push_str("# TYPE sito_filter_compile_seconds histogram\n");
-        {
-            let hist = sito_core::sync::lock_or_recover(&self.filter_compile_seconds);
-            for (i, &b) in LATENCY_BUCKETS.iter().enumerate() {
-                let c = hist.counts[i];
-                let _ = writeln!(out, "sito_filter_compile_seconds_bucket{{le=\"{b}\"}} {c}");
-            }
-            let _ = writeln!(
-                out,
-                "sito_filter_compile_seconds_bucket{{le=\"+Inf\"}} {}",
-                hist.count
-            );
-            let _ = writeln!(out, "sito_filter_compile_seconds_sum {}", hist.sum);
-            let _ = writeln!(out, "sito_filter_compile_seconds_count {}", hist.count);
-        }
-    }
-
-    /// DNSSEC, client, and DoH bypass families.
-    fn render_dnssec_client_family(&self, out: &mut String) {
-        // 11a. sito_dnssec_validations_total
-        out.push_str(
-            "# HELP sito_dnssec_validations_total Total DNSSEC validation outcomes (NTA bypasses excluded)\n",
-        );
-        out.push_str("# TYPE sito_dnssec_validations_total counter\n");
-        for (result, value) in [
-            ("secure", &self.dnssec_validations_secure),
-            ("insecure", &self.dnssec_validations_insecure),
-            ("bogus", &self.dnssec_validations_bogus),
-            ("indeterminate", &self.dnssec_validations_indeterminate),
-        ] {
-            let _ = writeln!(
-                out,
-                "sito_dnssec_validations_total{{result=\"{result}\"}} {}",
-                value.load(Ordering::Relaxed)
-            );
-        }
-
-        // 11. sito_dnssec_bogus_total
-        out.push_str("# HELP sito_dnssec_bogus_total Total DNSSEC bogus responses detected\n");
-        out.push_str("# TYPE sito_dnssec_bogus_total counter\n");
-        {
-            let map = sito_core::sync::lock_or_recover(&self.dnssec_bogus);
-            if map.is_empty() {
-                out.push_str("sito_dnssec_bogus_total{upstream=\"default\"} 0\n");
-            } else {
-                for (upstream, count) in map.iter() {
-                    let _ = writeln!(
-                        out,
-                        "sito_dnssec_bogus_total{{upstream=\"{}\"}} {count}",
-                        escape_label_value(upstream)
-                    );
-                }
-            }
-        }
-
-        // 11b. sito_dnssec_fetch_failures_total
-        out.push_str(
-            "# HELP sito_dnssec_fetch_failures_total Total DNSSEC key fetches refused by budget or deadline\n",
-        );
-        out.push_str("# TYPE sito_dnssec_fetch_failures_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_dnssec_fetch_failures_total{{kind=\"budget\"}} {}",
-            self.dnssec_fetch_budget_failures.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(
-            out,
-            "sito_dnssec_fetch_failures_total{{kind=\"deadline\"}} {}",
-            self.dnssec_fetch_deadline_failures.load(Ordering::Relaxed)
-        );
-
-        // 12. sito_clients_identified_total
-        out.push_str("# HELP sito_clients_identified_total Total clients successfully identified by method\n");
-        out.push_str("# TYPE sito_clients_identified_total counter\n");
-        {
-            let map = sito_core::sync::read_or_recover(&self.clients_identified);
-            if map.is_empty() {
-                out.push_str("sito_clients_identified_total{method=\"ip\"} 0\n");
-            } else {
-                let mut entries: Vec<(Arc<str>, u64)> = map
-                    .iter()
-                    .map(|(&method, count)| {
-                        (self.labels.label(method), count.load(Ordering::Relaxed))
-                    })
-                    .collect();
-                entries.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-                for (method, count) in entries {
-                    let _ = writeln!(
-                        out,
-                        "sito_clients_identified_total{{method=\"{}\"}} {count}",
-                        escape_label_value(&method)
-                    );
-                }
-            }
-        }
-
-        // 13. sito_doh_bypass_blocked_total
-        out.push_str(
-            "# HELP sito_doh_bypass_blocked_total Total encrypted DNS bypass attempts blocked\n",
-        );
-        out.push_str("# TYPE sito_doh_bypass_blocked_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_doh_bypass_blocked_total {}",
-            self.doh_bypass_blocked.load(Ordering::Relaxed)
-        );
-    }
-
-    /// HA, querylog, and stats-retention families.
-    fn render_ha_retention_family(&self, out: &mut String) {
-        // 14. sito_ha_slaves_connected
-        out.push_str(
-            "# HELP sito_ha_slaves_connected Number of HA replica slaves currently connected\n",
-        );
-        out.push_str("# TYPE sito_ha_slaves_connected gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_ha_slaves_connected {}",
-            self.ha_slaves_connected.load(Ordering::Relaxed)
-        );
-
-        // 15. sito_ha_config_version
-        out.push_str("# HELP sito_ha_config_version Configuration version of HA node instances\n");
-        out.push_str("# TYPE sito_ha_config_version gauge\n");
-        {
-            let map = sito_core::sync::lock_or_recover(&self.ha_config_version);
-            if map.is_empty() {
-                out.push_str("sito_ha_config_version{instance=\"local\"} 1\n");
-            } else {
-                for (instance, version) in map.iter() {
-                    let _ = writeln!(
-                        out,
-                        "sito_ha_config_version{{instance=\"{}\"}} {version}",
-                        escape_label_value(instance)
-                    );
-                }
-            }
-        }
-
-        // 16. sito_ha_diverged
-        out.push_str(
-            "# HELP sito_ha_diverged Whether the master observed a version-continuity divergence with a slave (1 = diverged)\n",
-        );
-        out.push_str("# TYPE sito_ha_diverged gauge\n");
-        {
-            let map = sito_core::sync::lock_or_recover(&self.ha_diverged);
-            for (instance, diverged) in map.iter() {
-                let _ = writeln!(
-                    out,
-                    "sito_ha_diverged{{instance=\"{}\"}} {}",
-                    escape_label_value(instance),
-                    u8::from(*diverged)
-                );
-            }
-        }
-
-        // 17. sito_ha_startup_noop_total
-        out.push_str(
-            "# HELP sito_ha_startup_noop_total HA startup paths that left replication inactive\n",
-        );
-        out.push_str("# TYPE sito_ha_startup_noop_total counter\n");
-        {
-            let map = sito_core::sync::lock_or_recover(&self.ha_startup_noop);
-            for ((role, reason), count) in map.iter() {
-                let _ = writeln!(
-                    out,
-                    "sito_ha_startup_noop_total{{role=\"{}\",reason=\"{}\"}} {count}",
-                    escape_label_value(role),
-                    escape_label_value(reason)
-                );
-            }
-        }
-
-        // 17b. sito_ha_protocol_rejections_total
-        {
-            let map = sito_core::sync::lock_or_recover(&self.ha_protocol_rejections);
-            if !map.is_empty() {
-                out.push_str(
-                    "# HELP sito_ha_protocol_rejections_total HA peers rejected for an incompatible protocol version\n",
-                );
-                out.push_str("# TYPE sito_ha_protocol_rejections_total counter\n");
-                for ((role, reason), count) in map.iter() {
-                    let _ = writeln!(
-                        out,
-                        "sito_ha_protocol_rejections_total{{role=\"{}\",reason=\"{}\"}} {count}",
-                        escape_label_value(role),
-                        escape_label_value(reason)
-                    );
-                }
-            }
-        }
-
-        // 18. sito_querylog_dropped_total
-        out.push_str("# HELP sito_querylog_dropped_total Total query log entries dropped due to buffer overflow\n");
-        out.push_str("# TYPE sito_querylog_dropped_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_querylog_dropped_total {}",
-            self.querylog_dropped.load(Ordering::Relaxed)
-        );
-
-        // 19. Stats retention / rollup cleanup
-        out.push_str("# HELP sito_stats_retention_last_success_seconds Unix timestamp of the last successful stats retention sweep\n");
-        out.push_str("# TYPE sito_stats_retention_last_success_seconds gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_stats_retention_last_success_seconds {}",
-            self.stats_retention_last_success_seconds
-                .load(Ordering::Relaxed)
-        );
-        out.push_str("# HELP sito_stats_retention_last_failure_seconds Unix timestamp of the last failed stats retention sweep\n");
-        out.push_str("# TYPE sito_stats_retention_last_failure_seconds gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_stats_retention_last_failure_seconds {}",
-            self.stats_retention_last_failure_seconds
-                .load(Ordering::Relaxed)
-        );
-        out.push_str("# HELP sito_stats_retention_last_duration_millis Duration of the last stats retention sweep\n");
-        out.push_str("# TYPE sito_stats_retention_last_duration_millis gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_stats_retention_last_duration_millis {}",
-            self.stats_retention_last_duration_millis
-                .load(Ordering::Relaxed)
-        );
-        out.push_str("# HELP sito_stats_retention_deleted_rows_total Detailed query-log rows deleted by retention\n");
-        out.push_str("# TYPE sito_stats_retention_deleted_rows_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_stats_retention_deleted_rows_total {}",
-            self.stats_retention_deleted_rows_total
-                .load(Ordering::Relaxed)
-        );
-        out.push_str("# HELP sito_stats_retention_rollup_deleted_rows_total Expired hourly rollup rows deleted by retention\n");
-        out.push_str("# TYPE sito_stats_retention_rollup_deleted_rows_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_stats_retention_rollup_deleted_rows_total {}",
-            self.stats_retention_rollup_deleted_rows_total
-                .load(Ordering::Relaxed)
-        );
-        out.push_str("# HELP sito_stats_retention_failures_total Failed stats retention sweeps\n");
-        out.push_str("# TYPE sito_stats_retention_failures_total counter\n");
-        let _ = writeln!(
-            out,
-            "sito_stats_retention_failures_total {}",
-            self.stats_retention_failures_total.load(Ordering::Relaxed)
-        );
-        out.push_str(
-            "# HELP sito_stats_rollup_retention_days Configured hourly rollup retention in days\n",
-        );
-        out.push_str("# TYPE sito_stats_rollup_retention_days gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_stats_rollup_retention_days {}",
-            self.stats_rollup_retention_days.load(Ordering::Relaxed)
-        );
-    }
-
-    /// Build metadata.
-    fn render_build_info(&self, out: &mut String) {
-        // 20. sito_build_info
-        out.push_str("# HELP sito_build_info Build and version metadata\n");
-        out.push_str("# TYPE sito_build_info gauge\n");
-        let _ = writeln!(
-            out,
-            "sito_build_info{{version=\"{}\",commit=\"{}\"}} 1",
-            escape_label_value(&self.build_version),
-            escape_label_value(&self.build_commit)
-        );
-    }
 }
 
 /// Point-in-time copy of the monotonic counters that back window reports.
@@ -1668,20 +1309,6 @@ fn counter_delta(current: u64, previous: u64) -> u64 {
     }
 }
 
-/// Escapes a Prometheus label value per the exposition format spec.
-fn escape_label_value(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            other => escaped.push(other),
-        }
-    }
-    escaped
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,10 +1391,12 @@ mod tests {
         reg.observe_query_duration("allowed", 0.0012);
         reg.observe_upstream_rtt("tls://dns.quad9.net", 0.015);
         reg.inc_upstream_errors("tls://dns.quad9.net", "timeout");
+        reg.inc_upstream_cancelled("tls://dns.quad9.net");
         reg.set_upstream_health("tls://dns.quad9.net", 1.0);
         reg.inc_cache_hits();
         reg.inc_cache_misses();
         reg.set_cache_size_bytes(1024 * 1024);
+        reg.set_cache_ttl_reclamps(3);
         reg.inc_cache_stale_served();
         reg.inc_dnssec_bogus("tls://dns.quad9.net");
         reg.set_dnssec_key_cache(7, 3);
@@ -1783,15 +1412,18 @@ mod tests {
 
         let rendered = reg.render_prometheus();
 
-        // Verify all 18 metrics from Table 14.2 are present
+        // Verify the Table 14.2 families (plus the parallel-cancelled counter)
+        // are present.
         assert!(rendered.contains("sito_queries_total"));
         assert!(rendered.contains("sito_query_duration_seconds"));
         assert!(rendered.contains("sito_upstream_rtt_seconds"));
         assert!(rendered.contains("sito_upstream_errors_total"));
+        assert!(rendered.contains("sito_upstream_cancelled_total"));
         assert!(rendered.contains("sito_upstream_health"));
         assert!(rendered.contains("sito_cache_hits_total"));
         assert!(rendered.contains("sito_cache_misses_total"));
         assert!(rendered.contains("sito_cache_size_bytes"));
+        assert!(rendered.contains("sito_cache_ttl_reclamps_total 3"));
         assert!(rendered.contains("sito_cache_stale_served_total"));
         assert!(rendered.contains("sito_filter_rules"));
         assert!(rendered.contains("sito_filter_compile_seconds"));
@@ -1826,10 +1458,12 @@ mod tests {
         reg.observe_query_duration("blocked", 0.35);
         reg.observe_upstream_rtt("tls://dns.quad9.net", 0.015);
         reg.inc_upstream_errors("tls://dns.quad9.net", "timeout");
+        reg.inc_upstream_cancelled("tls://dns.quad9.net");
         reg.set_upstream_health("tls://dns.quad9.net", 1.0);
         reg.inc_cache_hits();
         reg.inc_cache_misses();
         reg.set_cache_size_bytes(1024 * 1024);
+        reg.set_cache_ttl_reclamps(3);
         reg.inc_cache_stale_served();
         reg.inc_dnssec_bogus("tls://dns.quad9.net");
         reg.set_dnssec_key_cache(7, 3);
@@ -1898,6 +1532,16 @@ sito_query_duration_seconds_bucket{verdict="blocked",le="5"} 1
 sito_query_duration_seconds_bucket{verdict="blocked",le="+Inf"} 1
 sito_query_duration_seconds_sum{verdict="blocked"} 0.35
 sito_query_duration_seconds_count{verdict="blocked"} 1
+# HELP sito_dns_acl_decisions_total DNS client ACL admission decisions
+# TYPE sito_dns_acl_decisions_total counter
+sito_dns_acl_decisions_total{action="allow",reason="default_policy",family="ipv4"} 0
+# HELP sito_dns_acl_matched_prefix_total DNS client ACL decisions by canonical matched prefix
+# TYPE sito_dns_acl_matched_prefix_total counter
+sito_dns_acl_matched_prefix_total{action="allow",prefix="__none__",family="ipv4"} 0
+# HELP sito_dns_acl_dropped_total DNS queries denied and silently dropped by the client ACL
+# TYPE sito_dns_acl_dropped_total counter
+sito_dns_acl_dropped_total{family="ipv4"} 0
+sito_dns_acl_dropped_total{family="ipv6"} 0
 # HELP sito_upstream_rtt_seconds Upstream round-trip time in seconds
 # TYPE sito_upstream_rtt_seconds histogram
 sito_upstream_rtt_seconds_bucket{upstream="tls://dns.quad9.net",le="0.00025"} 0
@@ -1920,6 +1564,9 @@ sito_upstream_rtt_seconds_count{upstream="tls://dns.quad9.net"} 1
 # HELP sito_upstream_errors_total Total errors encountered per upstream
 # TYPE sito_upstream_errors_total counter
 sito_upstream_errors_total{upstream="tls://dns.quad9.net",kind="timeout"} 1
+# HELP sito_upstream_cancelled_total Upstream parallel attempts cancelled before answering
+# TYPE sito_upstream_cancelled_total counter
+sito_upstream_cancelled_total{upstream="tls://dns.quad9.net"} 1
 # HELP sito_upstream_health Upstream resolver health status (1 = healthy, 0 = degraded/down)
 # TYPE sito_upstream_health gauge
 sito_upstream_health{upstream="tls://dns.quad9.net"} 1
@@ -1938,6 +1585,9 @@ sito_dnssec_key_cache_misses_total 3
 # HELP sito_cache_size_bytes Current memory size of cache in bytes
 # TYPE sito_cache_size_bytes gauge
 sito_cache_size_bytes 1048576
+# HELP sito_cache_ttl_reclamps_total Entries re-clamped by a TTL-only cache apply
+# TYPE sito_cache_ttl_reclamps_total counter
+sito_cache_ttl_reclamps_total 3
 # HELP sito_cache_stale_served_total Total stale cache answers served
 # TYPE sito_cache_stale_served_total counter
 sito_cache_stale_served_total 1
@@ -2033,6 +1683,21 @@ sito_stats_retention_rollup_deleted_rows_total 0
 # HELP sito_stats_retention_failures_total Failed stats retention sweeps
 # TYPE sito_stats_retention_failures_total counter
 sito_stats_retention_failures_total 0
+# HELP sito_stats_retention_skipped_hours_total Closed row-free hours skipped by the conservative guard (not a performance signal)
+# TYPE sito_stats_retention_skipped_hours_total counter
+sito_stats_retention_skipped_hours_total{reason="row_free"} 0
+# HELP sito_stats_retention_reopened_hours_total Hours processed while a late-row dirty marker was present
+# TYPE sito_stats_retention_reopened_hours_total counter
+sito_stats_retention_reopened_hours_total 0
+# HELP sito_stats_retention_markers_cleaned_total Stale no-row dirty markers removed by the explicit bounded cleanup
+# TYPE sito_stats_retention_markers_cleaned_total counter
+sito_stats_retention_markers_cleaned_total 0
+# HELP sito_stats_retention_dirty_hours Remaining stats_dirty_hours markers after the latest sweep
+# TYPE sito_stats_retention_dirty_hours gauge
+sito_stats_retention_dirty_hours 0
+# HELP sito_stats_retention_watermark_lag_seconds now minus stats_watermark.last_ts (diagnostic only)
+# TYPE sito_stats_retention_watermark_lag_seconds gauge
+sito_stats_retention_watermark_lag_seconds 0
 # HELP sito_stats_rollup_retention_days Configured hourly rollup retention in days
 # TYPE sito_stats_rollup_retention_days gauge
 sito_stats_rollup_retention_days 0
@@ -2077,6 +1742,126 @@ sito_build_info{version="1.0.0",commit="abc1234"} 1
         assert!(rendered.contains(
             r#"sito_ha_protocol_rejections_total{role="slave",reason="version_mismatch"} 1"#
         ));
+    }
+
+    #[test]
+    fn test_ha_promotion_metrics_are_absent_until_configured() {
+        let reg = MetricsRegistry::new("1.0.0", "test");
+        let rendered = reg.render_prometheus();
+        assert!(
+            !rendered.contains("sito_ha_promotion_"),
+            "a non-HA process must not emit promotion series"
+        );
+    }
+
+    #[test]
+    fn test_ha_promotion_disabled_emits_only_the_enabled_gauge() {
+        let reg = MetricsRegistry::new("1.0.0", "test");
+        reg.init_ha_promotion_metrics(false);
+        let rendered = reg.render_prometheus();
+        assert!(rendered.contains("sito_ha_promotion_enabled 0"));
+        for absent in [
+            "sito_ha_promotion_lease_held",
+            "sito_ha_promotion_term",
+            "sito_ha_promotion_attempts_total",
+            "sito_ha_promotion_witness_requests_total",
+            "sito_ha_promotion_quiesce_remaining_seconds",
+            "sito_ha_promotion_reconcile_remaining_seconds",
+            "sito_ha_promotion_last_success_timestamp_seconds",
+        ] {
+            assert!(
+                !rendered.contains(absent),
+                "{absent} must not be exposed for a disabled promotion engine"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ha_promotion_enabled_families_and_bounded_labels() {
+        let reg = MetricsRegistry::new("1.0.0", "test");
+        reg.init_ha_promotion_metrics(true);
+        reg.observe_ha_promotion_status(true, true, 8, 12, 0);
+        reg.inc_ha_promotion_attempt("success");
+        reg.inc_ha_promotion_attempt("not-a-real-result");
+        reg.inc_ha_promotion_witness_request("renew", "success");
+        reg.inc_ha_promotion_witness_request("not-an-op", "success");
+        reg.inc_ha_promotion_lease_renew_failure();
+        reg.inc_ha_promotion_fenced("lease_lost");
+        reg.inc_ha_promotion_fenced("injected detail that must not become a label");
+        reg.inc_ha_promotion_refusal("candidate_behind");
+        reg.inc_ha_promotion_publish_abort("cluster_forked");
+        reg.set_ha_promotion_last_success_seconds(1_760_000_000);
+
+        let rendered = reg.render_prometheus();
+        assert!(rendered.contains("sito_ha_promotion_enabled 1"));
+        assert!(rendered.contains("sito_ha_promotion_lease_held 1"));
+        assert!(rendered.contains("sito_ha_promotion_term 8"));
+        assert!(rendered.contains(r#"sito_ha_promotion_attempts_total{result="success"} 1"#));
+        assert!(rendered.contains(r#"sito_ha_promotion_attempts_total{result="other"} 1"#));
+        assert!(rendered.contains(
+            r#"sito_ha_promotion_witness_requests_total{op="renew",result="success"} 1"#
+        ));
+        assert!(rendered.contains(
+            r#"sito_ha_promotion_witness_requests_total{op="other",result="success"} 1"#
+        ));
+        assert!(rendered.contains("sito_ha_promotion_lease_renew_failures_total 1"));
+        assert!(rendered.contains(r#"sito_ha_promotion_fenced_total{reason="lease_lost"} 1"#));
+        assert!(rendered.contains(r#"sito_ha_promotion_fenced_total{reason="other"} 1"#));
+        assert!(
+            rendered.contains(r#"sito_ha_promotion_refusals_total{reason="candidate_behind"} 1"#)
+        );
+        assert!(
+            rendered
+                .contains(r#"sito_ha_promotion_publish_aborts_total{reason="cluster_forked"} 1"#)
+        );
+        assert!(rendered.contains("sito_ha_promotion_quiesce_remaining_seconds 12"));
+        assert!(rendered.contains("sito_ha_promotion_reconcile_remaining_seconds 0"));
+        assert!(rendered.contains("sito_ha_promotion_last_success_timestamp_seconds 1760000000"));
+
+        // No node, holder, token or cluster identifiers may become labels.
+        for forbidden in ["node_id=", "holder=", "token=", "cluster_id="] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{forbidden} must not be a label"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ha_state_distribution_metrics_never_contain_secrets() {
+        let reg = MetricsRegistry::new("1.0.0", "test");
+        reg.init_ha_state_distribution_metrics(true);
+        reg.inc_ha_state_distribution_request("sent");
+        reg.inc_ha_state_distribution_request("installed");
+        reg.inc_ha_state_distribution_request("rejected");
+        reg.add_ha_state_distribution_bytes("sent", 123.0);
+        reg.add_ha_state_distribution_bytes("received", 456.0);
+        reg.set_ha_state_distribution_last_success_seconds(1_760_000_000);
+        reg.inc_ha_state_distribution_rejection("state_distribution_forked");
+        reg.inc_ha_state_distribution_capability_missing();
+        reg.inc_ha_state_distribution_key_unwrap_failure();
+        let rendered = reg.render_prometheus();
+        assert!(rendered.contains("sito_ha_state_distribution_enabled 1"));
+        assert!(rendered.contains(r#"sito_ha_state_distribution_requests_total{result="sent"} 1"#));
+        assert!(rendered.contains(
+            r#"sito_ha_state_distribution_rejections_total{reason="state_distribution_forked"} 1"#
+        ));
+        assert!(
+            rendered.contains("sito_ha_state_distribution_bytes_total{direction=\"sent\"} 123")
+        );
+        assert!(rendered.contains("sito_ha_state_distribution_capability_missing_total 1"));
+        assert!(rendered.contains("sito_ha_state_distribution_key_unwrap_failures_total 1"));
+        for forbidden in [
+            "PRIVATE KEY",
+            "ed25519:",
+            "slave_token",
+            "BEGIN CERTIFICATE",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{forbidden} leaked into metrics"
+            );
+        }
     }
 
     #[test]
@@ -2238,6 +2023,7 @@ sito_build_info{version="1.0.0",commit="abc1234"} 1
         for name in ["removed.example", "kept.example"] {
             reg.observe_upstream_rtt(name, 0.010);
             reg.inc_upstream_errors(name, "timeout");
+            reg.inc_upstream_cancelled(name);
             reg.set_upstream_health(name, 0.0);
         }
 
@@ -2257,6 +2043,7 @@ sito_build_info{version="1.0.0",commit="abc1234"} 1
         for family in [
             "sito_upstream_health{upstream=\"kept.example\"}",
             "sito_upstream_errors_total{upstream=\"kept.example\",kind=\"timeout\"}",
+            "sito_upstream_cancelled_total{upstream=\"kept.example\"}",
             "sito_upstream_rtt_seconds_count{upstream=\"kept.example\"}",
         ] {
             assert!(
@@ -2412,6 +2199,43 @@ mod allocation_tests {
     }
 
     #[test]
+    fn test_retention_guard_metrics_are_cumulative_and_bounded() {
+        let reg = MetricsRegistry::new("1.0.0", "test");
+        let report = crate::RetentionReport {
+            skipped_hours: 2,
+            reopened_hours: 1,
+            markers_cleaned: 3,
+            dirty_hours: 4,
+            watermark_lag_seconds: Some(90),
+            skip_error: Some("table_missing".to_string()),
+            ..crate::RetentionReport::default()
+        };
+        reg.record_retention_guard(&report);
+
+        let rendered = reg.render_prometheus();
+        assert!(
+            rendered.contains("sito_stats_retention_skipped_hours_total{reason=\"row_free\"} 2")
+        );
+        assert!(rendered.contains("sito_stats_retention_reopened_hours_total 1"));
+        assert!(rendered.contains("sito_stats_retention_markers_cleaned_total 3"));
+        assert!(rendered.contains("sito_stats_retention_dirty_hours 4"));
+        assert!(rendered.contains("sito_stats_retention_watermark_lag_seconds 90"));
+        assert!(
+            rendered.contains("sito_stats_retention_skip_errors_total{reason=\"table_missing\"} 1"),
+            "a bounded reason label must be rendered: {rendered}"
+        );
+
+        reg.record_retention_guard(&report);
+        let rendered = reg.render_prometheus();
+        assert!(
+            rendered.contains("sito_stats_retention_skipped_hours_total{reason=\"row_free\"} 4")
+        );
+        assert!(
+            rendered.contains("sito_stats_retention_skip_errors_total{reason=\"table_missing\"} 2")
+        );
+    }
+
+    #[test]
     fn test_retention_metrics_record_success_and_failure() {
         use std::sync::atomic::Ordering;
         let reg = MetricsRegistry::new("1.0.0", "test");
@@ -2532,6 +2356,57 @@ mod allocation_tests {
             reg.render_prometheus()
                 .contains(r#"sito_filter_rules{list="total"} 42"#),
             "a partial status must not reset the rule gauge to zero"
+        );
+    }
+
+    #[test]
+    fn test_acl_metrics_are_bounded_and_private() {
+        let reg = MetricsRegistry::new("2.0.0", "test");
+        reg.inc_acl_decision("allow", "explicit_allow", "ipv4");
+        reg.inc_acl_decision("deny", "explicit_deny", "ipv4");
+        reg.inc_acl_decision("deny", "default_policy", "ipv6");
+        reg.inc_acl_matched_prefix("allow", "192.168.1.0/24", "ipv4");
+        reg.inc_acl_matched_prefix("deny", "192.168.1.128/25", "ipv4");
+        reg.inc_acl_dropped("ipv4");
+        reg.inc_acl_dropped("ipv6");
+
+        let text = reg.render_prometheus();
+        assert!(text.contains(
+            r#"sito_dns_acl_decisions_total{action="deny",reason="explicit_deny",family="ipv4"} 1"#
+        ));
+        assert!(text.contains(
+            r#"sito_dns_acl_decisions_total{action="deny",reason="default_policy",family="ipv6"} 1"#
+        ));
+        assert!(text.contains(
+            r#"sito_dns_acl_matched_prefix_total{action="allow",prefix="192.168.1.0/24",family="ipv4"} 1"#
+        ));
+        assert!(text.contains(r#"sito_dns_acl_dropped_total{family="ipv4"} 1"#));
+        assert!(text.contains(r#"sito_dns_acl_dropped_total{family="ipv6"} 1"#));
+        // No client address or query name is ever a label.
+        assert!(!text.contains("198.51.100."), "no client IP labels: {text}");
+        assert!(!text.contains("example.com"), "no qname labels: {text}");
+
+        // Entry-derived prefixes beyond the exporter cap collapse, so scrape
+        // size is bounded regardless of the number of configured entry ids.
+        for octet in 0..300u16 {
+            let prefix = format!("10.{}.{}.0/24", octet / 256, octet % 256);
+            reg.inc_acl_matched_prefix("allow", &prefix, "ipv4");
+        }
+        let text = reg.render_prometheus();
+        assert!(
+            text.contains(r#"sito_dns_acl_matched_prefix_total{action="allow",prefix="__other__",family="ipv4"}"#),
+            "overflow prefixes must collapse into __other__: {text}"
+        );
+        let distinct: std::collections::HashSet<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("sito_dns_acl_matched_prefix_total{"))
+            .filter_map(|line| line.split("prefix=\"").nth(1))
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(
+            distinct.len() <= 257,
+            "matched-prefix series must stay bounded: {}",
+            distinct.len()
         );
     }
 }

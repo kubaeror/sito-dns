@@ -122,6 +122,297 @@ fn test_unknown_keys_are_rejected_everywhere() {
 }
 
 #[test]
+fn test_clients_trust_arp_is_an_optional_v2_field() {
+    // The key is registered in the v1→v2 map, so the real loader accepts it.
+    let enabled = Config::from_toml_str(&format!("{TEST_BASE}[clients]\ntrust_arp = true\n"))
+        .expect("clients.trust_arp = true must pass the real v2 loader");
+    let clients = enabled.clients.clone().expect("[clients] section");
+    assert_eq!(
+        clients.get("trust_arp").and_then(toml::Value::as_bool),
+        Some(true)
+    );
+
+    // Absent means the documented default (`false`) and the key is not
+    // fabricated in the raw section.
+    let default = Config::from_toml_str(&format!("{TEST_BASE}[clients]\n"))
+        .expect("omitting trust_arp must stay valid");
+    let clients = default.clients.expect("[clients] section");
+    assert!(clients.get("trust_arp").is_none());
+
+    // The opt-in round-trips through the v2 document (config save/HA apply).
+    let document = toml::to_string_pretty(&enabled).expect("serialize config");
+    assert!(
+        document.contains("trust_arp = true"),
+        "trust_arp must survive serialization: {document}"
+    );
+    Config::from_toml_str(&document).expect("the serialized opt-in re-parses");
+}
+
+#[test]
+fn test_web_idempotency_fields_are_optional_v2_fields() {
+    // Explicit values pass the real loader and are visible through the typed
+    // getter.
+    let explicit = Config::from_toml_str(&format!(
+        "{TEST_BASE}[web]\n\
+         idempotency_enabled = false\n\
+         idempotency_ttl_hours = 12\n\
+         idempotency_max_entries = 500\n"
+    ))
+    .expect("web idempotency fields must pass the real v2 loader");
+    let web = explicit.get_web_config();
+    assert!(!web.idempotency_enabled);
+    assert_eq!(web.idempotency_ttl_hours, 12);
+    assert_eq!(web.idempotency_max_entries, 500);
+
+    // Absent keys keep the documented defaults and are not fabricated in the
+    // raw section.
+    let default = Config::from_toml_str(TEST_BASE).expect("omitting the keys stays valid");
+    let web = default.get_web_config();
+    assert!(web.idempotency_enabled);
+    assert_eq!(web.idempotency_ttl_hours, 24);
+    assert_eq!(web.idempotency_max_entries, 10000);
+    assert!(default.web.is_none());
+
+    // Explicit values must serialize and re-parse.
+    let document = toml::to_string_pretty(&explicit).expect("serialize config");
+    for expected in [
+        "idempotency_enabled = false",
+        "idempotency_ttl_hours = 12",
+        "idempotency_max_entries = 500",
+    ] {
+        assert!(
+            document.contains(expected),
+            "explicit web field '{expected}' must survive serialization: {document}"
+        );
+    }
+    Config::from_toml_str(&document).expect("the serialized idempotency config re-parses");
+
+    // The documented ranges are enforced by the real loader.
+    for (field, value) in [
+        ("idempotency_ttl_hours", "0"),
+        ("idempotency_ttl_hours", "169"),
+        ("idempotency_max_entries", "99"),
+        ("idempotency_max_entries", "100001"),
+    ] {
+        let err = Config::from_toml_str(&format!("{TEST_BASE}[web]\n{field} = {value}\n"))
+            .expect_err("out-of-range idempotency values must be rejected");
+        assert!(
+            err.to_string().contains(field),
+            "the loader error must name '{field}': {err}"
+        );
+    }
+}
+
+#[test]
+fn test_stats_watermark_skip_is_an_optional_v2_field() {
+    let explicit = Config::from_toml_str(&format!("{TEST_BASE}[stats]\nwatermark_skip = true\n"))
+        .expect("stats.watermark_skip = true must pass the real v2 loader");
+    assert!(explicit.get_stats_config().watermark_skip);
+
+    let default = Config::from_toml_str(TEST_BASE).expect("omitting the key stays valid");
+    assert!(!default.get_stats_config().watermark_skip);
+    assert!(default.stats.is_none());
+
+    let document = toml::to_string_pretty(&explicit).expect("serialize config");
+    assert!(
+        document.contains("watermark_skip = true"),
+        "watermark_skip must survive serialization: {document}"
+    );
+    Config::from_toml_str(&document).expect("the serialized watermark config re-parses");
+}
+
+#[test]
+fn test_clients_upstream_weights_are_an_optional_v2_field() {
+    // Explicit weights pass the real loader; an IPv4 literal and a hostname
+    // exercise both key shapes.
+    let explicit = Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n\
+         [[clients.entries]]\n\
+         name = \"phone\"\n\
+         upstreams = [\"1.1.1.1\", \"dns.quad9.net\"]\n\
+         [clients.entries.upstream_weights]\n\
+         \"1.1.1.1\" = 50\n\
+         \"dns.quad9.net\" = 100\n"
+    ))
+    .expect("clients.entries[].upstream_weights must pass the real v2 loader");
+
+    // Empty table and absent table both stay valid.
+    Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+         [clients.entries.upstream_weights]\n"
+    ))
+    .expect("an empty upstream_weights table is valid");
+    Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n"
+    ))
+    .expect("an absent upstream_weights table is valid");
+
+    // The raw table round-trips through config serialization.
+    let document = toml::to_string_pretty(&explicit).expect("serialize config");
+    assert!(
+        document.contains("upstream_weights"),
+        "upstream_weights must survive serialization: {document}"
+    );
+    Config::from_toml_str(&document).expect("the serialized weights config re-parses");
+
+    // Invalid targets, targets outside the client's scope, non-integer or
+    // non-table shapes and out-of-range weights are rejected with the field
+    // named.
+    for (label, body) in [
+        (
+            "invalid target",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"not a target!\" = 50\n",
+        ),
+        (
+            "target not in the client scope",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"9.9.9.9\" = 50\n",
+        ),
+        (
+            "weight without an upstreams list",
+            "[clients.entries.upstream_weights]\n\"1.1.1.1\" = 50\n",
+        ),
+        (
+            "non-integer weight",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"1.1.1.1\" = \"high\"\n",
+        ),
+        (
+            "zero weight",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"1.1.1.1\" = 0\n",
+        ),
+        (
+            "weight above the bound",
+            "upstreams = [\"1.1.1.1\"]\n\
+             [clients.entries.upstream_weights]\n\"1.1.1.1\" = 101\n",
+        ),
+        ("non-table", "upstream_weights = 5\n"),
+    ] {
+        let err = Config::from_toml_str(&format!(
+            "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n{body}"
+        ))
+        .expect_err("invalid upstream_weights must be rejected");
+        assert!(
+            err.to_string().contains("upstream_weights"),
+            "{label}: expected upstream_weights in {err}"
+        );
+    }
+
+    // A duplicate key is rejected by the TOML parser rather than letting the
+    // last value win silently.
+    let duplicate = Config::from_toml_str(&format!(
+        "{TEST_BASE}[clients]\n[[clients.entries]]\nname = \"phone\"\n\
+         upstreams = [\"1.1.1.1\"]\n\
+         [clients.entries.upstream_weights]\n\"1.1.1.1\" = 10\n\"1.1.1.1\" = 20\n"
+    ))
+    .expect_err("duplicate upstream_weights keys must be rejected");
+    assert!(
+        duplicate.to_string().contains("1.1.1.1"),
+        "the duplicate key must be named: {duplicate}"
+    );
+}
+
+#[test]
+fn test_auth_api_rate_limit_is_a_hot_applied_v2_field() {
+    // The key is registered in the v1→v2 map, so the real loader accepts it.
+    let ctx = Config::from_toml_str(&format!(
+        "{TEST_BASE}[auth]\napi_rate_limit_per_minute = 10\n"
+    ))
+    .expect("auth.api_rate_limit_per_minute = 10 must pass the real v2 loader");
+    let auth = ctx.get_auth_config();
+    assert_eq!(auth.api_rate_limit_per_minute, 10);
+
+    // Absent means the documented default and the key is not fabricated in
+    // the raw section.
+    let default = Config::from_toml_str(TEST_BASE).expect("omitting the key stays valid");
+    assert_eq!(default.get_auth_config().api_rate_limit_per_minute, 600);
+    assert!(
+        default
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.get("api_rate_limit_per_minute"))
+            .is_none(),
+        "the default must not be written into the raw [auth] table"
+    );
+
+    // 0 is the documented opt-out and survives validation plus serialization.
+    let disabled = Config::from_toml_str(&format!(
+        "{TEST_BASE}[auth]\napi_rate_limit_per_minute = 0\n"
+    ))
+    .expect("0 disables the per-account limit");
+    assert_eq!(disabled.get_auth_config().api_rate_limit_per_minute, 0);
+    let document = toml::to_string_pretty(&disabled).expect("serialize config");
+    assert!(document.contains("api_rate_limit_per_minute = 0"));
+    Config::from_toml_str(&document).expect("the serialized opt-out re-parses");
+
+    // The documented upper bound is enforced by the real loader.
+    let too_high = Config::from_toml_str(&format!(
+        "{TEST_BASE}[auth]\napi_rate_limit_per_minute = 1000001\n"
+    ))
+    .expect_err("the real loader must reject values above the cap");
+    assert!(
+        too_high.to_string().contains("api_rate_limit_per_minute"),
+        "the loader error must name the field: {too_high}"
+    );
+}
+
+#[test]
+fn test_auth_token_max_ttl_is_a_v2_field() {
+    // The key is registered in the v1→v2 map, so the real loader accepts it.
+    let explicit = Config::from_toml_str(&format!(
+        "{TEST_BASE}[auth]\ntoken_default_ttl_days = 30\ntoken_max_ttl_days = 60\n"
+    ))
+    .expect("auth.token_max_ttl_days = 60 must pass the real v2 loader");
+    let auth = explicit.get_auth_config();
+    assert_eq!(auth.token_default_ttl_days, 30);
+    assert_eq!(auth.token_max_ttl_days, 60);
+
+    // Absent means the documented default and the key is not fabricated in
+    // the raw [auth] table.
+    let default = Config::from_toml_str(TEST_BASE).expect("omitting the key stays valid");
+    assert_eq!(default.get_auth_config().token_max_ttl_days, 365);
+    assert!(
+        default
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.get("token_max_ttl_days"))
+            .is_none(),
+        "the default must not be written into the raw [auth] table"
+    );
+
+    // 0 is the documented "no maximum" opt-out and survives serialization.
+    let disabled = Config::from_toml_str(&format!("{TEST_BASE}[auth]\ntoken_max_ttl_days = 0\n"))
+        .expect("0 disables the maximum token lifetime");
+    assert_eq!(disabled.get_auth_config().token_max_ttl_days, 0);
+    let document = toml::to_string_pretty(&disabled).expect("serialize config");
+    assert!(document.contains("token_max_ttl_days = 0"));
+    Config::from_toml_str(&document).expect("the serialized opt-out re-parses");
+
+    // A default longer than the maximum fails at the real loader.
+    let inconsistent = Config::from_toml_str(&format!(
+        "{TEST_BASE}[auth]\ntoken_default_ttl_days = 400\ntoken_max_ttl_days = 365\n"
+    ))
+    .expect_err("the real loader must reject default > max");
+    assert!(
+        inconsistent
+            .to_string()
+            .contains("auth.token_default_ttl_days"),
+        "the loader error must name the offending default: {inconsistent}"
+    );
+
+    // The documented upper bound is enforced by the real loader.
+    let too_high =
+        Config::from_toml_str(&format!("{TEST_BASE}[auth]\ntoken_max_ttl_days = 3651\n"))
+            .expect_err("the real loader must reject values above the cap");
+    assert!(
+        too_high.to_string().contains("token_max_ttl_days"),
+        "the loader error must name the field: {too_high}"
+    );
+}
+
+#[test]
 fn test_duplicate_dns_bind_addresses_are_rejected() {
     expect_cross_section(
         &format!("{TEST_BASE}[dns]\nbind = [\"127.0.0.1\", \"127.0.0.1\"]\n"),
@@ -835,6 +1126,127 @@ fn test_migration_materializes_the_v1_web_bind_default() {
             .defaults_materialized
             .iter()
             .any(|field| field == "web.bind")
+    );
+}
+
+#[test]
+fn test_migration_materializes_clients_default_policy_allow() {
+    // ADR-0011: a v1 upgrade must preserve allow behavior and make it
+    // explicit exactly once; migration never invents deny or allow rules.
+    for v1 in [
+        "config_version = 1\n[upstream]\nservers = [\"1.1.1.1\"]\n",
+        "config_version = 1\n[upstream]\nservers = [\"1.1.1.1\"]\n[clients]\n",
+        "config_version = 1\n[upstream]\nservers = [\"1.1.1.1\"]\n[clients]\n[[clients.entries]]\nname = \"phone\"\nids = [\"192.168.1.20\"]\n",
+    ] {
+        let outcome = Config::migrate_v1_to_v2(v1, &MigrationOptions::default()).expect("migrate");
+        let parsed = Config::from_toml_str(&outcome.document).expect("valid v2");
+        let clients = parsed
+            .clients
+            .as_ref()
+            .and_then(toml::Value::as_table)
+            .expect("clients table");
+        assert_eq!(
+            clients.get("default_policy").and_then(toml::Value::as_str),
+            Some("allow"),
+            "migration must materialize the compatibility default"
+        );
+        assert!(
+            clients.get("acl").is_none(),
+            "migration must not invent [clients.acl]: {clients:?}"
+        );
+        assert!(
+            outcome
+                .report
+                .defaults_materialized
+                .iter()
+                .any(|field| field == "clients.default_policy"),
+            "materialization must be reported: {:?}",
+            outcome.report.defaults_materialized
+        );
+        assert!(
+            !outcome
+                .report
+                .safe_defaults_applied
+                .iter()
+                .any(|field| field == "clients.default_policy"),
+            "the ACL is never a safe-default rewrite"
+        );
+    }
+}
+
+#[test]
+fn test_migration_adopt_safe_defaults_keeps_acl_allow_with_warning() {
+    let v1 = "config_version = 1\n[upstream]\nservers = [\"1.1.1.1\"]\n[clients]\n[[clients.entries]]\nname = \"phone\"\nids = [\"192.168.1.20\"]\n";
+    let outcome = Config::migrate_v1_to_v2(
+        v1,
+        &MigrationOptions {
+            adopt_safe_defaults: true,
+            ..MigrationOptions::default()
+        },
+    )
+    .expect("migrate");
+    let parsed = Config::from_toml_str(&outcome.document).expect("valid v2");
+    let clients = parsed
+        .clients
+        .as_ref()
+        .and_then(toml::Value::as_table)
+        .expect("clients table");
+    assert_eq!(
+        clients.get("default_policy").and_then(toml::Value::as_str),
+        Some("allow"),
+        "--adopt-safe-defaults must not flip admission"
+    );
+    assert!(
+        !outcome
+            .report
+            .safe_defaults_applied
+            .iter()
+            .any(|field| field == "clients.default_policy"),
+        "the ACL is intentionally not in the safe-default table"
+    );
+    assert!(
+        outcome
+            .report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("clients.default_policy")
+                && warning.contains("not part of")),
+        "the operator must be told to opt in deliberately: {:?}",
+        outcome.report.warnings
+    );
+}
+
+#[test]
+fn test_migration_does_not_overwrite_an_existing_acl_policy() {
+    // A repeated/other migration input that already carries the key must be
+    // left byte-for-byte semantically unchanged.
+    let v1 = "config_version = 1\n[upstream]\nservers = [\"1.1.1.1\"]\n[clients]\ndefault_policy = \"deny\"\n[clients.acl]\nallow = [\"192.168.1.0/24\"]\nallow_entry_ids = true\n";
+    let outcome = Config::migrate_v1_to_v2(v1, &MigrationOptions::default()).expect("migrate");
+    let parsed = Config::from_toml_str(&outcome.document).expect("valid v2");
+    let clients = parsed
+        .clients
+        .as_ref()
+        .and_then(toml::Value::as_table)
+        .expect("clients table");
+    assert_eq!(
+        clients.get("default_policy").and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    let acl = clients
+        .get("acl")
+        .and_then(toml::Value::as_table)
+        .expect("acl table");
+    assert_eq!(
+        acl.get("allow_entry_ids").and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        !outcome
+            .report
+            .defaults_materialized
+            .iter()
+            .any(|field| field == "clients.default_policy"),
+        "an existing policy is never re-materialized"
     );
 }
 

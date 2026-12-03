@@ -8,10 +8,11 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub async fn rewrites_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     let store = crate::handlers::rewrites::load_rewrite_store(&ctx);
     let rewrites: Vec<RewriteViewItem> = store
@@ -33,6 +34,8 @@ pub async fn rewrites_page(State(ctx): State<ServerContext>, headers: HeaderMap)
         user_role: &user.role.to_string(),
         active_tab: "rewrites",
         version: env!("CARGO_PKG_VERSION"),
+        ha_replica,
+        ha_master_url,
         rewrites,
     })
     .into_response()
@@ -50,11 +53,8 @@ pub async fn rewrites_add_handler(
     headers: HeaderMap,
     Form(form): Form<AddRewriteForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;
@@ -95,11 +95,8 @@ pub async fn rewrites_delete_handler(
     headers: HeaderMap,
     Form(form): Form<DeleteRewriteForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Operator {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Operator) {
+        return response;
     }
 
     let _apply_guard = ctx.lock_config_apply().await;

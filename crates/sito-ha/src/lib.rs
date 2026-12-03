@@ -9,33 +9,56 @@
 pub mod bundle;
 pub mod config;
 pub mod crypto;
+pub mod distribution;
 pub mod error;
 pub mod master;
+mod private_file;
+pub mod promotion;
 pub mod protocol;
 pub mod readiness;
+pub mod rotation;
 pub mod session;
 pub mod slave;
+mod state_validation;
 pub mod transport;
+pub mod witness;
 
 pub use bundle::{
-    AppliedWatermark, ConfigBundle, FilterListMetadata, build_and_sign_push, build_config_bundle,
-    config_digest, push_payload_hash, sanitize_config_for_bundle, sanitized_configs_equal,
-    scan_for_secrets, seal_bundle_identity, shared_config_digest, signing_key_fingerprint,
-    substitute_secrets, verify_and_unpack_push, verify_and_unpack_push_with_watermark,
-    watermark_covers,
+    AppliedWatermark, ConfigBundle, FilterListMetadata, SHARED_DIFF_UNPARSEABLE,
+    build_and_sign_push, build_config_bundle, config_digest, push_payload_hash,
+    sanitize_config_for_bundle, sanitized_configs_equal, scan_for_secrets, seal_bundle_identity,
+    shared_config_diff, shared_config_digest, signing_key_fingerprint, substitute_secrets,
+    verify_and_unpack_push, verify_and_unpack_push_with_watermark, watermark_covers,
 };
 pub use config::{HaConfig, config_from, config_from_unvalidated, readiness_required};
 pub use crypto::{
-    CertOwnership, Ed25519SigningKey, GeneratedCerts, compute_blake3_fingerprint,
+    CertOwnership, Ed25519SigningKey, GeneratedCerts, WitnessCert, compute_blake3_fingerprint,
     generate_ha_certs, generate_ha_certs_with_options, generate_ha_certs_with_sans,
-    parse_public_key, verify_ed25519_signature,
+    generate_witness_cert, parse_public_key, verify_ed25519_signature,
+};
+pub use distribution::{
+    CAPABILITY as CAPABILITY_STATE_DISTRIBUTION, DistributionError, DistributionMode,
+    InstallOutcome, MasterDistribution, SlaveDistribution, SlaveDistributionConfig,
 };
 pub use error::HaError;
 pub use master::{
     MasterCoordinator, PublishOutcome, ResyncOutcome, SlaveSummary, spawn_master_server,
 };
+pub use promotion::{
+    ConfiguredRole, EffectiveRole, Eligibility, FenceMarker, FenceReason, FenceStore, HaStateStore,
+    LeaseBackend, LoadedState, PromotionAudit, PromotionBookkeeping, PromotionEngine,
+    PromotionHost, PromotionOutcome, PromotionPhase, PromotionSnapshot, PublicationBaseline,
+    PublishDeadline, WITNESS_REQUEST_TIMEOUT, WitnessClient, WitnessClientError,
+};
 pub use protocol::{AckConflict, HaMessage, PROTOCOL_VERSION, UpstreamReport};
 pub use readiness::{HaReadiness, HaReadinessState};
+pub use rotation::{
+    HA_STATE_FILE, SIGNING_KEY_FILE, SigningKeyRotation, rotate_master_signing_key,
+};
+pub use slave::worker::{
+    AppliedPush, MergedPushConfig, PreviousPushDocument, PreviousPushState, PushApplyError,
+    PushMerge,
+};
 pub use slave::{
     SlaveAppHandles, SlaveConfigApplier, SlaveState, SlaveStatusTracker, apply_config_push,
     spawn_slave_worker,
@@ -43,6 +66,12 @@ pub use slave::{
 pub use transport::{
     ExponentialBackoff, MAX_WS_MESSAGE_SIZE, PinnedClientCertVerifier, PinnedServerCertVerifier,
     build_client_tls_config, build_server_tls_config, ws_config,
+};
+pub use witness::{
+    AcquireRequest, Clock, LeaseAdminOutcome, LeaseInfo, LeaseOpError, LeaseRecord, LeaseStore,
+    ManualClock, RenewRequest, SystemClock, WitnessConfig, WitnessError, WitnessHandle,
+    lease_admin_set, lease_admin_set_term_only, normalize_bundle_hash, normalize_hash,
+    read_token_file, start_witness_server, validate_token_file,
 };
 
 #[cfg(test)]
@@ -485,6 +514,11 @@ mod tests {
         assert!(cfg.validate("slave").is_err());
 
         cfg.allow_insecure_ws = true;
+        assert!(
+            cfg.validate("slave").is_err(),
+            "plaintext without a token must stay rejected"
+        );
+        cfg.slave_token = Some("secret".to_string());
         assert!(cfg.validate("slave").is_ok());
     }
 

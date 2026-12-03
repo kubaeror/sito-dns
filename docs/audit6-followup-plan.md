@@ -298,7 +298,7 @@ The catalog lists every material finding from the eight audits. Some P2/P3 items
 | P3-18 | CI | `cargo clippy` lacks `--locked`; security workflow only runs on dependency-path changes or weekly; no coverage tool/cargo-machete/udeps. |
 | P3-19 | CI | `deny.toml` ignores `RUSTSEC-2026-0374` but cargo-deny reports `advisory-not-detected`; stale suppression. |
 | P3-20 | Ops | Uninstall leaves cosign installed; installer proceeds without systemd; `setcap || true`; no uninstaller test. |
-| P3-21 | Ops | `scripts/test-ha-ownership-root.sh` is root-gated and not in CI. |
+| P3-21 | Ops | `scripts/test-ha-ownership-root.sh` is root-gated; the manual/weekly `ha-ownership.yml` lane wires it into CI without making it a PR gate. |
 | P3-22 | Ops | `fuzz/target` is 2.2 GB and root `target` 39 GB; `.opencode` 63 MB; `__pycache__` tracked/untracked artifacts. |
 | P3-23 | Ops | Two systemd unit copies and two hook systems can drift. |
 | P3-24 | Ops | `.dockerignore` may not exclude `fuzz/target`; add explicit exclusion. |
@@ -1397,14 +1397,16 @@ from a browser session require a fresh session-bound `X-Reauth-Token` (Admin API
 tokens are exempt). Argon2 hash/verify work is bounded to four concurrent
 operations and all login/re-auth/change-password inputs are length-capped.
 The wizard now treats an unchecked cache/filtering/DNSSEC/CNAME box as an
-explicit disable, and the unimplemented upstream weight control is removed.
+explicit disable, and the inert upstream weight control was later replaced by
+F1's working weighted-balancing control.
 `create_client`, `add_client_group`, `add_filter_list` and `add_rewrite` return
 `201`; the TOTP challenge remains `202`, duplicate groups remain `409`, and
 `update_user` reports the real TOTP state. Evidence: Phase 2 — auth, RBAC and
 self-service 2FA section in `docs/audit6-test-matrix.md` and §22 of
 `docs/2.0-public-api-diff.md`. Deferred residuals: second proof for
-`delete_user`/`delete_token` and real weighted upstream balancing remain
-unimplemented beyond Phase 2 (they were not delivered by WP-2.11).
+`delete_user`/`delete_token` remained unimplemented beyond Phase 2 (not
+delivered by WP-2.11); real weighted upstream balancing was delivered later by
+F1.
 
 ### WP-2.11 — API hardening, OpenAPI, config apply, updater
 
@@ -1440,7 +1442,7 @@ updater section in `docs/audit6-test-matrix.md` and §26 of
 compatibility facade are absent and deferred; systemd unit/installer E2E and
 atomic installer rollback are WP-2.13; the update lock is process-wide (no
 cross-process file lock); legacy `?token=` WebSocket authentication removal is
-implemented by WP-2.14; weighted upstream balancing remains unimplemented.
+implemented by WP-2.14; weighted upstream balancing was delivered later by F1.
 
 ### WP-2.12 — Stats retention, PII, and polling
 
@@ -1469,11 +1471,14 @@ and the three WP commits (`a385e76`, `7d7d6ec`, `dfd7b7e`) on
   retroactive anonymization needs a bounded, crash-resumable rewrite and is
   deferred (documented in `sito-stats/src/anonymize.rs` and the config
   reference).
-- **P2-61 (keep-aggregates clear):** the operator-requested
-  `keep_aggregates=true` clear is deliberately one whole-range transaction and
-  loads all affected hours' top lists in memory; normal retention remains
-  hour-bounded with per-hour temp tables. The whole-range cost is a documented
-  residual.
+- **P2-61 (keep-aggregates clear): resolved in the 2.0 final pass.** The
+  `keep_aggregates=true` clear is now hour-bounded and row-bounded (5,000-row
+  `(ts, id)` chunks, one committed transaction per chunk) with per-chunk delta
+  merges, resumability, a shared retention/clear maintenance lock and no
+  empty-rollup resurrection. The original residual text (one whole-range
+  transaction loading all affected hours' top lists) is historical and
+  superseded by `crates/sito-stats/src/db/retention.rs` and
+  `docs/configuration-reference.md`.
 - **90-day / 1M scale:** a 72-hour multi-day retention test covers the
   hour-chunked algorithm; a 1M-row/90-day soak remains a capacity-testing
   residual (sweep cost is linear in expired rows; each transaction is
@@ -1483,8 +1488,10 @@ and the three WP commits (`a385e76`, `7d7d6ec`, `dfd7b7e`) on
   a transaction and backdated rows must be re-aggregated.
 - **P2-62 (histogram contention):** retained the per-verdict/per-upstream
   mutex and documented the bounded critical section, read-mostly maps and hot
-  `allowed` single-threaded cost; the concurrent-update test is the
-  contention/losslessness evidence rather than the benchmark.
+  `allowed` cost. The concurrent-update test pins losslessness; `metrics_bench`
+  now also records a same-label multi-thread contended throughput group, so the
+  sharding decision is backed by measured contention as well as the concurrency
+  test.
 
 ### WP-2.13 — Ops, Docker, systemd, installer, release
 
@@ -1515,9 +1522,12 @@ decisions:
   `--version`/`check-config` rather than start/healthcheck/DNS. Extending the
   scan to arm64/armv7 and running a live release-image DNS query is deferred to
   WP-3.1 (documented in the release workflow and matrix P2-70/P3-26).
-- **Root HA lane:** `scripts/test-ha-ownership-root.sh` remains a root-gated
-  manual/weekly operator step; wiring it into a root-capable CI runner is
-  deferred to WP-3.1 (P3-21).
+- **Root HA lane:** `scripts/test-ha-ownership-root.sh` now runs in the
+  root-gated manual/weekly `.github/workflows/ha-ownership.yml` lane. The
+  wrapper fails on a non-root uid and on a zero-test filter, and
+  `scripts/test-ha-ownership-workflow.sh` pins the lane's trigger, `sudo -E`
+  environment and lack of `continue-on-error`. A green run on the release
+  candidate commit is 2.0 release evidence (P3-21).
 - **Digest-pin docs:** the shipped examples use pinned release tags and explain
   digest pinning, but do not hardcode a per-release digest. Operators should
   resolve and record the published digest at deploy time; a generated

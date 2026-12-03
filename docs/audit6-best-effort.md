@@ -40,6 +40,15 @@ secret/certificate, or hide a dead listener.
 real replacement either succeeded or did not happen. A failure here leaves a
 stray temp file; it cannot corrupt the live config/cache because the rename
 that publishes the new file is the commit point and is handled explicitly.
+`cli::file_ops::write_file_atomic_preserving` also removes its unique sibling temp when
+applying the captured owner/mode/xattrs fails; it returns that error and the
+destination file is untouched. `sito-ha`'s distribution backup temp is created
+with `O_EXCL`/`O_NOFOLLOW` and removed only when this call created it; the
+cleanup is best effort and the write error is returned. `sito-ha`'s distribution sibling-temp writer
+uses the same rule: a failed write removes the temp and returns the error.
+The shared `sito_ha::private_file::write_private_atomic` helper follows the
+same contract: on any error it removes only its own unique temp file, returns
+the original write/rename error, and never publishes a partial target.
 
 ### Directory/file fsync after rename (`sync_all`)
 
@@ -82,6 +91,44 @@ and the path is removed in the same `Drop` implementation. The next startup
 treats a stale file as harmless because the lock, not the file, is
 authoritative.
 
+### DB migration lock release (`unlock`)
+
+`DbMigrationLock::drop` mirrors the service lease: it removes the pid file while
+the advisory lock is still held, then releases the lock. A leftover file cannot
+block a later migration because `try_lock` on the file is authoritative, the
+next start truncates the file, and the process is already leaving the migration
+scope.
+
+### HA durable-state staging, probes and backups (`sito-ha`)
+
+The promotion engine and witness write durable state with the same
+temp-file/rename/cleanup pattern as the API/config paths:
+
+- `confirm::consume` renames the confirmation to a unique staging name, so only
+  one consumer can win. If the staged file is unreadable or malformed the
+  consume returns `Invalid` (fail closed) and removes the file; after a
+  successful consume it removes the one-shot file. `discard` is best effort
+  after the decision to abandon the confirmation: a failed removal can leave a
+  still-valid file, but `consume`'s atomic rename still lets at most one later
+  attempt take it, and the next boot discards it.
+- `promotion::state`, `rotation` and `witness::store` remove a temp/probe/failed
+  backup candidate after the real rename either succeeded or did not happen. A
+  failure leaves a stray file; it cannot corrupt the live state because the
+  rename is the commit point and is handled explicitly.
+- The directory `sync_all` calls after those renames, including
+  `sito-stats`'s backup fsync, only narrow the power-loss window; the new name
+  is already visible and a failed fsync is not actionable.
+- `witness::server::validate_token_file` deliberately discards the token value
+  but uses `?`, so every read/permission error is still propagated; it is not a
+  swallowed error.
+
+### Test-only modules
+
+`engine_tests.rs` and `capacity_tests.rs` are out-of-line `#[cfg(test)]`
+modules, which the scanner cannot range-skip the way it skips inline
+`#[cfg(test)]` items. Their flagged reads/removals are test harness diagnostics
+and teardown; none of that code is linked into the server binary.
+
 ### Optional diagnostic/read paths (`read`, `load`)
 
 These reads are not the commit point of a security or configuration operation,
@@ -99,14 +146,36 @@ and their failure has an explicit fail-safe fallback:
 - ACME pair-metadata digests treat a read error as a metadata mismatch, which
   forces renewal rather than trusting an unverifiable pair.
 
+## Runtime fence read fails closed
+
+`PromotionEngine::is_fenced` previously discarded `FenceStore::load` errors with
+`.ok()` and fell back to the in-memory flag. That failed open: an unreadable or
+corrupt marker in a long-running process could let the node resume serving even
+though `FenceStore` documents that a corrupt marker must refuse startup. It now
+logs the `HaError`, stops publishing, sets the host non-writable and records
+`fenced: true` / phase `fenced` / reason `fenced_until_reconciled` with the lease
+fields cleared, so `PromotionStatus` matches the supervisor's decision. It is
+deliberately **not** in the allowlist;
+`unreadable_fence_marker_fails_closed_at_runtime` pins the status and host
+state.
+
+The latch is sticky for the process lifetime: the supervisor treats
+`PromotionOutcome::Fenced` as terminal and exits its role loop, while
+`is_fenced` is still re-evaluated by late error paths. A later successful marker
+read therefore does not resume serving; after an operator repairs the marker the
+node must restart, and `boot` re-checks it on disk. The predicate's in-memory
+result and the supervisor's terminal outcome are intentionally the same decision,
+but only the supervisor's exit ends the supervisor task.
+
 ## Poison recovery is not a swallow
 
 `std::sync::Mutex` poisoning (P3-4) is handled by
 `sito_core::sync::lock_or_recover`, not by the allowlist. Production
-readiness, HA coordinator/slave state, filter reload/list rules and API config
-state use the helper, which logs the recovery once per process and returns the
-last-good value instead of panicking. Security/apply/persistence paths must not
-use `.lock().unwrap()`.
+readiness, HA coordinator/slave state, the promotion runtime's worker
+handles/live config, filter reload/list rules and API config state use the
+helper, which logs the recovery once per process and returns the last-good value
+instead of panicking. Security/apply/persistence paths must not use
+`.lock().unwrap()` or `.lock().ok()`.
 
 The only remaining production `.lock().unwrap()` sites are in
 `sito-test-support`'s port-reservation registry. That crate is a test-only

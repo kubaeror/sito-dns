@@ -17,7 +17,6 @@ tracing.workspace = true
 thiserror.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-rustls-pki-types.workspace = true
 arc-swap.workspace = true
 axum.workspace = true
 hyper.workspace = true
@@ -37,7 +36,9 @@ ring.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-rcgen.workspace = true
+# Tests name the `rustls` re-exported key types directly; production code uses
+# `rustls::pki_types` so the crate does not need a second dependency edge.
+rustls-pki-types.workspace = true
 # The DoH global-request-cap regression test needs a prior-knowledge HTTP/2
 # client. Keep the feature scoped to tests so production DoH upstream/filter
 # clients keep their current HTTP/1.1 negotiation.

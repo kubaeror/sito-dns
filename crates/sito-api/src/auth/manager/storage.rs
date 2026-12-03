@@ -121,47 +121,24 @@ impl AuthManager {
             }
         }
 
-        let mgr = Self {
-            users: Arc::new(Mutex::new(HashMap::new())),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            tokens: Arc::new(Mutex::new(HashMap::new())),
-            pending_totp_setups: Arc::new(Mutex::new(HashMap::new())),
-            partial_tokens: Arc::new(Mutex::new(HashMap::new())),
-            reauth_tokens: Arc::new(Mutex::new(HashMap::new())),
-            lockout: LockoutTracker::new(),
-            session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
-            login_rate_limit: 5,
-            setup_complete: Arc::new(AtomicBool::new(false)),
-            default_admin_active: Arc::new(AtomicBool::new(false)),
-            setup_token: Arc::new(Mutex::new(None)),
-            setup_token_failures: Arc::new(Mutex::new(HashMap::new())),
-            setup_pending_warned: Arc::new(AtomicBool::new(false)),
-            totp_verification_lock: Arc::new(tokio::sync::Mutex::new(())),
-            setup_completion_lock: Arc::new(tokio::sync::Mutex::new(())),
-            user_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
-            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(ARGON2_MAX_CONCURRENCY)),
-            #[cfg(test)]
-            argon2_probe: Arc::new(Mutex::new(None)),
-            users_path: Some(path.clone()),
-            sessions_path: None,
-            tokens_path: None,
-            tokens_dirty: Arc::new(AtomicBool::new(false)),
-            sessions_dirty: Arc::new(AtomicBool::new(false)),
-            tokens_revision: Arc::new(AtomicU64::new(0)),
-            sessions_revision: Arc::new(AtomicU64::new(0)),
-            token_default_ttl_days: 0,
-            generation,
-            credential_epoch_cursor: Arc::new(AtomicU64::new(
-                chrono::Utc::now().timestamp_millis().max(0) as u64,
-            )),
-            // A reset replaces the account store; reuse an existing key so
-            // backups of the previous users file stay decryptable, or create
-            // one when the key was lost (the reset is the documented recovery).
-            secret_store: Some(secret_store),
-            #[cfg(test)]
-            login_gate: Arc::new(Mutex::new(None)),
-        };
+        let mut mgr = Self::empty_with(
+            AuthManagerPaths {
+                users: Some(path.clone()),
+                sessions: None,
+                tokens: None,
+            },
+            AuthManagerLimits {
+                session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+                login_rate_limit: 5,
+                token_default_ttl_days: 0,
+                token_max_ttl_days: 0,
+            },
+        );
+        mgr.generation = generation;
+        // A reset replaces the account store; reuse an existing key so
+        // backups of the previous users file stay decryptable, or create
+        // one when the key was lost (the reset is the documented recovery).
+        mgr.secret_store = Some(secret_store);
         {
             let mut users = lock(&mgr.users);
             for user in preserved_users.drain(..) {
@@ -169,7 +146,8 @@ impl AuthManager {
             }
         }
         mgr.seed_epoch_cursor();
-        mgr.create_user_internal("admin", new_password, Role::Admin);
+        mgr.create_user_internal("admin", new_password, Role::Admin)
+            .map_err(std::io::Error::other)?;
         mgr.save_users_initial().map_err(std::io::Error::other)?;
         Ok(path)
     }

@@ -60,6 +60,8 @@ pub(crate) fn render_account_page(
         totp_setup,
         can_create_operator_token: user.role >= Role::Operator,
         can_create_admin_token: user.role >= Role::Admin,
+        token_default_ttl_days: ctx.auth_mgr.token_default_ttl_days(),
+        token_max_ttl_days: ctx.auth_mgr.token_max_ttl_days(),
         error_message,
         notice_message,
         new_token: token_value,
@@ -72,9 +74,9 @@ pub(crate) fn render_account_page(
 }
 
 pub async fn account_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     render_account_page(&ctx, &user, &csrf, "", "", None, None, StatusCode::OK)
 }
@@ -94,9 +96,9 @@ pub async fn account_password_handler(
     headers: HeaderMap,
     Form(form): Form<AccountPasswordForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     if let Err(problem) = validate_password_policy(&form.new_password) {
@@ -181,6 +183,10 @@ pub struct CreateAccountTokenForm {
     /// Caller's TOTP or backup code when TOTP is enabled.
     #[serde(default)]
     pub reauth_code: Option<String>,
+    /// Optional lifetime in days. Blank uses the configured default. `0` is a
+    /// request for no expiry and is accepted only when no maximum is set.
+    #[serde(default)]
+    pub expires_in_days: Option<String>,
 }
 
 pub async fn account_token_create_handler(
@@ -189,9 +195,9 @@ pub async fn account_token_create_handler(
     headers: HeaderMap,
     Form(form): Form<CreateAccountTokenForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let name = form.name.trim();
@@ -222,6 +228,22 @@ pub async fn account_token_create_handler(
             );
         }
     };
+    let expires_in_days = match form.expires_in_days.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(days) => Some(days),
+            Err(_) => {
+                return account_problem_page(
+                    &ctx,
+                    &user,
+                    &csrf,
+                    ProblemDetails::bad_request(
+                        "Token expiry must be a whole number of days (0 requests no expiry where allowed)",
+                    ),
+                );
+            }
+        },
+    };
     // Tokens are owned per account, and a token must never outrank its owner.
     if scope > user.role {
         return account_problem_page(
@@ -249,7 +271,7 @@ pub async fn account_token_create_handler(
 
     let (_meta, token) = match ctx
         .auth_mgr
-        .create_token(name, scope, Some(&user.username))
+        .create_token_with_expiry(name, scope, Some(&user.username), expires_in_days)
         .await
     {
         Ok(token) => token,
@@ -277,14 +299,26 @@ pub async fn account_token_create_handler(
     )
 }
 
+#[derive(Deserialize)]
+pub struct RevokeTokenForm {
+    /// Caller's current password; every UI token revocation requires it.
+    #[serde(default)]
+    pub reauth_password: Option<String>,
+    /// Caller's TOTP or backup code when TOTP is enabled.
+    #[serde(default)]
+    pub reauth_code: Option<String>,
+}
+
 pub async fn account_token_delete_handler(
     State(ctx): State<ServerContext>,
+    crate::auth::MaybeConnectInfo(peer_addr): crate::auth::MaybeConnectInfo,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Form(form): Form<RevokeTokenForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let Some(token) = ctx
@@ -314,6 +348,22 @@ pub async fn account_token_delete_handler(
         );
     }
 
+    // Revoking a credential is destructive: prove the caller's own credential
+    // before deleting it. The ownership checks above stay first so a foreign
+    // token ID is still indistinguishable from a missing one.
+    if let Err(problem) = ui_reauth(
+        &ctx,
+        &user,
+        &headers,
+        peer_addr,
+        form.reauth_password.as_deref(),
+        form.reauth_code.as_deref(),
+    )
+    .await
+    {
+        return account_problem_page(&ctx, &user, &csrf, problem);
+    }
+
     if !ctx.auth_mgr.delete_token(&id).await {
         return account_problem_page(
             &ctx,
@@ -340,9 +390,9 @@ pub async fn account_totp_setup_handler(
     headers: HeaderMap,
     Form(form): Form<AccountTotpSetupForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let Some(session_id) = current_session_id(&ctx, &headers) else {
         return account_problem_page(
@@ -440,9 +490,9 @@ pub async fn account_totp_enable_handler(
     headers: HeaderMap,
     Form(form): Form<AccountTotpEnableForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let Some(session_id) = current_session_id(&ctx, &headers) else {
         return account_problem_page(
@@ -499,9 +549,9 @@ pub async fn account_totp_disable_handler(
     headers: HeaderMap,
     Form(form): Form<DisableAccountTotpForm>,
 ) -> Response {
-    let (user, csrf) = match session_or_redirect(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     // Mirror the REST disable handler: a fresh re-authentication proves the
     // current password and, when TOTP is enabled, a current TOTP/backup code.

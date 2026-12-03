@@ -22,7 +22,28 @@ version = 2
 # by `croner` for schedule parsing and by the dev-only `prometheus-parse`. There
 # is no safe upgrade yet. `chrono` stays isolated behind those crates; revisit
 # when `croner`/`prometheus-parse` move to a maintained time crate.
-ignore = ["RUSTSEC-2026-0374", "RUSTSEC-2026-0543"]
+#
+# RUSTSEC-2026-0173: `proc-macro-error2` 2.0.1 is unmaintained. It is a
+# build-time-only dependency of `i18n-embed-fl`, pulled in unconditionally by
+# `age` (used for the phase-2 signing-key envelope). It is not linked into the
+# shipped binary and has no safe upgrade. `age` 0.11 is the maintained age
+# implementation and the ADR-mandated envelope format; revisit if age moves off
+# i18n-embed-fl.
+#
+# RUSTSEC-2026-0620: `curve25519-dalek` 4.1.3 has a scalar-multiplication bug
+# in its AVX-512 backend. It is pulled in only through `x25519-dalek` 2.0.1 and
+# `age` 0.11.5. The advisory explicitly exempts the x-only X25519 path that
+# `x25519-dalek` uses, and the vulnerable backend requires a nightly build with
+# AVX-512 runtime support (`4.0.0–4.1.3` selects it only on nightly). Release
+# binaries are built on stable 1.99.1, so the vulnerable backend cannot be
+# selected. Accepted at the release level: re-audit when `x25519-dalek`/`age`
+# pick up `curve25519-dalek` 5.1 or later.
+ignore = [
+    "RUSTSEC-2026-0374",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0173",
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 allow = [
@@ -55,17 +76,24 @@ external-default-features = "allow"
 skip = [
     { name = "base64" },            # hickory (0.22) vs reqwest/rustls (0.21)
     { name = "block-buffer" },      # sha1 vs sha2 generations
+    { name = "chacha20" },          # chacha20poly1305 0.10 (age) vs newer generations
     { name = "cpufeatures" },       # sha1/sha2 vs blake3
     { name = "crypto-common" },     # digest families
     { name = "digest" },            # sha1 vs sha2 generations
     { name = "getrandom" },         # rand 0.8 vs 0.9
     { name = "hashbrown" },         # indexmap vs std collections
+    { name = "hmac" },              # hkdf/age vs other MAC generations
     { name = "miniz_oxide" },       # flate2 backends
     { name = "rand" },              # rand 0.8 vs 0.9
+    { name = "rand_chacha" },       # rand 0.8 (age) vs 0.9
     { name = "rand_core" },         # rand 0.8 vs 0.9
+    { name = "rustc-hash" },        # i18n/age vs newer proc-macro ecosystem
     { name = "sha1" },              # legacy transitive use
     { name = "sha2" },              # 0.10 vs 0.11
     { name = "syn" },               # proc-macro ecosystem (1.x vs 2.x)
+    { name = "thiserror" },         # 1.x (age/i18n) vs 2.x workspace
+    { name = "thiserror-impl" },    # matching thiserror 1.x vs 2.x
+    { name = "toml" },              # 0.5 (i18n-config) vs 1.x workspace
     # zerofrom-derive 0.1.8 (pulled in by the icu 2.4 update) uses synstructure
     # 0.14, while asn1-rs-derive 0.6 (x509-parser) is still on 0.13. Both are
     # proc-macro-only; wait for asn1-rs-derive to move to synstructure 0.14.

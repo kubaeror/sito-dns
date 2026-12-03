@@ -1,15 +1,39 @@
 //! CLI arguments and subcommand execution for sito.
 
+use crate::db_maintenance::{
+    DB_MIGRATE_LOCK_FILE, OwnershipGuard, acquire_db_migration_lock, file_owner,
+    inspect_db_without_writes, migration_created_paths, restore_ownership, stats_backup_path,
+};
 use clap::{Parser, Subcommand};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use rand::RngExt;
 use sito_core::config::Config;
-use sito_stats::StatsDb;
+use sito_stats::{MigrationMode, StatsDb, StatsOpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
+
+mod config_io;
+mod file_ops;
+
+#[cfg(feature = "ha")]
+mod ha;
+
+pub(crate) use config_io::{
+    ConfigReadContext, StatsDbOpenContext, open_stats_db_owned, read_config_document,
+    read_validated_config, read_validated_config_for, validate_config_document,
+};
+
+pub use crate::db_anonymize::{DbAnonymizeOptions, DbAnonymizeOutcome, run_db_anonymize};
+pub(crate) use file_ops::{capture_file_identity, write_file_atomic_preserving};
+use file_ops::{fsync_parent_dir, write_private_file};
+#[cfg(feature = "ha")]
+pub use ha::{
+    run_ha_clear_fence, run_ha_confirm_promotion, run_ha_gen_certs, run_ha_gen_certs_extended,
+    run_ha_lease_admin_set, run_ha_lease_server, run_ha_rotate_signing_key,
+};
 
 /// Conventional system-wide configuration path used by packages and the
 /// systemd unit.
@@ -46,7 +70,9 @@ fn resolve_config_path_from(explicit: Option<&Path>, local: &Path, system: &Path
 /// knowing the persisted signature policy.
 ///
 /// An existing `/etc/sito/config.toml` is preferred over `./config.toml`
-/// because updates are usually run as root from an arbitrary cwd.
+/// because updates are usually run as root from an arbitrary cwd. If both
+/// exist the choice is ambiguous and `--config` is required, so the CLI cannot
+/// lock a different data directory than the server.
 pub fn resolve_update_config_path(explicit: Option<&Path>) -> Result<PathBuf, anyhow::Error> {
     resolve_update_config_path_from(
         explicit,
@@ -66,6 +92,18 @@ fn resolve_update_config_path_from(
     // A system configuration wins over a relative file for updates: the
     // operator may run the command from any cwd after stopping the service,
     // and a stray ./config.toml must not silently change the signature policy.
+    //
+    // When both exist the choice is ambiguous, and choosing either one could
+    // make the CLI lock a different data directory than a server started with
+    // an explicit --config. Require the operator to pass the same --config
+    // instead of guessing.
+    if system.is_file() && local.is_file() {
+        return Err(anyhow::anyhow!(
+            "Refusing to update: both '{}' and '{}' exist, so the configuration (and its update lock data_dir) is ambiguous. Pass 'sito update --config <path>' with the same configuration the server runs with.",
+            system.display(),
+            local.display()
+        ));
+    }
     if system.is_file() {
         return Ok(system.to_path_buf());
     }
@@ -96,6 +134,13 @@ pub struct Cli {
     /// Skip web-based setup wizard gating and start with defaults immediately
     #[arg(long)]
     pub no_setup: bool,
+
+    /// Internal image entrypoint mode: migrate the stats database before the
+    /// server starts. The distroless image has no shell, so the published
+    /// `ENTRYPOINT` selects this mode instead of running a wrapper script.
+    /// Not part of the supported host CLI.
+    #[arg(long, hide = true)]
+    pub container_entrypoint: bool,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -163,6 +208,11 @@ pub enum Commands {
     Config {
         #[command(subcommand)]
         command: ConfigCommands,
+    },
+    /// Statistics database maintenance
+    Db {
+        #[command(subcommand)]
+        command: DbCommands,
     },
     /// Check for and install software updates
     Update {
@@ -251,6 +301,49 @@ pub enum ConfigCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Internal: migrate a v1 document only when it is still v1
+    ///
+    /// Used by `contrib/install.sh` before the statistics-database migration so
+    /// the installer and the container entrypoint share one migration path.
+    #[command(hide = true)]
+    AutoMigrate {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+/// Statistics database subcommands.
+#[derive(Subcommand, Debug)]
+pub enum DbCommands {
+    /// Migrate the stats database to the schema version supported by this binary
+    Migrate {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Inspect and print the planned migration without modifying the
+        /// database or creating a backup
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the 0600 pre-migration backup. Rolling back then requires your
+        /// own copy of the database.
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Retroactively mask client IPs and remove client names from query_log
+    Anonymize {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Anonymize every query_log row. Required in 2.0: there is no
+        /// per-client or date-range selection yet.
+        #[arg(long, required = true)]
+        all: bool,
+        /// Report how many rows would change without creating or modifying
+        /// anything in the live data directory
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[cfg(feature = "ha")]
@@ -267,6 +360,10 @@ pub enum HaCommands {
         /// Generate slave client certificate
         #[arg(long)]
         slave: bool,
+        /// Generate the witness lease-server certificate (server auth) using the
+        /// same CA as the master/slave certificates
+        #[arg(long)]
+        witness: bool,
         /// Additional subject alternative name for the generated certificates
         /// (hostname or IP address). Repeatable.
         #[arg(long = "san", value_name = "HOST_OR_IP", action = clap::ArgAction::Append)]
@@ -281,25 +378,108 @@ pub enum HaCommands {
         #[arg(long, requires = "uid", value_name = "GID")]
         gid: Option<u32>,
     },
+    /// Run the built-in TLS witness lease server (a separate host, not an HA node)
+    LeaseServer {
+        /// TCP listen address
+        #[arg(long, default_value = "0.0.0.0:8954")]
+        listen: SocketAddr,
+        /// Cluster identifier; every client request must match it
+        #[arg(long)]
+        cluster_id: String,
+        /// PEM server certificate (server-auth)
+        #[arg(long)]
+        cert: PathBuf,
+        /// PEM private key for --cert (mode 0600)
+        #[arg(long)]
+        key: PathBuf,
+        /// Shared bearer token file (mode 0600)
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Durable state directory (created mode 0700)
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Offline witness lease maintenance (stop the witness first)
+    LeaseAdmin {
+        #[command(subcommand)]
+        command: LeaseAdminCommands,
+    },
+    /// Write a one-shot local confirmation so the candidate may acquire the lease
+    ConfirmPromotion {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Required confirmation; writes `<data_dir>/ha_promote.confirm` (0600)
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Remove the durable fence markers after operator verification
+    ClearFence {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Required confirmation; removes `ha_fence.json` and `ha_fence.pending`
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Offline rotation of the HA master Ed25519 signing key
+    ///
+    /// Refuses while the service lease is held. Backs up the key and
+    /// `ha_state.toml` (mode 0600), writes a new key, re-seals the state with a
+    /// strictly higher term/version, and prints the new `master_pubkey` for
+    /// every slave. It does not contact the witness or publish a bundle.
+    RotateSigningKey {
+        /// Optional path to configuration file (defaults to the main --config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Required confirmation; the old key and state are backed up first
+        #[arg(long)]
+        confirm: bool,
+        /// New cluster term; must be strictly greater than the current state
+        /// (default: current + 1)
+        #[arg(long)]
+        term: Option<u64>,
+        /// New configuration version; must be strictly greater than the
+        /// current state (default: max(bundle version, published baseline
+        /// version) + 1)
+        #[arg(long)]
+        version: Option<u64>,
+    },
+}
+
+/// Offline witness lease administration.
+#[cfg(feature = "ha")]
+#[derive(Subcommand, Debug)]
+pub enum LeaseAdminCommands {
+    /// Raise the witness record above the cluster high-water mark
+    Set {
+        /// Witness state directory (the running witness must be stopped)
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// New term; must be greater than the current record term
+        #[arg(long)]
+        term: u64,
+        /// New published version; the default strict mode requires it to be
+        /// greater than the current record version
+        #[arg(long)]
+        version: u64,
+        /// Published bundle hash (64 hex characters, with or without blake3:)
+        #[arg(long)]
+        bundle_hash: String,
+        /// Allow an equal version when the bundle hash exactly matches the
+        /// current record (required after an offline signing-key rotation). A
+        /// higher version still follows the normal strict-rise rule.
+        #[arg(long, alias = "term-only")]
+        allow_equal_version: bool,
+        /// Required confirmation; the previous record is backed up first
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// Executes the `check-config` subcommand.
 pub fn run_check_config(path: &Path) -> Result<(), anyhow::Error> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            path.display(),
-            e
-        )
-    })?;
-
-    let config = Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            path.display(),
-            e
-        )
-    })?;
+    let config = read_validated_config(path)?;
 
     if let Some(ref clients_val) = config.clients {
         let _: sito_clients::ClientsConfig = clients_val.clone().try_into().map_err(|e| {
@@ -330,6 +510,23 @@ pub fn run_check_config(path: &Path) -> Result<(), anyhow::Error> {
             e
         )
     })?;
+
+    // `ha.allow_insecure_ws = true` is a valid explicit opt-in, but one that
+    // removes transport encryption. Report the risk (and inert/contradictory
+    // uses that validation tolerates) instead of remaining silent.
+    #[cfg(feature = "ha")]
+    {
+        let warnings = ha_plaintext_warnings(&config).map_err(|e| {
+            anyhow::anyhow!(
+                "Configuration validation failed for '{}': {}",
+                path.display(),
+                e
+            )
+        })?;
+        for warning in warnings {
+            eprintln!("Warning: {warning}");
+        }
+    }
 
     if let Some(tls) = config.get_tls_config() {
         if let (Some(cert_path), Some(key_path)) = (&tls.cert, &tls.key) {
@@ -379,6 +576,20 @@ pub fn run_check_config(path: &Path) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Returns the HA plaintext-policy warnings that `check-config` prints.
+///
+/// Kept separate from [`run_check_config`] so the exact operator-facing text
+/// is testable without capturing process stderr.
+#[cfg(feature = "ha")]
+fn ha_plaintext_warnings(config: &sito_core::config::Config) -> anyhow::Result<Vec<String>> {
+    if config.ha.is_none() {
+        return Ok(Vec::new());
+    }
+    let ha_config = sito_ha::config_from(config)
+        .map_err(|e| anyhow::anyhow!("HA configuration validation failed: {e}"))?;
+    Ok(ha_config.insecure_ws_warnings(&config.server.role))
+}
+
 /// Options for `sito config migrate`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConfigMigrateOptions {
@@ -392,6 +603,29 @@ pub struct ConfigMigrateOptions {
     pub json: bool,
 }
 
+/// Result of a `sito config migrate` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigMigrateOutcome {
+    /// The private v1 backup written when `--backup` was passed.
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Picks a `0600` backup path that never overwrites an existing document.
+///
+/// The first migration in a directory uses `<config>.v1.bak`; a later
+/// migration (for example after a manual rollback) gets `.v1.bak.1`,
+/// `.v1.bak.2`, ... so an operator's earlier rollback copy is preserved.
+fn unique_config_backup_path(config_path: &Path) -> PathBuf {
+    let base = format!("{}.v1.bak", config_path.display());
+    let mut candidate = PathBuf::from(&base);
+    let mut suffix = 0u32;
+    while candidate.exists() {
+        suffix += 1;
+        candidate = PathBuf::from(format!("{base}.{suffix}"));
+    }
+    candidate
+}
+
 /// Executes the `config migrate` subcommand (D4).
 ///
 /// Behavior-preserving by default: every known v1 value is copied. The
@@ -402,7 +636,7 @@ pub fn run_config_migrate(
     from: &str,
     to: &str,
     options: ConfigMigrateOptions,
-) -> Result<(), anyhow::Error> {
+) -> Result<ConfigMigrateOutcome, anyhow::Error> {
     if from != "v1" || to != "v2" {
         anyhow::bail!(
             "Unsupported migration '{from}' -> '{to}'; this build supports `sito config migrate --from v1 --to v2 --backup`"
@@ -423,11 +657,20 @@ pub fn run_config_migrate(
     let outcome = Config::migrate_v1_to_v2(&source, &migration_options)
         .map_err(|e| anyhow::anyhow!("Migration of '{}' failed: {e}", config_path.display()))?;
 
+    // Capture the original identity before writing anything: both the backup
+    // and the replacement must keep the owner/mode the running service can
+    // read, not the uid/gid of whoever invoked the migration.
+    let identity = capture_file_identity(config_path)?;
+
     let backup_path = if options.backup {
-        let mut backup_name = config_path.as_os_str().to_os_string();
-        backup_name.push(".v1.bak");
-        let backup_path = PathBuf::from(backup_name);
-        write_file_atomic_private(&backup_path, source.as_bytes()).map_err(|e| {
+        let backup_path = unique_config_backup_path(config_path);
+        write_file_atomic_preserving(
+            &backup_path,
+            source.as_bytes(),
+            Some(&identity),
+            Some(0o600),
+        )
+        .map_err(|e| {
             anyhow::anyhow!(
                 "Failed to write the 0600 backup '{}': {e}",
                 backup_path.display()
@@ -438,8 +681,15 @@ pub fn run_config_migrate(
         None
     };
 
-    // Atomic replace: private sibling, fsync, rename, fsync the directory.
-    write_file_atomic_private(config_path, outcome.document.as_bytes()).map_err(|e| {
+    // Atomic replace: private sibling, fsync, rename, fsync the directory. The
+    // original owner, mode and xattrs are applied to the temp before rename.
+    write_file_atomic_preserving(
+        config_path,
+        outcome.document.as_bytes(),
+        Some(&identity),
+        None,
+    )
+    .map_err(|e| {
         anyhow::anyhow!(
             "Failed to replace '{}' with the migrated document: {e}",
             config_path.display()
@@ -450,7 +700,7 @@ pub fn run_config_migrate(
         let rendered = serde_json::to_string_pretty(&outcome.report)
             .map_err(|e| anyhow::anyhow!("Failed to render the migration report: {e}"))?;
         println!("{rendered}");
-        return Ok(());
+        return Ok(ConfigMigrateOutcome { backup_path });
     }
 
     println!(
@@ -486,13 +736,263 @@ pub fn run_config_migrate(
         println!("  warning {warning}");
     }
     match backup_path {
-        Some(path) => println!(
+        Some(ref path) => println!(
             "Backup written to '{}' (mode 0600). Restore it and the binary to roll back.",
             path.display()
         ),
         None => println!("No backup written; pass --backup to keep the v1 document."),
     }
-    Ok(())
+    Ok(ConfigMigrateOutcome { backup_path })
+}
+
+/// Options for `sito db migrate`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DbMigrateOptions {
+    /// Inspect and report only; never creates a backup or writes to the DB.
+    pub dry_run: bool,
+    /// Skip the 0600 `<stats.db>.v<found>.bak` snapshot.
+    pub no_backup: bool,
+}
+
+/// Result of a successful `sito db migrate` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbMigrateOutcome {
+    /// The database already records the supported schema version.
+    AlreadyCurrent { found: i64, supported: i64 },
+    /// `--dry-run`: nothing was created or modified.
+    DryRun {
+        found: i64,
+        supported: i64,
+        db_path: PathBuf,
+        /// `None` when `--no-backup` was passed.
+        backup_path: Option<PathBuf>,
+    },
+    /// The database was upgraded. `backup_path` is `None` with `--no-backup`.
+    Migrated {
+        found: i64,
+        supported: i64,
+        backup_path: Option<PathBuf>,
+    },
+}
+
+/// Executes the `db migrate` subcommand (B2).
+///
+/// Explicit and forward-only: the database is inspected read-only, a newer
+/// schema is refused, a current schema is a no-op, and a real migration takes
+/// a consistent 0600 backup first. The service lease is held from the
+/// inspection through the migration so a supervisor cannot start a second
+/// writer mid-run, and there is deliberately no `--force` override.
+pub async fn run_db_migrate(
+    config_path: &Path,
+    options: DbMigrateOptions,
+) -> Result<DbMigrateOutcome, anyhow::Error> {
+    let config = read_validated_config_for(config_path, ConfigReadContext::ValidationBare)?;
+
+    let data_dir = &config.server.data_dir;
+    let db_path = data_dir.join("stats.db");
+    if !db_path.is_file() {
+        anyhow::bail!(
+            "Stats database '{}' does not exist, so there is nothing to migrate. \
+             A first install creates it when the server starts; this command never creates an empty database.",
+            db_path.display()
+        );
+    }
+
+    // Capture the owner before anything is created: a `sudo` migration must
+    // not leave root-owned files behind for the unprivileged service.
+    let owner = file_owner(&db_path).or_else(|| file_owner(data_dir));
+
+    // Held through inspect, backup and migrate. No `--force`: the running
+    // server holds SQLite connections and must be stopped.
+    let _access = begin_reset(
+        data_dir,
+        "migrate the stats database",
+        false,
+        DB_MIGRATE_FORCE_HINT,
+    )?;
+
+    // Best effort at this point: the lease file is removed on a clean exit,
+    // but a crash must not leave a root-owned `sito.pid` that blocks the
+    // service user from starting the server.
+    restore_ownership(
+        &[data_dir.join(crate::service_lock::SERVICE_LOCK_FILE)],
+        owner,
+    )?;
+
+    // Server startup uses the same cross-process lock. Holding it through
+    // inspection, backup and migration prevents two processes from migrating
+    // the same data directory at once even if their service leases are in
+    // different containers/namespaces.
+    let _migration_lock = acquire_db_migration_lock(data_dir)?;
+    restore_ownership(&[data_dir.join(DB_MIGRATE_LOCK_FILE)], owner)?;
+
+    // Inspect a private copy for every path, not just `--dry-run`:
+    // `StatsDb::inspect_schema_version` opens the database in place and SQLite
+    // creates `-wal`/`-shm` sidecars even through a read-only connection.
+    // Refusals and the already-current no-op therefore must not touch the real
+    // files at all. Corrupt markers fail closed with `InvalidSchemaVersion`.
+    let inspection = inspect_db_without_writes(&db_path).await?;
+
+    if inspection.is_too_new() {
+        anyhow::bail!(
+            "Refusing to migrate '{}': it records schema version {} but this binary supports \
+             at most {}. Downgrading is not supported; upgrade the sito binary instead. \
+             No database files were changed.",
+            db_path.display(),
+            inspection.found,
+            inspection.supported
+        );
+    }
+
+    if inspection.is_current() {
+        println!(
+            "Stats database '{}' is already at schema version {} (the version supported by this binary); nothing to do. No database files were changed.",
+            db_path.display(),
+            inspection.found
+        );
+        return Ok(DbMigrateOutcome::AlreadyCurrent {
+            found: inspection.found,
+            supported: inspection.supported,
+        });
+    }
+
+    let backup_path = stats_backup_path(&db_path, inspection.found);
+
+    if options.dry_run {
+        println!(
+            "Stats database '{}': schema version {} found, {} supported.",
+            db_path.display(),
+            inspection.found,
+            inspection.supported
+        );
+        println!("Would migrate to schema version {}.", inspection.supported);
+        println!("Target database: '{}'", db_path.display());
+        if options.no_backup {
+            println!("Backup: none (--no-backup).");
+        } else {
+            println!(
+                "Backup would be written to '{}' (mode 0600).",
+                backup_path.display()
+            );
+        }
+        println!("Dry run: the database, WAL/SHM and backup were not created or modified.");
+        return Ok(DbMigrateOutcome::DryRun {
+            found: inspection.found,
+            supported: inspection.supported,
+            db_path,
+            backup_path: (!options.no_backup).then_some(backup_path),
+        });
+    }
+
+    let backup_path =
+        create_migration_backup(&db_path, &backup_path, options.no_backup, owner).await?;
+
+    let owned_paths = migration_created_paths(&db_path, data_dir, backup_path.as_deref());
+    let _owner_guard = OwnershipGuard::new(owned_paths.clone(), owner);
+
+    let open_result = StatsDb::open_with_options(
+        &db_path,
+        StatsOpenOptions {
+            migration_mode: MigrationMode::Auto,
+            ..StatsOpenOptions::default()
+        },
+    )
+    .await;
+    // The live database, its WAL/SHM sidecars and a newly created stats-salt
+    // may all have been created as root while the service runs as `sito`.
+    let ownership = restore_ownership(&owned_paths, owner);
+
+    let db = match open_result {
+        Ok(db) => {
+            ownership?;
+            db
+        }
+        Err(e) => {
+            let ownership_note = match ownership {
+                Ok(()) => String::new(),
+                Err(ownership_error) => {
+                    format!(" Restoring file ownership also failed: {ownership_error}")
+                }
+            };
+            let rollback = match &backup_path {
+                Some(path) => format!(
+                    " The pre-migration database is at '{}'; restore it if the failed migration changed anything.",
+                    path.display()
+                ),
+                None => String::from(" No backup was requested (--no-backup)."),
+            };
+            anyhow::bail!(
+                "Failed to migrate stats database '{}': {e}.{rollback}{ownership_note} \
+                 The database file was not deleted.",
+                db_path.display()
+            );
+        }
+    };
+
+    let resulting = db.schema_version().await.map_err(|e| {
+        anyhow::anyhow!(
+            "Migrated '{}', but could not verify its schema version: {e}",
+            db_path.display()
+        )
+    })?;
+    db.pool().close().await;
+
+    if resulting != inspection.supported {
+        anyhow::bail!(
+            "Migrated '{}' but it now reports schema version {} instead of {}",
+            db_path.display(),
+            resulting,
+            inspection.supported
+        );
+    }
+
+    println!(
+        "Migrated stats database '{}' from schema version {} to {}.",
+        db_path.display(),
+        inspection.found,
+        resulting
+    );
+
+    Ok(DbMigrateOutcome::Migrated {
+        found: inspection.found,
+        supported: inspection.supported,
+        backup_path,
+    })
+}
+
+/// Writes the pre-migration stats backup unless the caller disabled it.
+///
+/// The snapshot is created by this (possibly root) process, so it is handed
+/// back to the database owner before the caller continues.
+async fn create_migration_backup(
+    db_path: &Path,
+    backup_path: &Path,
+    no_backup: bool,
+    owner: Option<crate::db_maintenance::FileOwner>,
+) -> Result<Option<PathBuf>, anyhow::Error> {
+    if no_backup {
+        println!(
+            "Skipping the backup (--no-backup); rolling back after a failure requires your own copy."
+        );
+        return Ok(None);
+    }
+    if backup_path.exists() {
+        anyhow::bail!(
+            "Refusing to overwrite the existing backup '{}'. Move or remove it, then run this command again.",
+            backup_path.display()
+        );
+    }
+    StatsDb::snapshot_to(db_path, backup_path)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to write the 0600 backup '{}': {e}",
+                backup_path.display()
+            )
+        })?;
+    restore_ownership(std::slice::from_ref(&backup_path.to_path_buf()), owner)?;
+    println!("Backup written to '{}' (mode 0600).", backup_path.display());
+    Ok(Some(backup_path.to_path_buf()))
 }
 
 /// Executes the `clear-query-log` subcommand.
@@ -505,22 +1005,9 @@ pub async fn run_clear_query_log(
     keep_aggregates: bool,
     force: bool,
 ) -> Result<u64, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-    let config = Config::from_toml_str(&content)
-        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {e}"))?;
-    let access = begin_reset(
-        &config.server.data_dir,
-        "clear the query log",
-        force,
-        CLEAR_QUERY_LOG_FORCE_HINT,
-    )?;
-    let db_path = config.server.data_dir.join("stats.db");
+    let config = read_validated_config_for(config_path, ConfigReadContext::ValidationBare)?;
+    let data_dir = &config.server.data_dir;
+    let db_path = data_dir.join("stats.db");
     if !db_path.is_file() {
         anyhow::bail!(
             "Stats database '{}' does not exist (nothing to clear)",
@@ -528,8 +1015,34 @@ pub async fn run_clear_query_log(
         );
     }
 
+    // Capture the owner before anything is created: a `sudo` run must not
+    // leave root-owned WAL/SHM sidecars, salt or cursor key for the service.
+    let owner = file_owner(&db_path).or_else(|| file_owner(data_dir));
+
+    let access = begin_reset(
+        data_dir,
+        "clear the query log",
+        force,
+        CLEAR_QUERY_LOG_FORCE_HINT,
+    )?;
+    // The lease may have been created by this (possibly root) process.
+    restore_ownership(
+        &[data_dir.join(crate::service_lock::SERVICE_LOCK_FILE)],
+        owner,
+    )?;
+
     let stats = config.get_stats_config();
-    let db = StatsDb::open_with_rollup_client_names(&db_path, stats.rollup_client_names).await?;
+    let (db, _owner_guard) = open_stats_db_owned(
+        &db_path,
+        data_dir,
+        owner,
+        StatsDbOpenContext {
+            purpose: "clearing",
+            failure_note: "",
+        },
+        || StatsDb::open_with_rollup_client_names(&db_path, stats.rollup_client_names),
+    )
+    .await?;
     let deleted = db
         .delete_query_logs_with_policy(keep_aggregates, stats.rollup_client_names)
         .await?;
@@ -649,7 +1162,7 @@ async fn probe_readiness(
             }
         }
         Ok((503, _)) => Err(anyhow::anyhow!(
-            "Healthcheck failed: the server reports it is not ready (see /api/v1/status or the server logs for the reason)"
+            "Healthcheck failed: the server reports it is not ready (see /api/v2/status or the server logs for the reason)"
         )),
         Ok((other, _)) => Err(anyhow::anyhow!(
             "cannot verify readiness: {web_addr}/health returned HTTP {other}"
@@ -664,11 +1177,11 @@ async fn probe_readiness(
 /// Reports whether the admin API is in first-boot setup-pending mode.
 ///
 /// `/health` is generic and no longer carries a `setup_pending` field. While
-/// setup is pending, the setup-gating middleware short-circuits `/api/v1/*`
+/// setup is pending, the setup-gating middleware short-circuits `/api/v2/*`
 /// with `503 Setup not completed`; once an admin account exists the normal auth
 /// layer answers instead (typically `401`).
 async fn probe_setup_pending(web_addr: SocketAddr, timeout_ms: u64) -> Result<bool, anyhow::Error> {
-    match http_get(web_addr, "/api/v1/status", timeout_ms).await {
+    match http_get(web_addr, "/api/v2/status", timeout_ms).await {
         Ok((503, body)) if body.contains("Setup not completed") => Ok(true),
         Ok(_) => Ok(false),
         Err(e) => Err(e),
@@ -783,89 +1296,12 @@ async fn probe_dns(addr: SocketAddr, timeout_ms: u64) -> Result<(), anyhow::Erro
     Ok(())
 }
 
-/// Creates or replaces a file with owner-only (0600) permissions and fsyncs it.
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error> {
-    use std::io::Write;
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    // `mode` only applies on creation: repair the permissions of a
-    // pre-existing world-readable file we are overwriting.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(contents)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-/// Writes `contents` to a unique 0600 sibling, fsyncs it, atomically renames
-/// it over `path`, and fsyncs the parent directory (best effort, matching the
-/// other atomic writers).
-fn write_file_atomic_private(path: &Path, contents: &[u8]) -> Result<(), anyhow::Error> {
-    let file_name = path.file_name().map_or_else(
-        || "config.toml".to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let tmp_path = path.with_file_name(format!(
-        "{file_name}.{}.{:016x}.tmp",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    write_private_file(&tmp_path, contents)?;
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        if let Err(cleanup) = std::fs::remove_file(&tmp_path)
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "warning: failed to remove temporary file '{}': {cleanup}",
-                tmp_path.display()
-            );
-        }
-        return Err(anyhow::anyhow!(
-            "Failed to replace '{}': {e}",
-            path.display()
-        ));
-    }
-    fsync_parent_dir(path);
-    Ok(())
-}
-
-/// fsyncs the parent directory so a rename is durable.
-fn fsync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-}
-
 /// Executes the `backup` subcommand.
 pub fn run_backup(config_path: &Path, output: Option<&Path>) -> Result<PathBuf, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    let content = read_config_document(config_path, ConfigReadContext::Validation)?;
 
     // Pre-validate before backing up
-    Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    validate_config_document(config_path, &content, ConfigReadContext::Validation)?;
 
     let archive_bytes = sito_api::handlers::config::create_backup_archive(&content)?;
 
@@ -1062,61 +1498,37 @@ pub fn prepare_no_setup_bootstrap(
     Ok(NoSetupBootstrap::GeneratedPassword(password))
 }
 
-/// Executes the `ha gen-certs` subcommand.
-///
-/// `uid`/`gid` transfer every generated certificate and private key to the
-/// unprivileged HA runtime user. They must be provided together; clap enforces
-/// this for the CLI and the check below covers programmatic callers.
-#[cfg(feature = "ha")]
-pub fn run_ha_gen_certs(
-    dir: &Path,
-    master: bool,
-    slave: bool,
-    san: &[String],
-    uid: Option<u32>,
-    gid: Option<u32>,
-) -> Result<(), anyhow::Error> {
-    let ownership = match (uid, gid) {
-        (Some(uid), Some(gid)) => Some(sito_ha::CertOwnership { uid, gid }),
-        (None, None) => None,
-        _ => {
-            return Err(anyhow::anyhow!(
-                "--uid and --gid must be provided together so the generated keys are usable by exactly one runtime identity"
-            ));
-        }
-    };
-
-    let certs = sito_ha::generate_ha_certs_with_options(dir, master, slave, san, ownership)
-        .map_err(|e| anyhow::anyhow!("Failed to generate HA certificates: {e}"))?;
-    print!("{}", certs.summary());
-    if let Some(owner) = ownership {
-        println!(
-            "Certificate files are owned by {}:{}; private keys remain mode 0600.",
-            owner.uid, owner.gid
-        );
-    }
-    Ok(())
-}
-
-/// Reads the update signature policy from `config_path`.
+/// Reads and validates the configuration `sito update` needs to run.
 ///
 /// Fails closed: an unreadable or invalid configuration is an error, because
 /// falling back to `checksum-only` would silently disable signature
 /// enforcement on a host that had it enabled.
+fn load_update_config(config_path: &Path) -> Result<Config, anyhow::Error> {
+    read_validated_config_for(config_path, ConfigReadContext::UpdatePolicy)
+}
+
+/// Reads the update signature policy from `config_path`.
 fn update_signature_policy(config_path: &Path) -> Result<bool, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Refusing to update: cannot read configuration '{}' to determine the signature policy: {e}",
+    Ok(load_update_config(config_path)?
+        .server
+        .update_require_signature)
+}
+
+/// Returns the configured data directory that owns the shared update lock.
+///
+/// The path must be absolute: a relative `server.data_dir` is resolved against
+/// each process's working directory, so the CLI and the server would lock
+/// different files. Refusing is safer than silently diverging.
+fn update_data_dir(config_path: &Path) -> Result<PathBuf, anyhow::Error> {
+    let data_dir = load_update_config(config_path)?.server.data_dir;
+    if !data_dir.is_absolute() {
+        return Err(anyhow::anyhow!(
+            "Refusing to update: server.data_dir '{}' in '{}' is relative, so the cross-process update lock would depend on the current working directory. Set an absolute server.data_dir.",
+            data_dir.display(),
             config_path.display()
-        )
-    })?;
-    let cfg = Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Refusing to update: configuration '{}' is invalid: {e}",
-            config_path.display()
-        )
-    })?;
-    Ok(cfg.server.update_require_signature)
+        ));
+    }
+    Ok(data_dir)
 }
 
 /// Refuses to start an update when the persisted policy requires signatures
@@ -1157,8 +1569,29 @@ pub async fn run_update(
     repo: Option<&str>,
     config_path: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
+    // Report Docker/systemd restrictions before resolving the config or taking
+    // the shared lock: those environments may not be able to write the server's
+    // data directory, and the operator needs the actionable notice rather than
+    // a lock permission error. `--check` deliberately still runs below because
+    // it is read-only and remains available for these deployments.
+    let environment = sito_api::updater::update_environment();
+    if environment.in_app_update_disabled && !check {
+        println!("Current version : v{}", env!("CARGO_PKG_VERSION"));
+        println!("\nIn-app binary updates are disabled in this environment.");
+        if let Some(instructions) = &environment.instructions {
+            println!("{instructions}");
+        }
+        return Ok(());
+    }
+
+    // Resolve the configuration first: the data directory it names owns the
+    // cross-process update lock shared with a running server/API. Failing
+    // closed here also means `--check` can never race a server apply.
+    let config_path = resolve_update_config_path(config_path)?;
+    let data_dir = update_data_dir(&config_path)?;
+
     println!("Checking for updates...");
-    let info = sito_api::updater::check_for_update(repo)
+    let info = sito_api::updater::check_for_update(repo, &data_dir)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to check for updates: {e}"))?;
 
@@ -1177,7 +1610,6 @@ pub async fn run_update(
     // cannot know whether signatures are required, so refuse instead of
     // silently downgrading to checksum-only verification. Resolving here also
     // means `sudo sito update` works from any cwd after the service is stopped.
-    let config_path = resolve_update_config_path(config_path)?;
     let require_signature = update_preflight(&config_path, sito_api::updater::cosign_available())?;
 
     if info.version_comparison_unknown && !force {
@@ -1203,7 +1635,7 @@ pub async fn run_update(
     if require_signature {
         println!("Signature verification is required by configuration.");
     }
-    let msg = sito_api::updater::apply_update(repo, force, require_signature)
+    let msg = sito_api::updater::apply_update(repo, force, require_signature, &data_dir)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to apply update: {e}"))?;
 
@@ -1225,7 +1657,7 @@ fn lease_holder(pid: Option<u32>) -> String {
 /// operator forced a reset on a live server, no exclusive lease is possible and
 /// callers must print the persisted-only warning.
 #[derive(Debug)]
-enum ResetAccess {
+pub(crate) enum ResetAccess {
     Stopped {
         _lease: crate::service_lock::ServiceLease,
     },
@@ -1246,7 +1678,7 @@ impl ResetAccess {
 /// reset; if it was held we know a server is live. `force_hint` is the
 /// command-specific consequence of using `--force`, so the refusals do not
 /// mention unrelated credentials.
-fn begin_reset(
+pub(crate) fn begin_reset(
     data_dir: &Path,
     action: &str,
     force: bool,
@@ -1289,6 +1721,8 @@ const CLEAR_QUERY_LOG_FORCE_HINT: &str = "Use --force only if you understand tha
      keeps its open SQLite connections; stop the service when possible.";
 const CLEAR_QUERY_LOG_LIVE_STATE: &str = "The running server keeps its open SQLite connections and \
      may have cached dashboard aggregates until they expire";
+const DB_MIGRATE_FORCE_HINT: &str = "Database migration needs exclusive access to the stats \
+     database, so this command has no --force override; stop the service and run it again.";
 
 const ADMIN_LIVE_STATE: &str = "Existing web sessions and API tokens remain valid, and the running \
      server still accepts the old admin password and rejects the new one";
@@ -1348,21 +1782,7 @@ pub fn run_reset_admin_with_options(
     reset_all_users: bool,
     force: bool,
 ) -> Result<ResetAdminOutcome, anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-
-    let config = Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    let config = read_validated_config(config_path)?;
 
     // Keep the returned guard alive through the writes below.
     let access = begin_reset(
@@ -1428,21 +1848,7 @@ pub fn run_reset_sessions_with_options(
     config_path: &Path,
     force: bool,
 ) -> Result<(), anyhow::Error> {
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to read configuration file '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
-
-    let config = Config::from_toml_str(&content).map_err(|e| {
-        anyhow::anyhow!(
-            "Configuration validation failed for '{}': {}",
-            config_path.display(),
-            e
-        )
-    })?;
+    let config = read_validated_config(config_path)?;
 
     let data_dir = &config.server.data_dir;
     // Keep the returned guard alive through the writes below.
@@ -1492,6 +1898,115 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// The shared config reader must keep the historical CLI messages: the
+    /// standard commands name the path, the maintenance commands keep their
+    /// path-less parse error, and `update` keeps its fail-closed policy text.
+    #[test]
+    fn test_cli_config_read_error_names_the_path() {
+        let dir = temp_config_dir("read_error");
+        let missing = dir.join("missing.toml");
+
+        let err = read_validated_config(&missing).expect_err("a missing config must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "Failed to read configuration file '{}'",
+                missing.display()
+            )),
+            "the read error must name the path: {message}"
+        );
+
+        let invalid = dir.join("invalid.toml");
+        std::fs::write(&invalid, "config_version = nope\n").unwrap();
+        let err = read_validated_config(&invalid).expect_err("an invalid config must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "Configuration validation failed for '{}'",
+                invalid.display()
+            )),
+            "the parse error must name the path: {message}"
+        );
+
+        let bare = read_validated_config_for(&invalid, ConfigReadContext::ValidationBare)
+            .expect_err("an invalid config must fail");
+        let bare = bare.to_string();
+        assert!(
+            bare.starts_with("Configuration validation failed: "),
+            "maintenance commands keep the path-less parse error: {bare}"
+        );
+        assert!(
+            !bare.contains(&invalid.display().to_string()),
+            "the bare style must not add the path: {bare}"
+        );
+
+        let update = read_validated_config_for(&missing, ConfigReadContext::UpdatePolicy)
+            .expect_err("a missing update config must fail");
+        let update = update.to_string();
+        assert!(
+            update.starts_with("Refusing to update: cannot read configuration"),
+            "update keeps its fail-closed policy text: {update}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed stats open still restores the ownership of every sidecar it
+    /// could have touched. The pre-existing salt is the observable witness.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cli_stats_open_error_restores_ownership() {
+        use std::os::unix::fs::{MetadataExt, chown};
+
+        let dir = temp_config_dir("stats_open_error");
+        let db_path = dir.join("stats.db");
+        // SQLite cannot open a directory as a database: the helper reaches its
+        // error path after computing the owned-path list.
+        std::fs::create_dir(&db_path).unwrap();
+        let salt = dir.join("stats-salt");
+        std::fs::write(&salt, b"test").unwrap();
+        let chowned = chown(&salt, Some(65534), Some(65534)).is_ok();
+        let before = std::fs::metadata(&salt).unwrap();
+        let expected = if chowned {
+            (65534, 65534)
+        } else {
+            (before.uid(), before.gid())
+        };
+        let owner = file_owner(&dir);
+
+        let Err(err) = open_stats_db_owned(
+            &db_path,
+            &dir,
+            owner,
+            StatsDbOpenContext {
+                purpose: "testing",
+                failure_note: "",
+            },
+            || StatsDb::open_with_rollup_client_names(&db_path, false),
+        )
+        .await
+        else {
+            panic!("a directory cannot be opened as a stats database");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "Failed to open stats database '{}' for testing",
+                db_path.display()
+            )),
+            "the open error must keep its historical context: {message}"
+        );
+
+        let meta = std::fs::metadata(&salt).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            expected,
+            "a failed open must restore the ownership of files it touched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_cli_no_setup_flag() {
         let args_no_setup = vec!["sito", "--no-setup"];
@@ -1531,6 +2046,54 @@ mod tests {
             }) => assert!(!keep_aggregates),
             other => panic!("expected clear-query-log, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_clear_query_log_restores_cursor_key_ownership() {
+        use std::os::unix::fs::{MetadataExt, chown};
+
+        let (dir, config_path) = reset_admin_fixture();
+        let db_path = dir.join("stats.db");
+        {
+            let db = StatsDb::open(&db_path).await.unwrap();
+            db.pool().close().await;
+        }
+
+        // Remove the key so this command has to create it, and hand the
+        // fixture to an unprivileged uid/gid when running as root. A `sudo`
+        // clear-query-log must not leave a root-owned cursor key behind.
+        let key_path = dir.join("querylog_cursor.key");
+        std::fs::remove_file(&key_path).unwrap();
+        let chowned = chown(&dir, Some(65534), Some(65534)).is_ok();
+        if chowned {
+            for name in ["stats.db", "stats-salt", "config.toml"] {
+                chown(dir.join(name), Some(65534), Some(65534)).unwrap();
+            }
+        }
+        let before = std::fs::metadata(&db_path).unwrap();
+        let expected = if chowned {
+            (65534, 65534)
+        } else {
+            (before.uid(), before.gid())
+        };
+
+        let deleted = run_clear_query_log(&config_path, false, false)
+            .await
+            .expect("clearing an empty log must succeed");
+        assert_eq!(deleted, 0);
+        assert!(
+            key_path.exists(),
+            "opening the stats database must recreate the cursor key"
+        );
+        let meta = std::fs::metadata(&key_path).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            expected,
+            "clear-query-log must restore the cursor key to the database owner"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1574,6 +2137,151 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_db_migrate_flags() {
+        let cli = Cli::try_parse_from([
+            "sito",
+            "db",
+            "migrate",
+            "--dry-run",
+            "--no-backup",
+            "--config",
+            "/tmp/config.toml",
+        ])
+        .expect("parse db migrate");
+        match cli.command {
+            Some(Commands::Db {
+                command:
+                    DbCommands::Migrate {
+                        config,
+                        dry_run,
+                        no_backup,
+                    },
+            }) => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/config.toml")));
+                assert!(dry_run);
+                assert!(no_backup);
+            }
+            other => panic!("expected db migrate, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["sito", "db", "migrate"]).expect("parse bare db migrate");
+        match cli.command {
+            Some(Commands::Db {
+                command:
+                    DbCommands::Migrate {
+                        config,
+                        dry_run,
+                        no_backup,
+                    },
+            }) => {
+                assert_eq!(config, None);
+                assert!(!dry_run);
+                assert!(!no_backup);
+            }
+            other => panic!("expected db migrate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_cli_db_anonymize_requires_all_and_parses_dry_run() {
+        let err = Cli::try_parse_from(["sito", "db", "anonymize"])
+            .expect_err("`db anonymize` must require --all");
+        let message = err.to_string();
+        assert!(
+            message.contains("--all"),
+            "the parse error must name the required flag: {message}"
+        );
+
+        let cli = Cli::try_parse_from([
+            "sito",
+            "db",
+            "anonymize",
+            "--all",
+            "--dry-run",
+            "--config",
+            "/tmp/config.toml",
+        ])
+        .expect("parse db anonymize");
+        match cli.command {
+            Some(Commands::Db {
+                command:
+                    DbCommands::Anonymize {
+                        config,
+                        all,
+                        dry_run,
+                    },
+            }) => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/config.toml")));
+                assert!(all);
+                assert!(dry_run);
+            }
+            other => panic!("expected db anonymize, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["sito", "db", "anonymize", "--all"])
+            .expect("parse bare db anonymize --all");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Db {
+                command: DbCommands::Anonymize {
+                    all: true,
+                    dry_run: false,
+                    ..
+                },
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_run_db_anonymize_rejects_a_missing_all_flag() {
+        let (dir, config_path) = reset_admin_fixture();
+        let err = run_db_anonymize(&config_path, DbAnonymizeOptions::default())
+            .await
+            .expect_err("the function must also reject a missing --all");
+        assert!(err.to_string().contains("--all"), "got: {err}");
+        assert!(!dir.join("stats.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_container_entrypoint_flag() {
+        let cli = Cli::try_parse_from([
+            "sito",
+            "--config",
+            "/etc/sito/config.toml",
+            "--container-entrypoint",
+        ])
+        .expect("parse container entrypoint");
+        assert!(cli.container_entrypoint);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.config, Some(PathBuf::from("/etc/sito/config.toml")));
+
+        let cli = Cli::try_parse_from(["sito"]).expect("parse bare server start");
+        assert!(!cli.container_entrypoint);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cli_db_migrate_restore_ownership_skips_matching_and_missing_files() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_config_dir("db_owner");
+        let db_path = dir.join("stats.db");
+        std::fs::write(&db_path, b"owner probe").unwrap();
+        let owner = file_owner(&db_path).expect("the probe file has an owner");
+
+        // Files that already carry the owner are left alone (no privileged
+        // chown), and missing candidates are skipped.
+        restore_ownership(&[db_path.clone(), dir.join("stats.db-wal")], Some(owner))
+            .expect("restoring the current owner must succeed");
+        let meta = std::fs::metadata(&db_path).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (owner.uid, owner.gid));
+
+        assert_eq!(file_owner(&dir.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_check_config_uses_the_single_v2_validator() {
         let dir = temp_config_dir("check_config_v2");
         let path = dir.join("config.toml");
@@ -1605,6 +2313,596 @@ mod tests {
         .unwrap();
         run_check_config(&path).expect("a valid v2 document passes check-config");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_check_config_accepts_clients_trust_arp() {
+        let dir = temp_config_dir("check_config_trust_arp");
+        let path = dir.join("config.toml");
+        // The key is in the v1→v2 map and the typed `[clients]` conversion,
+        // so the real loader used by startup/`check-config` accepts it.
+        std::fs::write(
+            &path,
+            "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\n[clients]\ntrust_arp = true\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("clients.trust_arp = true must pass check-config");
+
+        // Absent keeps the opt-in off and stays valid.
+        std::fs::write(
+            &path,
+            "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\n[clients]\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("an absent clients.trust_arp must stay valid");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_check_config_accepts_reserved_optional_fields() {
+        let dir = temp_config_dir("check_config_reserved_fields");
+        let path = dir.join("config.toml");
+
+        // Explicit values for the reserved [web] idempotency fields, the
+        // [stats] watermark flag and per-client upstream weights.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [web]\n\
+             idempotency_enabled = false\n\
+             idempotency_ttl_hours = 12\n\
+             idempotency_max_entries = 500\n\
+             [stats]\n\
+             watermark_skip = true\n\
+             [clients]\n\
+             [[clients.entries]]\n\
+             name = \"phone\"\n\
+             upstreams = [\"1.1.1.1\", \"dns.quad9.net\"]\n\
+             [clients.entries.upstream_weights]\n\
+             \"1.1.1.1\" = 50\n\
+             \"dns.quad9.net\" = 100\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("reserved optional fields must pass check-config");
+
+        // Defaults and an empty weights table stay valid.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [web]\n\
+             [stats]\n\
+             [clients]\n\
+             [[clients.entries]]\n\
+             name = \"phone\"\n\
+             [clients.entries.upstream_weights]\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("empty/default reserved fields must pass check-config");
+
+        // Field-level ranges are enforced by the real loader.
+        for (label, body, expected) in [
+            (
+                "ttl below the range",
+                "[web]\nidempotency_ttl_hours = 0\n",
+                "idempotency_ttl_hours",
+            ),
+            (
+                "ttl above the range",
+                "[web]\nidempotency_ttl_hours = 169\n",
+                "idempotency_ttl_hours",
+            ),
+            (
+                "entries below the range",
+                "[web]\nidempotency_max_entries = 99\n",
+                "idempotency_max_entries",
+            ),
+            (
+                "entries above the range",
+                "[web]\nidempotency_max_entries = 100001\n",
+                "idempotency_max_entries",
+            ),
+            (
+                "weight zero",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
+                 [clients.entries.upstream_weights]\n\"1.1.1.1\" = 0\n",
+                "upstream_weights",
+            ),
+            (
+                "weight above the bound",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
+                 [clients.entries.upstream_weights]\n\"1.1.1.1\" = 101\n",
+                "upstream_weights",
+            ),
+            (
+                "invalid target",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
+                 [clients.entries.upstream_weights]\n\"not a target!\" = 10\n",
+                "upstream_weights",
+            ),
+            (
+                "target outside the client scope",
+                "[clients]\n[[clients.entries]]\nname = \"phone\"\nupstreams = [\"1.1.1.1\"]\n\
+                 [clients.entries.upstream_weights]\n\"9.9.9.9\" = 10\n",
+                "upstream_weights",
+            ),
+        ] {
+            std::fs::write(
+                &path,
+                format!("config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\n{body}"),
+            )
+            .unwrap();
+            let err = run_check_config(&path)
+                .expect_err(&format!("{label} must be rejected by check-config"));
+            assert!(
+                err.to_string().contains(expected),
+                "{label}: expected '{expected}' in {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_check_config_accepts_and_rejects_upstream_weights() {
+        let dir = temp_config_dir("check_config_upstream_weights");
+        let path = dir.join("config.toml");
+
+        // Positive: the real loader accepts an aligned, bounded weight list.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\", \"1.0.0.1\"]\n\
+             weights = [3, 1]\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("valid weights must pass check-config");
+
+        // Omitting weights keeps the byte-compatible default.
+        std::fs::write(
+            &path,
+            "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("an absent weights list must stay valid");
+
+        // Negative: zero is rejected instead of silently disabling a server.
+        std::fs::write(
+            &path,
+            "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\nweights = [0]\n",
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("zero weight must fail");
+        assert!(
+            err.to_string().contains("upstream.weights[0]"),
+            "got: {err}"
+        );
+
+        // Negative: the upper bound is enforced.
+        std::fs::write(
+            &path,
+            "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\nweights = [101]\n",
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("weight above the bound must fail");
+        assert!(
+            err.to_string().contains("upstream.weights[0]") && err.to_string().contains("101"),
+            "got: {err}"
+        );
+
+        // Negative: the list must align with the server list.
+        std::fs::write(
+            &path,
+            "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\", \"1.0.0.1\"]\nweights = [2]\n",
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("misaligned weights must fail");
+        assert!(
+            err.to_string().contains("upstream.weights") && err.to_string().contains('2'),
+            "got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_check_config_accepts_and_rejects_dns_client_acl() {
+        let dir = temp_config_dir("check_config_acl");
+        let path = dir.join("config.toml");
+
+        // Positive: every ACL key through the real `sito check-config` path.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [clients]\n\
+             default_policy = \"deny\"\n\
+             [clients.acl]\n\
+             allow = [\"127.0.0.1/32\", \"::1/128\", \"192.168.1.0/24\"]\n\
+             deny = [\"192.168.1.128/25\"]\n\
+             allow_entry_ids = false\n\
+             deny_response = \"refused\"\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("valid ACL must pass check-config");
+
+        // Negative: duplicate canonical prefix names the exact key/value.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [clients.acl]\n\
+             allow = [\"192.168.1.7/24\", \"192.168.1.0/24\"]\n",
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("duplicate prefix must fail");
+        assert!(
+            err.to_string().contains("clients.acl.allow")
+                && err.to_string().contains("192.168.1.0/24"),
+            "got: {err}"
+        );
+
+        // Negative: invalid enum names the key.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [clients]\n\
+             default_policy = \"deny-all\"\n",
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("invalid enum must fail");
+        assert!(
+            err.to_string().contains("clients.default_policy")
+                && err.to_string().contains("deny-all"),
+            "got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    fn ha_promotion_document(promotion: &str) -> String {
+        format!(
+            "config_version = 2\n\
+             [server]\n\
+             role = \"master\"\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [ha]\n\
+             replication_port = 0\n\
+             ping_interval_secs = 30\n\
+             \n\
+             {promotion}"
+        )
+    }
+
+    #[cfg(feature = "ha")]
+    fn valid_promotion_table() -> &'static str {
+        "[ha.promotion]\n\
+         enabled = true\n\
+         candidate = false\n\
+         cluster_id = \"home-dns\"\n\
+         node_id = \"sito-node-a\"\n\
+         backend = \"witness\"\n\
+         state_distribution = \"manual\"\n\
+         lease_ttl_secs = 30\n\
+         renew_interval_secs = 10\n\
+         heartbeat_timeout_secs = 90\n\
+         require_manual_confirmation = false\n\
+         reconcile_window_secs = 10\n\
+         \n\
+         [ha.promotion.witness]\n\
+         url = \"https://witness.lan:8954\"\n\
+         ca = \"/etc/sito/certs/witness-ca.crt\"\n\
+         server_name = \"witness.lan\"\n\
+         fingerprint = \"blake3:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"\n\
+         token_file = \"/etc/sito/witness.token\"\n"
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_check_config_accepts_ha_promotion() {
+        let dir = temp_config_dir("check_config_promotion");
+        let path = dir.join("config.toml");
+
+        // Disabled: all keys are accepted and the section stays inert.
+        std::fs::write(
+            &path,
+            ha_promotion_document(
+                "[ha.promotion]\nenabled = false\ncandidate = true\nbackend = \"witness\"\n",
+            ),
+        )
+        .unwrap();
+        run_check_config(&path).expect("a disabled promotion section must load");
+
+        // Enabled with the full ADR table and the derived-default upgrade case
+        // (ping = 30, heartbeat = 90).
+        std::fs::write(&path, ha_promotion_document(valid_promotion_table())).unwrap();
+        run_check_config(&path).expect("a full promotion section must load");
+
+        // Enabled with no heartbeat key derives max(45, 3 * 30) = 90.
+        std::fs::write(
+            &path,
+            ha_promotion_document(
+                &valid_promotion_table().replace("heartbeat_timeout_secs = 90\n", ""),
+            ),
+        )
+        .unwrap();
+        run_check_config(&path).expect("the derived heartbeat must load with ping = 30");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_check_config_validates_promotion_state_distribution() {
+        let dir = temp_config_dir("check_config_promotion_state_distribution");
+        let path = dir.join("config.toml");
+
+        // The default ("manual") is accepted when the key is absent.
+        std::fs::write(
+            &path,
+            ha_promotion_document("[ha.promotion]\nenabled = false\n"),
+        )
+        .unwrap();
+        run_check_config(&path).expect("an absent state_distribution defaults to manual");
+
+        // Every documented value is accepted, including while disabled.
+        for value in ["manual", "public_artifacts", "encrypted_key"] {
+            std::fs::write(
+                &path,
+                ha_promotion_document(&format!(
+                    "[ha.promotion]\nenabled = false\nstate_distribution = \"{value}\"\n"
+                )),
+            )
+            .unwrap();
+            run_check_config(&path).expect("a documented promotion state_distribution must load");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_check_config_plaintext_policy_and_contradictions() {
+        let dir = temp_config_dir("check_config_plaintext_ws");
+        let path = dir.join("config.toml");
+
+        // An explicit plaintext master with a token is valid; check-config
+        // prints the risk warning on stderr but still succeeds.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [server]\n\
+             role = \"master\"\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [ha]\n\
+             replication_port = 8953\n\
+             allow_insecure_ws = true\n\
+             slave_token = \"secret\"\n",
+        )
+        .unwrap();
+        run_check_config(&path).expect("an explicit plaintext opt-in with a token must pass");
+
+        // TLS-only material cannot be enforced over plaintext: a pin on a
+        // ws:// slave is rejected rather than silently ignored.
+        std::fs::write(
+            &path,
+            format!(
+                "config_version = 2\n\
+                 [server]\n\
+                 role = \"slave\"\n\
+                 [upstream]\n\
+                 servers = [\"1.1.1.1\"]\n\
+                 [ha]\n\
+                 replication_port = 8953\n\
+                 master_url = \"ws://127.0.0.1:8953\"\n\
+                 master_pubkey = \"{}\"\n\
+                 master_fingerprint = \"blake3:abcdef0123456789\"\n\
+                 allow_insecure_ws = true\n\
+                 slave_token = \"secret\"\n",
+                "00".repeat(32)
+            ),
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("ws:// with a pin must be rejected");
+        assert!(err.to_string().contains("master_fingerprint"), "{err}");
+
+        // A tokenless ws:// slave is rejected as well.
+        std::fs::write(
+            &path,
+            format!(
+                "config_version = 2\n\
+                 [server]\n\
+                 role = \"slave\"\n\
+                 [upstream]\n\
+                 servers = [\"1.1.1.1\"]\n\
+                 [ha]\n\
+                 replication_port = 8953\n\
+                 master_url = \"ws://127.0.0.1:8953\"\n\
+                 master_pubkey = \"{}\"\n\
+                 allow_insecure_ws = true\n",
+                "00".repeat(32)
+            ),
+        )
+        .unwrap();
+        let err =
+            run_check_config(&path).expect_err("a tokenless plaintext slave must be rejected");
+        assert!(err.to_string().contains("slave_token"), "{err}");
+
+        // Same rule on the master: pins plus plaintext are refused.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [server]\n\
+             role = \"master\"\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [ha]\n\
+             replication_port = 8953\n\
+             allow_insecure_ws = true\n\
+             slave_token = \"secret\"\n\
+             pinned_slave_fingerprints = [\"blake3:abcdef0123456789\"]\n",
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("plaintext with pins must be rejected");
+        assert!(
+            err.to_string().contains("pinned_slave_fingerprints"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_check_config_plaintext_warning_text() {
+        let dir = temp_config_dir("check_config_plaintext_warning");
+        let path = dir.join("config.toml");
+
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [server]\n\
+             role = \"master\"\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [ha]\n\
+             replication_port = 8953\n\
+             allow_insecure_ws = true\n\
+             slave_token = \"secret\"\n",
+        )
+        .unwrap();
+        let config = Config::from_toml_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let warnings =
+            ha_plaintext_warnings(&config).expect("a valid plaintext master has warnings");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("plaintext ws://"),
+            "the warning must name the plaintext transport: {warnings:?}"
+        );
+        assert!(
+            !warnings[0].contains("secret"),
+            "the warning must not leak the token: {warnings:?}"
+        );
+
+        // A leftover flag on a TLS master is reported as inert, not as an
+        // active downgrade.
+        std::fs::write(
+            &path,
+            "config_version = 2\n\
+             [server]\n\
+             role = \"master\"\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [ha]\n\
+             replication_port = 8953\n\
+             allow_insecure_ws = true\n\
+             cert = \"/etc/sito/master.crt\"\n\
+             key = \"/etc/sito/master.key\"\n\
+             pinned_slave_fingerprints = [\"blake3:abcdef0123456789\"]\n",
+        )
+        .unwrap();
+        let config = Config::from_toml_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let warnings = ha_plaintext_warnings(&config).expect("a TLS master has a warning");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("inert"),
+            "the flag must be described as inert: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_check_config_rejects_invalid_ha_promotion() {
+        let dir = temp_config_dir("check_config_promotion_bad");
+        let path = dir.join("config.toml");
+
+        let cases = [
+            (
+                "heartbeat_timeout_secs = 45",
+                valid_promotion_table()
+                    .replace("heartbeat_timeout_secs = 90", "heartbeat_timeout_secs = 45"),
+                "heartbeat_timeout_secs",
+            ),
+            (
+                "unsupported backend",
+                "[ha.promotion]\nenabled = false\nbackend = \"etcd\"\n".to_string(),
+                "unsupported_lease_backend",
+            ),
+            (
+                "unsupported state distribution",
+                "[ha.promotion]\nenabled = false\nstate_distribution = \"cloud\"\n".to_string(),
+                "state_distribution",
+            ),
+            (
+                "plaintext url",
+                valid_promotion_table()
+                    .replace("https://witness.lan:8954", "http://witness.lan:8954"),
+                "witness.url",
+            ),
+            (
+                "candidate on master",
+                valid_promotion_table().replace("candidate = false", "candidate = true"),
+                "candidate",
+            ),
+            (
+                "missing cluster id",
+                valid_promotion_table().replace("cluster_id = \"home-dns\"\n", ""),
+                "cluster_id",
+            ),
+            (
+                "bad fingerprint",
+                valid_promotion_table().replace(
+                    "blake3:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                    "blake3:abc",
+                ),
+                "fingerprint",
+            ),
+        ];
+
+        for (label, promotion, expected) in cases {
+            std::fs::write(&path, ha_promotion_document(&promotion)).unwrap();
+            let err = run_check_config(&path)
+                .expect_err(&format!("{label} must be rejected by check-config"));
+            assert!(
+                err.to_string().contains(expected),
+                "{label}: expected '{expected}' in {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "ha"))]
+    #[test]
+    fn test_check_config_rejects_promotion_without_ha_feature() {
+        let dir = temp_config_dir("check_config_promotion_no_feature");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "config_version = 2\n[upstream]\nservers = [\"1.1.1.1\"]\n[ha.promotion]\nenabled = false\n",
+        )
+        .unwrap();
+        let err = run_check_config(&path).expect_err("a no-HA build must reject [ha.promotion]");
+        assert!(
+            err.to_string()
+                .contains("compiled without high-availability"),
+            "expected the HA-feature error, got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1783,15 +3081,21 @@ mod tests {
             local
         );
 
-        // The system config wins when both exist, so a stray ./config.toml
-        // cannot change the signature policy of a system install.
+        // Both configs present is ambiguous: the CLI cannot know which one a
+        // server was started with, so refuse instead of locking a different
+        // data directory.
         std::fs::write(&system, "config_version = 2\n").unwrap();
-        assert_eq!(
-            resolve_update_config_path_from(None, &local, &system).unwrap(),
-            system
+        let err = resolve_update_config_path_from(None, &local, &system)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+        assert!(err.contains("--config"), "unexpected error: {err}");
+        assert!(
+            err.contains("same configuration"),
+            "unexpected error: {err}"
         );
 
-        // --config still overrides the system config.
+        // --config still overrides the ambiguous pair.
         assert_eq!(
             resolve_update_config_path_from(Some(&explicit), &local, &system).unwrap(),
             explicit
@@ -1883,6 +3187,46 @@ mod tests {
     }
 
     #[test]
+    fn test_update_lock_path_is_derived_from_configured_data_dir() {
+        let dir = temp_config_dir("update_lock_path");
+        let data_dir = dir.join("state");
+        let cfg = dir.join("config.toml");
+        let data_dir_toml = data_dir.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &cfg,
+            format!("config_version = 2\n[server]\ndata_dir = \"{data_dir_toml}\"\n"),
+        )
+        .unwrap();
+
+        // Server-side resolution uses Config::from_toml_str on the same file.
+        let server_config = Config::from_toml_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let resolved = update_data_dir(&cfg).unwrap();
+        assert_eq!(resolved, data_dir);
+        assert_eq!(resolved, server_config.server.data_dir);
+        assert_eq!(
+            sito_api::updater::update_lock_path(&resolved),
+            sito_api::updater::update_lock_path(&server_config.server.data_dir),
+            "CLI and server must derive the same lock path from the same config"
+        );
+
+        // A missing/invalid config must not guess a different lock directory.
+        assert!(update_data_dir(&dir.join("missing.toml")).is_err());
+
+        // A relative data_dir is cwd-sensitive and must be refused rather than
+        // silently locking a different file in the CLI process.
+        let relative_cfg = dir.join("relative.toml");
+        std::fs::write(
+            &relative_cfg,
+            "config_version = 2\n[server]\ndata_dir = \"relative-state\"\n",
+        )
+        .unwrap();
+        let err = update_data_dir(&relative_cfg).unwrap_err().to_string();
+        assert!(err.contains("absolute"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_cli_healthcheck_setup_fallback_defaults_off() {
         let cli = Cli::try_parse_from(["sito", "healthcheck"]).expect("parse args");
         match cli.command {
@@ -1896,6 +3240,478 @@ mod tests {
             Some(Commands::Healthcheck { setup_fallback, .. }) => assert!(setup_fallback),
             other => panic!("expected healthcheck command, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_cli_ha_lease_server_and_lease_admin_flags() {
+        let cli = Cli::try_parse_from([
+            "sito",
+            "ha",
+            "lease-server",
+            "--cluster-id",
+            "home-dns",
+            "--cert",
+            "/etc/sito/lease/witness.crt",
+            "--key",
+            "/etc/sito/lease/witness.key",
+            "--token-file",
+            "/etc/sito/lease/witness.token",
+            "--state-dir",
+            "/var/lib/sito-lease",
+        ])
+        .expect("parse lease-server");
+        match cli.command {
+            Some(Commands::Ha {
+                command:
+                    HaCommands::LeaseServer {
+                        listen,
+                        cluster_id,
+                        state_dir,
+                        ..
+                    },
+            }) => {
+                assert_eq!(listen.port(), 8954);
+                assert_eq!(listen.ip().to_string(), "0.0.0.0");
+                assert_eq!(cluster_id, "home-dns");
+                assert_eq!(state_dir, std::path::PathBuf::from("/var/lib/sito-lease"));
+            }
+            other => panic!("expected ha lease-server command, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sito",
+            "ha",
+            "lease-admin",
+            "set",
+            "--state-dir",
+            "/var/lib/sito-lease",
+            "--term",
+            "9",
+            "--version",
+            "128",
+            "--bundle-hash",
+            &"ab".repeat(32),
+            "--allow-equal-version",
+            "--confirm",
+        ])
+        .expect("parse lease-admin set");
+        match cli.command {
+            Some(Commands::Ha {
+                command:
+                    HaCommands::LeaseAdmin {
+                        command:
+                            LeaseAdminCommands::Set {
+                                term,
+                                version,
+                                allow_equal_version,
+                                confirm,
+                                ..
+                            },
+                    },
+            }) => {
+                assert_eq!(term, 9);
+                assert_eq!(version, 128);
+                assert!(allow_equal_version);
+                assert!(confirm);
+            }
+            other => panic!("expected ha lease-admin set command, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sito",
+            "ha",
+            "lease-admin",
+            "set",
+            "--state-dir",
+            "/var/lib/sito-lease",
+            "--term",
+            "9",
+            "--version",
+            "128",
+            "--bundle-hash",
+            &"ab".repeat(32),
+            "--term-only",
+            "--confirm",
+        ])
+        .expect("parse lease-admin set --term-only alias");
+        match cli.command {
+            Some(Commands::Ha {
+                command:
+                    HaCommands::LeaseAdmin {
+                        command:
+                            LeaseAdminCommands::Set {
+                                allow_equal_version,
+                                ..
+                            },
+                    },
+            }) => assert!(allow_equal_version),
+            other => panic!("expected ha lease-admin set alias, got {other:?}"),
+        }
+
+        let error = run_ha_lease_admin_set(Path::new("/nonexistent"), 9, 128, "none", false, false)
+            .expect_err("without --confirm the tool must refuse before touching disk");
+        assert!(error.to_string().contains("--confirm"));
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_cli_confirm_promotion_and_clear_fence() {
+        use sito_ha::promotion::{
+            ConfirmationFile, ConfirmationStore, FenceMarker, FenceReason, FenceStore,
+        };
+
+        let dir = temp_config_dir("promotion_cli");
+        let data_dir = dir.join("state");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config_path = dir.join("config.toml");
+        let document = format!(
+            "config_version = 2\n\
+             [server]\n\
+             role = \"slave\"\n\
+             data_dir = \"{}\"\n\
+             [upstream]\n\
+             servers = [\"1.1.1.1\"]\n\
+             [ha]\n\
+             replication_port = 0\n\
+             [ha.promotion]\n\
+             enabled = true\n\
+             candidate = true\n\
+             cluster_id = \"home-dns\"\n\
+             node_id = \"node-a\"\n\
+             backend = \"witness\"\n\
+             require_manual_confirmation = true\n\
+             [ha.promotion.witness]\n\
+             url = \"https://witness.lan:8954\"\n\
+             ca = \"/etc/sito/witness-ca.crt\"\n\
+             token_file = \"/etc/sito/witness.token\"\n",
+            data_dir.display()
+        );
+        std::fs::write(&config_path, &document).unwrap();
+
+        // Both CLIs refuse to act without the explicit confirmation flag.
+        let error = run_ha_confirm_promotion(&config_path, false)
+            .expect_err("confirm-promotion without --confirm must refuse");
+        assert!(error.to_string().contains("--confirm"));
+        let error = run_ha_clear_fence(&config_path, false)
+            .expect_err("clear-fence without --confirm must refuse");
+        assert!(error.to_string().contains("--confirm"));
+
+        let no_candidate = dir.join("no_candidate.toml");
+        std::fs::write(
+            &no_candidate,
+            document.replace("candidate = true", "candidate = false"),
+        )
+        .unwrap();
+        let error = run_ha_confirm_promotion(&no_candidate, true)
+            .expect_err("a non-candidate confirmation is inert and must be refused");
+        assert!(error.to_string().contains("candidate"));
+        let no_confirmation = dir.join("no_confirmation.toml");
+        std::fs::write(
+            &no_confirmation,
+            document.replace(
+                "require_manual_confirmation = true",
+                "require_manual_confirmation = false",
+            ),
+        )
+        .unwrap();
+        let error = run_ha_confirm_promotion(&no_confirmation, true)
+            .expect_err("without require_manual_confirmation the file is inert");
+        assert!(error.to_string().contains("require_manual_confirmation"));
+
+        // confirm-promotion writes the exact identity and one-shot file.
+        run_ha_confirm_promotion(&config_path, true).expect("write confirmation");
+        let store = ConfirmationStore::new(data_dir.clone(), "home-dns", "node-a");
+        let written = store.peek().unwrap().expect("confirmation file");
+        assert_eq!(written.cluster_id, "home-dns");
+        assert_eq!(written.node_id, "node-a");
+        let consumed = store
+            .consume(written.requested_at_unix_ms, 60_000)
+            .expect("consume");
+        assert_eq!(consumed.nonce, written.nonce);
+        assert_eq!(
+            store.consume(consumed.requested_at_unix_ms, 60_000),
+            Err(sito_ha::promotion::ConfirmationError::Missing),
+            "the confirmation is one-shot"
+        );
+
+        // A stale file is discarded; a foreign identity is rejected.
+        let stale = ConfirmationFile::with_nonce("home-dns", "node-a", 1_000, "aa");
+        store.write(&stale).unwrap();
+        assert_eq!(
+            store.consume(10_000, 1_000),
+            Err(sito_ha::promotion::ConfirmationError::Expired)
+        );
+        store.confirm(written.requested_at_unix_ms).unwrap();
+        let foreign = ConfirmationStore::new(data_dir.clone(), "other", "node-a");
+        assert_eq!(
+            foreign.consume(written.requested_at_unix_ms, 60_000),
+            Err(sito_ha::promotion::ConfirmationError::WrongIdentity)
+        );
+
+        // clear-fence removes both markers and leaves no durable fence.
+        let fence = FenceStore::new(data_dir.clone(), "home-dns", "node-a");
+        let marker = FenceMarker::new("home-dns", "node-a", 8, FenceReason::LeaseLost, 42);
+        assert_eq!(
+            fence.persist(&marker),
+            sito_ha::promotion::FencePersistOutcome::Durable
+        );
+        assert!(fence.load().unwrap().is_some());
+        run_ha_clear_fence(&config_path, true).expect("clear fence");
+        assert!(fence.load().unwrap().is_none());
+        assert!(!fence.marker_path().exists());
+        assert!(!fence.pending_path().exists());
+
+        // Parsing accepts both commands and keeps --confirm visible.
+        let cli = Cli::try_parse_from(["sito", "ha", "confirm-promotion"]).expect("parse");
+        match cli.command {
+            Some(Commands::Ha {
+                command: HaCommands::ConfirmPromotion { confirm, .. },
+            }) => assert!(!confirm),
+            other => panic!("expected confirm-promotion, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["sito", "ha", "clear-fence", "--confirm"]).expect("parse");
+        match cli.command {
+            Some(Commands::Ha {
+                command: HaCommands::ClearFence { confirm, .. },
+            }) => assert!(confirm),
+            other => panic!("expected clear-fence, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Creates a stopped master data dir with a v2 `ha_state.toml` signed by a
+    /// fresh key, plus a matching config file.
+    #[cfg(feature = "ha")]
+    fn ha_rotation_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf, String) {
+        let dir = temp_config_dir(label);
+        let data_dir = dir.join("state");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let key_path = data_dir.join("ha_signing.key");
+        let key = sito_ha::Ed25519SigningKey::load_or_create(&key_path).unwrap();
+        let mut bundle = sito_ha::ConfigBundle {
+            version: 4,
+            term: 2,
+            timestamp: 1,
+            config_toml: "config_version = 2\n[server]\nrole = \"slave\"\n".to_string(),
+            ..sito_ha::ConfigBundle::default()
+        };
+        sito_ha::seal_bundle_identity(&mut bundle, &key.public_key());
+        let push = sito_ha::build_and_sign_push(&bundle, &key).unwrap();
+        let hash = sito_ha::push_payload_hash(&push).unwrap();
+        let state = serde_json::json!({
+            "protocol_version": sito_ha::PROTOCOL_VERSION,
+            "bundle": bundle,
+            "signing_key_pubkey": key.public_key_hex(),
+            "publication_state": "published",
+            "published_version": 4,
+            "published_hash": hash,
+            "last_applied_version": 4,
+            "last_applied_hash": hash,
+        });
+        std::fs::write(
+            data_dir.join("ha_state.toml"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let config_path = dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "config_version = 2\n\
+                 [server]\n\
+                 role = \"master\"\n\
+                 data_dir = \"{}\"\n\
+                 [upstream]\n\
+                 servers = [\"1.1.1.1\"]\n\
+                 [ha]\n\
+                 replication_port = 0\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        (dir, config_path, data_dir, key.public_key_hex())
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_cli_rotate_signing_key_flags_confirm_and_live_service() {
+        // The flag surface is exactly the documented command.
+        let cli = Cli::try_parse_from([
+            "sito",
+            "ha",
+            "rotate-signing-key",
+            "--confirm",
+            "--term",
+            "9",
+            "--version",
+            "20",
+        ])
+        .expect("parse rotate-signing-key");
+        match cli.command {
+            Some(Commands::Ha {
+                command:
+                    HaCommands::RotateSigningKey {
+                        confirm,
+                        term,
+                        version,
+                        ..
+                    },
+            }) => {
+                assert!(confirm);
+                assert_eq!(term, Some(9));
+                assert_eq!(version, Some(20));
+            }
+            other => panic!("expected ha rotate-signing-key, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["sito", "ha", "rotate-signing-key"]).expect("parse");
+        match cli.command {
+            Some(Commands::Ha {
+                command:
+                    HaCommands::RotateSigningKey {
+                        confirm,
+                        term,
+                        version,
+                        ..
+                    },
+            }) => {
+                assert!(!confirm);
+                assert_eq!(term, None);
+                assert_eq!(version, None);
+            }
+            other => panic!("expected ha rotate-signing-key, got {other:?}"),
+        }
+
+        // Without --confirm the command refuses before reading any file.
+        let error = run_ha_rotate_signing_key(Path::new("/nonexistent"), false, None, None)
+            .expect_err("rotation without --confirm must refuse");
+        assert!(error.to_string().contains("--confirm"), "{error}");
+
+        let (dir, config_path, data_dir, old_pubkey) = ha_rotation_fixture("rotate_live");
+        let old_key = std::fs::read(data_dir.join("ha_signing.key")).unwrap();
+
+        // A held service lease refuses the rotation and changes nothing.
+        let lease = crate::service_lock::ServiceLease::acquire(&data_dir).unwrap();
+        let error = run_ha_rotate_signing_key(&config_path, true, None, None)
+            .expect_err("a live service must refuse rotation");
+        let message = error.to_string();
+        assert!(message.contains("service lease"), "{message}");
+        assert!(message.contains("systemctl stop sito"), "{message}");
+        assert_eq!(
+            std::fs::read(data_dir.join("ha_signing.key")).unwrap(),
+            old_key
+        );
+        drop(lease);
+
+        // The same fixture rotates successfully while stopped, with the
+        // operator-provided monotonic values.
+        let rotation = run_ha_rotate_signing_key(&config_path, true, Some(9), Some(20)).unwrap();
+        assert_eq!(rotation.term, 9);
+        assert_eq!(rotation.version, 20);
+        assert_ne!(rotation.master_pubkey, old_pubkey);
+        assert_eq!(rotation.previous_pubkey, old_pubkey);
+        assert!(rotation.key_backup.exists());
+        assert!(rotation.state_backup.exists());
+        assert!(
+            !data_dir.join("sito.pid").exists(),
+            "the offline rotation must release the temporary service lease"
+        );
+        let new_key = sito_ha::Ed25519SigningKey::from_pkcs8(
+            &std::fs::read(data_dir.join("ha_signing.key")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(new_key.public_key_hex(), rotation.master_pubkey);
+        assert_eq!(
+            sito_ha::HaStateStore::new(data_dir.join("ha_state.toml"))
+                .load()
+                .unwrap()
+                .bundle()
+                .unwrap()
+                .version,
+            20
+        );
+
+        // A non-master role is refused before the lease is touched.
+        let slave_config = dir.join("slave.toml");
+        std::fs::write(
+            &slave_config,
+            format!(
+                "config_version = 2\n\
+                 [server]\n\
+                 role = \"slave\"\n\
+                 data_dir = \"{}\"\n\
+                 [upstream]\n\
+                 servers = [\"1.1.1.1\"]\n\
+                 [ha]\n\
+                 master_url = \"wss://127.0.0.1:8953\"\n\
+                 master_pubkey = \"{}\"\n\
+                 slave_token = \"secret\"\n",
+                data_dir.display(),
+                "00".repeat(32)
+            ),
+        )
+        .unwrap();
+        let error = run_ha_rotate_signing_key(&slave_config, true, None, None)
+            .expect_err("a slave must never rotate a master key");
+        assert!(error.to_string().contains("only an HA master"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_cli_rotate_signing_key_refuses_missing_state_and_relative_data_dir() {
+        let (dir, config_path, data_dir, _) = ha_rotation_fixture("rotate_errors");
+        std::fs::remove_file(data_dir.join("ha_state.toml")).unwrap();
+        let error = run_ha_rotate_signing_key(&config_path, true, None, None)
+            .expect_err("missing state must refuse rotation");
+        assert!(error.to_string().contains("no '"), "{error}");
+        assert!(
+            !data_dir.join("sito.pid").exists(),
+            "a refused rotation must release the lease"
+        );
+
+        let relative = dir.join("relative.toml");
+        std::fs::write(
+            &relative,
+            "config_version = 2\n[server]\nrole = \"master\"\ndata_dir = \"state\"\n[upstream]\nservers = [\"1.1.1.1\"]\n",
+        )
+        .unwrap();
+        let error = run_ha_rotate_signing_key(&relative, true, None, None)
+            .expect_err("a relative data_dir must refuse rotation");
+        assert!(error.to_string().contains("relative"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ha")]
+    #[test]
+    fn test_run_ha_gen_certs_witness_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "sito_ha_gen_witness_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        run_ha_gen_certs_extended(
+            &dir,
+            false,
+            false,
+            true,
+            &["witness.test".to_string()],
+            None,
+            None,
+        )
+        .expect("witness-only gen-certs");
+        assert!(dir.join("ca.crt").is_file());
+        assert!(dir.join("witness.crt").is_file());
+        assert!(dir.join("witness.key").is_file());
+        assert!(
+            !dir.join("master.crt").exists() && !dir.join("slave.crt").exists(),
+            "witness-only generation must not default to the master/slave pair"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "ha")]
@@ -2184,7 +4000,7 @@ mod tests {
     async fn test_healthcheck_without_fallback_rejects_reachable_web_only() {
         let (dns_addr, _silent) = spawn_silent_udp().await;
         let web_addr =
-            spawn_http_router(vec![("/api/v1/status", 503, "Setup not completed")]).await;
+            spawn_http_router(vec![("/api/v2/status", 503, "Setup not completed")]).await;
         let err = run_healthcheck_or_web(Some(dns_addr), web_addr, 200, false, false)
             .await
             .expect_err("web reachability must not mask a broken DNS listener by default");
@@ -2319,7 +4135,7 @@ mod tests {
         // 200 must not be mistaken for a pending wizard.
         let web_addr = spawn_http_router(vec![
             ("/health", 200, r#"{"status":"ok"}"#),
-            ("/api/v1/status", 401, "Unauthorized"),
+            ("/api/v2/status", 401, "Unauthorized"),
         ])
         .await;
         let err = run_healthcheck_or_web(Some(dns_addr), web_addr, 200, true, false)
@@ -2335,7 +4151,7 @@ mod tests {
     async fn test_healthcheck_setup_fallback_accepts_503_middleware_signal() {
         let (dns_addr, _silent) = spawn_silent_udp().await;
         let web_addr =
-            spawn_http_router(vec![("/api/v1/status", 503, "Setup not completed")]).await;
+            spawn_http_router(vec![("/api/v2/status", 503, "Setup not completed")]).await;
         run_healthcheck_or_web(Some(dns_addr), web_addr, 200, true, false)
             .await
             .expect("503 setup-pending signal must satisfy the setup fallback");
@@ -2344,7 +4160,7 @@ mod tests {
     #[tokio::test]
     async fn test_healthcheck_setup_fallback_rejects_completed_setup() {
         let (dns_addr, _silent) = spawn_silent_udp().await;
-        let web_addr = spawn_http_router(vec![("/api/v1/status", 401, "Unauthorized")]).await;
+        let web_addr = spawn_http_router(vec![("/api/v2/status", 401, "Unauthorized")]).await;
         let err = run_healthcheck_or_web(Some(dns_addr), web_addr, 200, true, false)
             .await
             .expect_err("completed setup must not mask a broken DNS listener");

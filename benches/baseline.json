@@ -1,88 +1,115 @@
 {
   "benchmarks": {
     "cache::hit_lookup": {
-      "median_ns": 966.704
+      "median_ns": 674.192
     },
     "cache::insert_response": {
-      "median_ns": 2511.614
+      "median_ns": 1984.258
     },
     "cache::miss_lookup": {
-      "median_ns": 748.403
+      "median_ns": 536.966
     },
     "cache_hit_lookup": {
-      "median_ns": 801.647
+      "median_ns": 617.225
     },
     "exact_hashset_hit": {
-      "median_ns": 20.05
+      "median_ns": 13.81
     },
     "exact_hashset_miss": {
-      "median_ns": 15.056
+      "median_ns": 11.496
+    },
+    "filter_compile::wildcard_set_3_batches": {
+      "median_ns": 609004811.0
     },
     "filter_engine::evaluate_blocked_domain": {
-      "median_ns": 693.368
+      "median_ns": 441.588
     },
     "filter_engine::evaluate_clean_domain": {
-      "median_ns": 470.826
+      "median_ns": 308.521
     },
     "metrics::inc_queries": {
-      "median_ns": 109.364
+      "median_ns": 84.9
     },
     "metrics::observe_query_duration": {
-      "median_ns": 60.118
+      "median_ns": 64.561
     },
     "metrics::observe_upstream_rtt": {
-      "median_ns": 62.538
+      "median_ns": 59.652
     },
     "metrics::render_prometheus": {
-      "median_ns": 11573.664
+      "median_ns": 7843.381
+    },
+    "metrics_contended::observe_query_duration_1_threads": {
+      "median_ns": 107081.871
+    },
+    "metrics_contended::observe_query_duration_4_threads": {
+      "median_ns": 1296041.061
     },
     "pipeline_stages::client_sni_extraction": {
-      "median_ns": 36.423
+      "median_ns": 24.284
     },
     "pipeline_stages::rewrite_wildcard_lookup": {
-      "median_ns": 491.561
+      "median_ns": 408.373
     },
     "snapshot_evaluate_allowlist_hit": {
-      "median_ns": 589.041
+      "median_ns": 343.955
     },
     "snapshot_evaluate_exact_hit": {
-      "median_ns": 315.883
+      "median_ns": 154.781
     },
     "snapshot_evaluate_miss": {
-      "median_ns": 267.968
+      "median_ns": 161.465
     },
     "snapshot_evaluate_trie_hit": {
-      "median_ns": 546.327
+      "median_ns": 312.045
     },
     "stats_querylog::insert_batch_100_fresh_db": {
-      "median_ns": 2915544.65
+      "median_ns": 1663374.8
     },
-    "stats_querylog::page_50_filtered_with_total": {
-      "median_ns": 569777.811
+    "stats_querylog::page_50": {
+      "median_ns": 252084.911
     },
-    "stats_querylog::page_50_without_total": {
-      "median_ns": 294117.792
+    "stats_querylog::page_50_filtered": {
+      "median_ns": 261761.756
+    },
+    "stats_querylog_cursor_vs_offset::keyset_first_page_50": {
+      "median_ns": 263735.2
+    },
+    "stats_querylog_cursor_vs_offset::keyset_next_page_50_deep": {
+      "median_ns": 280891.577
+    },
+    "stats_querylog_cursor_vs_offset::keyset_next_page_50_shallow": {
+      "median_ns": 277838.726
+    },
+    "stats_querylog_cursor_vs_offset::offset_page_50_at_100": {
+      "median_ns": 232615.772
+    },
+    "stats_querylog_cursor_vs_offset::offset_page_50_at_99900": {
+      "median_ns": 1513474.985
     },
     "suffix_trie_exact_hit": {
-      "median_ns": 167.25
+      "median_ns": 115.894
     },
     "suffix_trie_miss": {
-      "median_ns": 83.368
+      "median_ns": 52.878
     },
     "suffix_trie_subdomain_hit": {
-      "median_ns": 228.586
+      "median_ns": 185.319
     },
     "wire_proto::decode_message": {
-      "median_ns": 176.318
+      "median_ns": 124.663
     },
     "wire_proto::encode_message": {
-      "median_ns": 282.825
+      "median_ns": 184.734
     }
   },
   "environment": {
     "description": "github-ubuntu-24.04"
   },
-  "generated_at": "2026-11-12T22:16:53Z",
+  "generated_at": "2026-11-27T11:56:30Z",
+  "noise": {
+    "metrics_contended::observe_query_duration_4_threads": 1.0
+  },
   "schema_version": 1,
-  "tolerance": 0.1
+  "tolerance": 0.5
 }

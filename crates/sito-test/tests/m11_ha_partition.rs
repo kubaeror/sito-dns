@@ -48,22 +48,83 @@ struct TestApplier {
 impl SlaveConfigApplier for TestApplier {
     fn apply_and_persist<'a>(
         &'a self,
-        cfg: &'a Config,
-        document: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        merge: sito_ha::PushMerge<'a>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<sito_ha::AppliedPush, sito_ha::PushApplyError>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async move {
+            let live = self.runtime.snapshot().config.clone();
+            let previous_document = match self.config_path.as_deref() {
+                Some(path) => match tokio::fs::read_to_string(path).await {
+                    Ok(document) => sito_ha::PreviousPushDocument::Present(document),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        sito_ha::PreviousPushDocument::Missing
+                    }
+                    Err(e) => sito_ha::PreviousPushDocument::Unreadable(e.to_string()),
+                },
+                None => sito_ha::PreviousPushDocument::Missing,
+            };
+            let sito_ha::MergedPushConfig { config, document } =
+                merge(&live).await.map_err(sito_ha::PushApplyError::Merge)?;
             let previous = self.runtime.snapshot();
+            let previous_config = previous.config.clone();
             self.runtime.replace(sito_runtime::RuntimeSnapshot {
-                config: Arc::new(cfg.clone()),
+                config: Arc::new(config.clone()),
                 clients: previous.clients.clone(),
                 rewrites: previous.rewrites.clone(),
                 ..(*previous).clone()
             });
             if let Some(path) = self.config_path.as_deref()
-                && let Err(e) = tokio::fs::write(path, document).await
+                && let Err(e) = tokio::fs::write(path, &document).await
             {
                 self.runtime.replace((*previous).clone());
-                return Err(e.to_string());
+                return Err(sito_ha::PushApplyError::Apply(e.to_string()));
+            }
+            Ok(sito_ha::AppliedPush {
+                config,
+                document,
+                previous: sito_ha::PreviousPushState {
+                    config: (*previous_config).clone(),
+                    document: previous_document,
+                },
+            })
+        })
+    }
+
+    fn restore_previous<'a>(
+        &'a self,
+        applied: sito_ha::AppliedPush,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let previous = applied.previous;
+            let live = self.runtime.snapshot();
+            self.runtime.replace(sito_runtime::RuntimeSnapshot {
+                config: Arc::new(previous.config.clone()),
+                ..(*live).clone()
+            });
+            match (previous.document, self.config_path.as_deref()) {
+                (sito_ha::PreviousPushDocument::Present(document), Some(path)) => {
+                    tokio::fs::write(path, document)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                (sito_ha::PreviousPushDocument::Missing, Some(path)) => {
+                    if let Err(e) = tokio::fs::remove_file(path).await
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(e.to_string());
+                    }
+                }
+                (sito_ha::PreviousPushDocument::Unreadable(reason), _) => {
+                    return Err(format!(
+                        "the previous configuration document could not be read: {reason}"
+                    ));
+                }
+                (_, None) => {}
             }
             Ok(())
         })
@@ -156,6 +217,7 @@ async fn test_slave_goes_not_ready_when_master_stops_sending_frames() {
         master_url: Some(fake_master.url()),
         master_pubkey: Some(key.public_key_hex()),
         allow_insecure_ws: true,
+        slave_token: Some("test-token".to_string()),
         ping_interval_secs: 1,
         stats_interval_secs: 60,
         ..Default::default()
@@ -263,6 +325,7 @@ servers = ["9.9.9.9"]
         master_url: Some(fake_master.url()),
         master_pubkey: Some(key.public_key_hex()),
         allow_insecure_ws: true,
+        slave_token: Some("test-token".to_string()),
         ping_interval_secs: 60,
         stats_interval_secs: 60,
         ..Default::default()
@@ -362,6 +425,7 @@ servers = ["9.9.9.9"]
         master_url: Some(fake_master.url()),
         master_pubkey: Some(key.public_key_hex()),
         allow_insecure_ws: true,
+        slave_token: Some("test-token".to_string()),
         ping_interval_secs: 60,
         stats_interval_secs: 60,
         ..Default::default()
@@ -452,6 +516,7 @@ async fn test_delayed_same_version_fork_ack_after_newer_publish_is_divergence() 
                 token: None,
                 role: Some("slave".to_string()),
                 protocol_version: Some(sito_ha::PROTOCOL_VERSION),
+                have_bundle_hash: None,
             }
             .to_json()
             .unwrap()
@@ -724,6 +789,7 @@ async fn publish_context(dir: &Path, config_path: &Path) -> ServerContext {
         config_path: config_path.to_path_buf(),
         auth_mgr: Arc::new(sito_api::auth::AuthManager::new()),
         stats_db,
+        idempotency: sito_api::idempotency::IdempotencyStore::disabled(),
         querylog_sender: querylog_writer.sender(),
         metrics,
         filter,
@@ -733,6 +799,9 @@ async fn publish_context(dir: &Path, config_path: &Path) -> ServerContext {
         rewrites,
         start_time: Instant::now(),
         restore_tokens: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        ha_write_gate: std::sync::Arc::new(sito_api::state::HaWriteGate::new()),
+        promotion_status: Default::default(),
+        promoted_master_coordinator: std::sync::Arc::new(std::sync::Mutex::new(None)),
         master_coordinator: Some(coordinator),
         slave_tracker: None,
         resync_sender: None,

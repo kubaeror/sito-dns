@@ -42,18 +42,40 @@ pub(crate) fn integrations_from_config(
     }
 }
 
+/// Built per-client scoped upstream managers plus the client → manager-key
+/// association needed to keep health state stable across reloads.
+///
+/// The manager map is keyed by the inherited-upstream fingerprint (server
+/// list, resolved weights and connection settings), so two clients with an
+/// identical scope share a manager. The client map remembers which key each
+/// client used, so a weight-only rebuild can carry that client's own health
+/// even when other clients share the same server list.
+#[derive(Default, Clone)]
+pub(crate) struct ScopedUpstreams {
+    pub(crate) managers: HashMap<String, Arc<UpstreamManager>>,
+    pub(crate) client_keys: HashMap<String, String>,
+}
+
+impl std::ops::Deref for ScopedUpstreams {
+    type Target = HashMap<String, Arc<UpstreamManager>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.managers
+    }
+}
+
 /// Builds per-client upstream managers, reusing existing managers by key so a
 /// hot reload does not re-resolve unchanged upstream scopes.
 pub(crate) async fn build_scoped_upstreams(
     config: &Config,
     clients: &sito_clients::ClientsConfig,
-    existing: &HashMap<String, Arc<UpstreamManager>>,
-) -> anyhow::Result<HashMap<String, Arc<UpstreamManager>>> {
+    existing: &ScopedUpstreams,
+) -> anyhow::Result<ScopedUpstreams> {
     // Build from the current config on every call. Capturing a startup resolver
     // here would leave scoped upstreams on old bootstrap/allow_private_targets
     // settings after a hot reload.
     let bootstrap = BootstrapResolver::from_config(&config.upstream);
-    let mut scoped: HashMap<String, Arc<UpstreamManager>> = HashMap::new();
+    let mut scoped = ScopedUpstreams::default();
     for entry in &clients.entries {
         if entry.use_global_upstreams {
             continue;
@@ -73,31 +95,66 @@ pub(crate) async fn build_scoped_upstreams(
                 entry.name
             );
         }
-        let key = sito_runtime::scoped_upstream_key(config, servers);
-        if scoped.contains_key(&key) {
+        let weights = config
+            .upstream
+            .resolve_client_weights(servers, &entry.upstream_weights);
+        let key = sito_runtime::scoped_upstream_key(config, servers, &weights);
+        if scoped.managers.contains_key(&key) {
+            scoped.client_keys.insert(entry.name.clone(), key);
             continue;
         }
-        if let Some(manager) = existing.get(&key) {
-            scoped.insert(key, manager.clone());
+        if let Some(manager) = existing.managers.get(&key) {
+            scoped.managers.insert(key.clone(), manager.clone());
+            scoped.client_keys.insert(entry.name.clone(), key);
             continue;
         }
         let mut upstream_cfg = config.upstream.clone();
         upstream_cfg.servers.clone_from(servers);
         upstream_cfg.per_domain.clear();
-        let manager = UpstreamManager::from_config(&upstream_cfg, &bootstrap)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to initialize per-client upstreams for client '{}': {e}",
-                    entry.name
-                )
-            })?;
+        // Weights are per-client: an explicit `upstream_weights` entry wins,
+        // a target that also exists in the global server list inherits that
+        // global weight, and everything else defaults to 1. The resolved list
+        // is index-aligned with this scope's `servers`, so it is safe to hand
+        // to the manager as a normal `weights` list.
+        upstream_cfg.weights = weights;
+        // A weight edit changes the reuse key but not the server set. Carry
+        // this client's previous health state over by server name instead of
+        // resurrecting a known-down upstream as Healthy. The lookup is
+        // client-stable: two clients may share the server list with different
+        // weights, so scanning by server names alone could inherit another
+        // client's health depending on map iteration order.
+        let previous = existing
+            .client_keys
+            .get(&entry.name)
+            .and_then(|previous_key| existing.managers.get(previous_key));
+        let manager = if let Some(previous) = previous {
+            let prepared = previous
+                .prepare(&upstream_cfg, &bootstrap)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to initialize per-client upstreams for client '{}': {e}",
+                        entry.name
+                    )
+                })?;
+            UpstreamManager::from_prepared(prepared)
+        } else {
+            UpstreamManager::from_config(&upstream_cfg, &bootstrap)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to initialize per-client upstreams for client '{}': {e}",
+                        entry.name
+                    )
+                })?
+        };
         info!(
             client = %entry.name,
             servers = ?servers,
             "Initialized per-client upstream scope"
         );
-        scoped.insert(key, Arc::new(manager));
+        scoped.managers.insert(key.clone(), Arc::new(manager));
+        scoped.client_keys.insert(entry.name.clone(), key);
     }
     Ok(scoped)
 }

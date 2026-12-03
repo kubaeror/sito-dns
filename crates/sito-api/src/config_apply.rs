@@ -240,6 +240,25 @@ impl HaPublishReport {
             slaves_coalesced: None,
         }
     }
+
+    /// Report for `/config/reload` when the document changes restart-only
+    /// fields: the reload is fail-closed, so no live value was applied and the
+    /// new document is deliberately not published to HA slaves until the
+    /// process restarts.
+    #[must_use]
+    pub fn not_published_for_restart_required(restart_required: &[String]) -> Self {
+        Self {
+            status: "not_published".to_string(),
+            error: Some(format!(
+                "restart_required: restart-only configuration fields changed ({}); no live changes were applied and the document was not published to HA slaves until the service restarts to apply the file",
+                restart_required.join(", ")
+            )),
+            retry_at: None,
+            slaves_connected: None,
+            slaves_queued: None,
+            slaves_coalesced: None,
+        }
+    }
 }
 
 /// Deep validation of a candidate configuration.
@@ -306,11 +325,26 @@ struct StagedApply {
 /// fallible commit step is the hook-owned listener rebind, which runs before
 /// the runtime snapshot store; a failure there leaves the previous generation
 /// (`ctx.runtime.snapshot()`) untouched.
-async fn apply_full_config_locked(
+pub(crate) async fn apply_full_config_locked(
     ctx: &ServerContext,
     candidate: &Config,
     filter_apply: FilterApply,
     hooks: Option<&dyn ConfigApplyHooks>,
+) -> Result<AppliedReport, ProblemDetails> {
+    apply_full_config_locked_for_request(ctx, candidate, filter_apply, hooks, false).await
+}
+
+/// [`apply_full_config_locked`] variant that knows whether the originating
+/// request carried an `Idempotency-Key`.
+///
+/// Only the `GenerationConflict` problem detail depends on it: an unkeyed
+/// client must not be told that "its" key is terminal.
+async fn apply_full_config_locked_for_request(
+    ctx: &ServerContext,
+    candidate: &Config,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+    idempotency_keyed: bool,
 ) -> Result<AppliedReport, ProblemDetails> {
     validate_full_config(candidate)?;
 
@@ -319,7 +353,15 @@ async fn apply_full_config_locked(
     // staged plan owns the compiled filter and upstream generation; keeping it
     // in the caller's async state would balloon every handler future.
     let staged = Box::pin(stage_config(ctx, candidate, filter_apply, hooks)).await?;
-    Box::pin(commit_staged(ctx, staged, hooks, previous, candidate)).await
+    Box::pin(commit_staged(
+        ctx,
+        staged,
+        hooks,
+        previous,
+        candidate,
+        idempotency_keyed,
+    ))
+    .await
 }
 
 /// Commits a fully staged plan: hook-owned components, upstream generation,
@@ -330,6 +372,7 @@ async fn commit_staged(
     hooks: Option<&dyn ConfigApplyHooks>,
     previous: Config,
     candidate: &Config,
+    idempotency_keyed: bool,
 ) -> Result<AppliedReport, ProblemDetails> {
     let StagedApply {
         plan,
@@ -360,7 +403,7 @@ async fn commit_staged(
         .runtime
         .apply_expecting_with(plan, Some(expected), before_publish)
         .await
-        .map_err(problem_from_apply)?;
+        .map_err(|error| problem_from_apply_for_request(error, idempotency_keyed))?;
 
     // Publish the filter to the engine for status/API/scheduled-refresh
     // bookkeeping. The query path already reads the snapshot published above,
@@ -377,6 +420,10 @@ async fn commit_staged(
         }
     }
     ctx.querylog_sender.set_anonymize(anonymize);
+    // The per-account API rate limit is deliberately hot-applied: the
+    // extractor reads this atomic on every authenticated request.
+    ctx.auth_mgr
+        .set_api_rate_limit(candidate.get_auth_config().api_rate_limit_per_minute);
     // An apply that changes filter rules or the DNSSEC policy flushes the
     // response cache inside the runtime publish; refresh the footprint gauge
     // so it cannot keep reporting reclaimed entries.
@@ -405,27 +452,71 @@ async fn commit_staged(
 /// Drops health/RTT/error series for upstream names that disappeared in a
 /// successful apply. The config is already live here, so these labels cannot
 /// be produced again and would otherwise stay in the exposition forever.
+///
+/// A `[clients]` section that cannot be parsed is logged and pruning is
+/// skipped: a malformed optional section could hide a name that is still live,
+/// and keeping a stale series is safer than pruning a live one.
 fn prune_stale_upstream_metrics(ctx: &ServerContext, previous: &Config, candidate: &Config) {
-    let names = |config: &Config| -> std::collections::BTreeSet<String> {
-        config
-            .upstream
-            .servers
-            .iter()
-            .cloned()
-            .chain(
-                config
-                    .upstream
-                    .per_domain
-                    .iter()
-                    .flat_map(|rule| rule.servers.iter().cloned()),
-            )
-            .collect()
+    let (Some(previous_names), Some(current_names)) = (
+        active_upstream_names(previous),
+        active_upstream_names(candidate),
+    ) else {
+        return;
     };
-    let previous_names = names(previous);
-    let current_names = names(candidate);
     for name in previous_names.difference(&current_names) {
         ctx.metrics.remove_upstream_health(name);
     }
+}
+
+/// Every configured upstream name that can still emit per-upstream series:
+/// the global `[upstream.servers]` list, every `[upstream.per_domain[].servers]`
+/// scope and every per-client scope (`[clients.entries[].upstreams]` for entries
+/// that do not inherit the global list).
+///
+/// The names are unioned once instead of pruning scope by scope, so a label
+/// that is still live through any other scope is never removed.
+///
+/// Returns `None` when the optional `[clients]` section cannot be parsed; the
+/// caller then skips pruning rather than risk dropping a live label.
+fn active_upstream_names(config: &Config) -> Option<std::collections::BTreeSet<String>> {
+    let mut names: std::collections::BTreeSet<String> = config
+        .upstream
+        .servers
+        .iter()
+        .cloned()
+        .chain(
+            config
+                .upstream
+                .per_domain
+                .iter()
+                .flat_map(|rule| rule.servers.iter().cloned()),
+        )
+        .collect();
+
+    if config.clients.is_none() {
+        return Some(names);
+    }
+    let clients = match clients_from_config(config) {
+        Ok(clients) => clients,
+        Err(error) => {
+            tracing::warn!(
+                detail = %error.detail,
+                "Skipping stale upstream metric pruning: the optional [clients] section could not be parsed"
+            );
+            return None;
+        }
+    };
+    for entry in &clients.entries {
+        // `use_global_upstreams = true` entries use the global list; any
+        // `upstreams` they still carry are not built as a scope.
+        if entry.use_global_upstreams {
+            continue;
+        }
+        if let Some(upstreams) = &entry.upstreams {
+            names.extend(upstreams.iter().cloned());
+        }
+    }
+    Some(names)
 }
 
 /// Applies `candidate` and persists it only after the apply succeeded. A
@@ -447,8 +538,99 @@ pub async fn apply_and_persist_config(
     // instead of a 409 that tells the operator to restart into a config the
     // binary will refuse to load.
     validate_full_config(candidate)?;
+    // The shared gate wins over `restart_required`: a slave edit that changes
+    // master-managed configuration must be reported as read-only, even when
+    // the same field is also restart-only.
+    ensure_slave_shared_config_unchanged(ctx, &previous, candidate)?;
     ensure_no_restart_required(&previous, candidate)?;
     apply_and_persist_config_locked(ctx, candidate, filter_apply, hooks).await
+}
+
+/// Rejects a local configuration write that changes HA-shared configuration on
+/// a replica slave.
+///
+/// The shared boundary is [`sito_ha::shared_config_diff`]: both the running
+/// document and the candidate are sanitized with the HA bundle sanitizer and
+/// compared semantically. An empty diff is a node-local-only edit and is
+/// allowed; any shared path returns `409 Conflict`
+/// (`urn:sito:ha:shared_config_read_only`) with the changed paths and persists
+/// nothing. A promoted effective master is no longer a replica and is
+/// unaffected. A no-HA build has no replica workers and always allows the
+/// write (validation still rejects `role = "slave"`).
+// The no-HA branch is deliberately infallible while the callers stay generic.
+#[cfg_attr(not(feature = "ha"), allow(clippy::unnecessary_wraps))]
+pub(crate) fn ensure_slave_shared_config_unchanged(
+    ctx: &ServerContext,
+    current: &Config,
+    candidate: &Config,
+) -> Result<(), ProblemDetails> {
+    #[cfg(feature = "ha")]
+    {
+        if ctx.config.load().server.role != "slave" || ctx.ha_write_gate.is_effective_master() {
+            return Ok(());
+        }
+        let current_document = toml::to_string_pretty(current).map_err(|e| {
+            ProblemDetails::internal_error(format!(
+                "Failed to serialize the running configuration for the HA shared-diff check: {e}"
+            ))
+        })?;
+        let candidate_document = toml::to_string_pretty(candidate).map_err(|e| {
+            ProblemDetails::internal_error(format!(
+                "Failed to serialize the candidate configuration for the HA shared-diff check: {e}"
+            ))
+        })?;
+        let changed = sito_ha::shared_config_diff(&current_document, &candidate_document);
+        if changed.is_empty() {
+            return Ok(());
+        }
+        Err(shared_config_read_only(changed))
+    }
+    #[cfg(not(feature = "ha"))]
+    {
+        let _ = (ctx, current, candidate);
+        Ok(())
+    }
+}
+
+/// Builds the `409 Conflict` for a shared-field edit on a replica slave.
+#[cfg(feature = "ha")]
+fn shared_config_read_only(changed: Vec<String>) -> ProblemDetails {
+    let mut problem = ProblemDetails::conflict(format!(
+        "HA replica slaves cannot change master-managed (shared) configuration. Rejected fields: {}. \
+         Submit these changes to the master node. Only node-local settings (identity, logging, [ha], \
+         DNS bind/TLS, web bind/TLS/ACME, MikroTik credentials and clients.client_id_secrets) may be \
+         edited locally. Restart-only fields (server.role, server.instance_name, server.data_dir, \
+         server.log_format, auth, web enabled/bind/port, tls, acme, ha, integrations) are not \
+         hot-applied: node-local ones require editing config.toml and restarting this node, while \
+         shared ones must be changed on the master and pushed before restarting. Nothing was applied \
+         or persisted.",
+        changed.join(", ")
+    ));
+    problem.error_type = "urn:sito:ha:shared_config_read_only".to_string();
+    problem.title = "HA Shared Configuration Read-Only".to_string();
+    problem.shared_config_fields = Some(Box::new(changed));
+    problem
+}
+
+/// Builds the stable `409 Conflict` for a blocked ADR-0010 write gate.
+///
+/// The file watcher is a write path and must report the same problem type as
+/// the API gate: `urn:sito:ha:promotion_read_only` for a witness/quiesce block
+/// or `urn:sito:ha:promotion_fenced` for a durable fence.
+fn ha_write_gate_problem(reason: &str, fenced: bool) -> ProblemDetails {
+    let mut problem = ProblemDetails::conflict(if fenced {
+        "This node is fenced for HA automatic promotion. Reconcile the cluster and clear the fence before submitting changes."
+    } else {
+        "HA automatic promotion is not writable yet. Configuration changes are disabled until the node holds the lease and has published."
+    });
+    problem.error_type = if fenced {
+        "urn:sito:ha:promotion_fenced".to_string()
+    } else {
+        "urn:sito:ha:promotion_read_only".to_string()
+    };
+    problem.title = "HA Promotion Read-Only".to_string();
+    problem.detail = reason.to_string();
+    problem
 }
 
 /// Rejects a candidate that changes a restart-only field (D11).
@@ -467,7 +649,7 @@ pub fn ensure_no_restart_required(
     Err(ProblemDetails::conflict_with_restart(
         restart_required.clone(),
         format!(
-            "restart_required: configuration changes restart-only fields ({}); nothing was applied or persisted. Edit config.toml and restart the service (or use the installer). GET /api/v1/config/restart-required lists the matrix",
+            "restart_required: configuration changes restart-only fields ({}); nothing was applied or persisted. Edit config.toml and restart the service (or use the installer). GET /api/v2/config/restart-required lists the matrix",
             restart_required.join(", ")
         ),
     ))
@@ -488,9 +670,37 @@ pub async fn apply_and_persist_config_locked(
     filter_apply: FilterApply,
     hooks: Option<&dyn ConfigApplyHooks>,
 ) -> Result<AppliedReport, ProblemDetails> {
+    apply_and_persist_config_locked_for_request(ctx, candidate, filter_apply, hooks, false).await
+}
+
+/// [`apply_and_persist_config_locked`] variant used by the admin config write,
+/// which knows whether the request carried an `Idempotency-Key`.
+///
+/// The flag only changes the `GenerationConflict` detail; persistence and
+/// apply semantics are identical.
+pub(crate) async fn apply_and_persist_config_locked_for_request(
+    ctx: &ServerContext,
+    candidate: &Config,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+    idempotency_keyed: bool,
+) -> Result<AppliedReport, ProblemDetails> {
+    // UI handlers acquire the lock themselves and call this variant directly.
+    // Enforce the slave shared boundary here as well so no local persist path
+    // can bypass it.
+    let previous = (**ctx.config.load()).clone();
+    ensure_slave_shared_config_unchanged(ctx, &previous, candidate)?;
     let document = toml::to_string_pretty(candidate)
         .map_err(|e| ProblemDetails::internal_error(format!("Serialization failed: {e}")))?;
-    apply_and_persist_document_locked(ctx, candidate, &document, filter_apply, hooks).await
+    apply_and_persist_document_locked_for_request(
+        ctx,
+        candidate,
+        &document,
+        filter_apply,
+        hooks,
+        idempotency_keyed,
+    )
+    .await
 }
 
 /// Applies `candidate` and atomically persists `document` only after the apply
@@ -526,6 +736,33 @@ pub async fn apply_and_persist_document_rejecting_restart(
     hooks: Option<&dyn ConfigApplyHooks>,
 ) -> Result<AppliedReport, ProblemDetails> {
     let _apply_guard = ctx.apply_lock.lock().await;
+    apply_and_persist_document_rejecting_restart_locked(
+        ctx,
+        candidate,
+        document,
+        filter_apply,
+        hooks,
+    )
+    .await
+}
+
+/// Lock-held variant of [`apply_and_persist_document_rejecting_restart`].
+///
+/// The caller **must** already hold [`ServerContext::apply_lock`]. The HA push
+/// path uses this after it has read the live node-local configuration and built
+/// the merged document while holding the same lock, so a concurrent node-local
+/// write cannot commit between the snapshot read and the persist.
+///
+/// Like the locked config variant, this must not be called through
+/// [`apply_and_persist_document_rejecting_restart`] while already holding the
+/// lock (it would deadlock).
+pub async fn apply_and_persist_document_rejecting_restart_locked(
+    ctx: &ServerContext,
+    candidate: &Config,
+    document: &str,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+) -> Result<AppliedReport, ProblemDetails> {
     let previous = (**ctx.config.load()).clone();
     // See `apply_and_persist_config`: feature-support validation must win over
     // the restart-only gate so HA pushes fail with the actionable reason.
@@ -563,7 +800,7 @@ async fn rollback_document_after_oversized_bundle(
     config_path: &std::path::Path,
     previous: &Config,
     previous_document: &PreviousDocumentRead,
-) {
+) -> bool {
     match previous_document {
         PreviousDocumentRead::Present(document) => {
             if let Err(e) = save_config_document_atomic(config_path, document, previous).await {
@@ -571,23 +808,27 @@ async fn rollback_document_after_oversized_bundle(
                     error = %e.detail,
                     "Failed to restore the previous configuration document after an oversized HA bundle"
                 );
+                return false;
             }
+            true
         }
-        PreviousDocumentRead::Missing => {
-            if let Err(e) = tokio::fs::remove_file(config_path).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
+        PreviousDocumentRead::Missing => match tokio::fs::remove_file(config_path).await {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
                 tracing::error!(
                     error = %e,
                     "Failed to remove the rejected configuration document after an oversized HA bundle"
                 );
+                false
             }
-        }
+        },
         PreviousDocumentRead::Unreadable(error) => {
             tracing::error!(
                 error = %error,
                 "Could not read the previous configuration document during an oversized-HA-bundle rollback; preserving the newly written document instead of deleting it. Fix or restore config.toml before restarting."
             );
+            false
         }
     }
 }
@@ -600,9 +841,37 @@ async fn apply_and_persist_document_locked(
     filter_apply: FilterApply,
     hooks: Option<&dyn ConfigApplyHooks>,
 ) -> Result<AppliedReport, ProblemDetails> {
+    apply_and_persist_document_locked_for_request(
+        ctx,
+        candidate,
+        document,
+        filter_apply,
+        hooks,
+        false,
+    )
+    .await
+}
+
+/// [`apply_and_persist_document_locked`] variant that carries the request's
+/// `Idempotency-Key` presence down to the `GenerationConflict` mapping.
+async fn apply_and_persist_document_locked_for_request(
+    ctx: &ServerContext,
+    candidate: &Config,
+    document: &str,
+    filter_apply: FilterApply,
+    hooks: Option<&dyn ConfigApplyHooks>,
+    idempotency_keyed: bool,
+) -> Result<AppliedReport, ProblemDetails> {
     let previous = (**ctx.config.load()).clone();
     let previous_document = read_previous_document(&ctx.config_path).await;
-    let mut report = apply_full_config_locked(ctx, candidate, filter_apply, hooks).await?;
+    let mut report = apply_full_config_locked_for_request(
+        ctx,
+        candidate,
+        filter_apply,
+        hooks,
+        idempotency_keyed,
+    )
+    .await?;
 
     if let Err(e) = save_config_document_atomic(&ctx.config_path, document, candidate).await {
         // Roll back with the same filter mode that was applied: a Deferred
@@ -612,10 +881,22 @@ async fn apply_and_persist_document_locked(
         if let Err(rollback_err) =
             apply_full_config_locked(ctx, &previous, filter_apply, hooks).await
         {
-            tracing::error!(
-                error = %rollback_err.detail,
-                "Failed to roll back in-memory configuration after persist failure"
+            // The candidate is live but the previous document is still on
+            // disk (the persist failed). Neither side can be trusted to
+            // describe the running state: publish a blocking readiness reason
+            // and a stable problem type instead of a generic persist error.
+            let detail = format!(
+                "the candidate configuration could not be persisted ({}) and the in-memory rollback to the previous configuration also failed ({}); the live runtime is the candidate while config.toml still holds the previous document. Re-read the configuration and restart the service once they agree",
+                e.detail, rollback_err.detail
             );
+            tracing::error!(
+                persist_error = %e.detail,
+                rollback_error = %rollback_err.detail,
+                "Configuration persist and rollback both failed; live and on-disk state diverged"
+            );
+            ctx.readiness
+                .set_listeners_unavailable("config_divergence", detail.clone());
+            return Err(ProblemDetails::config_diverged(detail));
         }
         return Err(e);
     }
@@ -632,17 +913,60 @@ async fn apply_and_persist_document_locked(
                 limit,
                 "HA bundle exceeds the replication limit; rolling back the local apply"
             );
-            rollback_document_after_oversized_bundle(
+            let document_restored = rollback_document_after_oversized_bundle(
                 &ctx.config_path,
                 &previous,
                 &previous_document,
             )
             .await;
-            if let Err(e) = apply_full_config_locked(ctx, &previous, filter_apply, hooks).await {
-                tracing::error!(
-                    error = %e.detail,
-                    "Failed to roll back in-memory configuration after an oversized HA bundle"
-                );
+            match (
+                apply_full_config_locked(ctx, &previous, filter_apply, hooks).await,
+                document_restored,
+            ) {
+                (Err(e), restored) => {
+                    // The live runtime may still be the unreplicable candidate.
+                    // Reporting a plain 400 would claim the previous
+                    // configuration is active while the two sides disagree;
+                    // surface the stable divergence problem and make readiness
+                    // not-ready instead. Name the on-disk outcome truthfully:
+                    // the document rollback has its own logged failure path.
+                    let document_state = if restored {
+                        "the previous config.toml was restored"
+                    } else {
+                        "restoring the previous config.toml also failed, so the rejected document may remain on disk"
+                    };
+                    let detail = format!(
+                        "the oversized HA bundle was rejected and {document_state}, but the in-memory rollback to the previous configuration failed ({}). The live runtime may still be the rejected candidate while the file and runtime disagree. Re-read the configuration and restart the service once they agree",
+                        e.detail
+                    );
+                    tracing::error!(
+                        persist_error = %e.detail,
+                        bytes,
+                        limit,
+                        "Failed to roll back in-memory configuration after an oversized HA bundle; live and on-disk state may diverge"
+                    );
+                    ctx.readiness
+                        .set_listeners_unavailable("config_divergence", detail.clone());
+                    return Err(ProblemDetails::config_diverged(detail));
+                }
+                (Ok(_), false) => {
+                    // The live rollback succeeded, but the document rollback
+                    // failed, so the file may still describe the rejected
+                    // candidate. Returning 400 with "previous active" would
+                    // hide that mismatch.
+                    let detail = format!(
+                        "the oversized HA bundle was rejected and the live runtime was rolled back to the previous configuration, but restoring the previous config.toml failed, so the file may still hold the rejected {bytes}-byte document. Fix config.toml or restart the service once it matches the live configuration"
+                    );
+                    tracing::error!(
+                        bytes,
+                        limit,
+                        "Oversized HA bundle was rolled back live, but the previous configuration document could not be restored"
+                    );
+                    ctx.readiness
+                        .set_listeners_unavailable("config_divergence", detail.clone());
+                    return Err(ProblemDetails::config_diverged(detail));
+                }
+                (Ok(_), true) => {}
             }
             if let Err(e) = ctx.publish_bundle().await {
                 tracing::warn!(
@@ -655,7 +979,7 @@ async fn apply_and_persist_document_locked(
             )));
         }
         Ok(outcome) => {
-            if ctx.master_coordinator.is_some() {
+            if ctx.active_master_coordinator().is_some() {
                 report.ha_publish = Some(HaPublishReport::from_outcome(outcome));
             }
         }
@@ -692,9 +1016,17 @@ pub enum ConfigFileApplyOutcome {
 /// re-reads the file. The document is suppressed only when it parses to the
 /// *current* runtime configuration (typically the HA applier's own write, a
 /// duplicate event, or an identical external save). An identical external save
-/// therefore does not force a full re-apply; use `POST /api/v1/config/reload`
+/// therefore does not force a full re-apply; use `POST /api/v2/config/reload`
 /// when an explicit reload is required. A file that differs from the runtime —
-/// including an external revert to an older document — is always applied.
+/// including an external revert to an older document — is always applied, but
+/// only after the same gates as the admin write paths pass:
+///
+/// 1. no restart-only field changed,
+/// 2. the ADR-0010 HA write gate is open,
+/// 3. a replica slave is not changing master-managed (shared) configuration.
+///
+/// A rejected document is not applied and the operator's file is left as
+/// written; the server never rewrites an external edit.
 ///
 /// If the on-disk document is rejected (parse or validation failure), the
 /// running configuration is left untouched by design. In that case the file
@@ -740,11 +1072,32 @@ pub async fn apply_config_document_event(
         return ConfigFileApplyOutcome::SelfWriteIgnored;
     }
 
+    // The watcher is a write path: a document the admin API would reject must
+    // not be applied just because it arrived through an external file edit.
+    // The self-write check above intentionally runs first so an HA push's own
+    // applied document is still ignored while a gate is closed.
+    let previous = (**ctx.config.load()).clone();
+    // D11: restart-only settings cannot take effect without a process restart.
+    // Reject the document instead of applying a partial configuration and
+    // reporting a success the operator cannot use.
+    if let Err(problem) = ensure_no_restart_required(&previous, &new_cfg) {
+        return ConfigFileApplyOutcome::Rejected(problem);
+    }
+    // ADR-0010: a blocked/fenced promotion gate makes every mutating write
+    // read-only. The file watcher must not bypass it.
+    if let Some((reason, fenced)) = ctx.ha_write_gate.blocked() {
+        return ConfigFileApplyOutcome::Rejected(ha_write_gate_problem(&reason, fenced));
+    }
+    // A replica slave's shared configuration is master-owned; an external
+    // edit must not silently install drift behind the master's back.
+    if let Err(problem) = ensure_slave_shared_config_unchanged(ctx, &previous, &new_cfg) {
+        return ConfigFileApplyOutcome::Rejected(problem);
+    }
+
     // Capture the live configuration before applying so an unreplicable
     // (oversized) document can be rolled back. The file itself is the
     // operator's external edit and is left in place; only the running
     // configuration must not adopt it.
-    let previous = (**ctx.config.load()).clone();
     match apply_full_config_locked(ctx, &new_cfg, filter_apply, hooks).await {
         Ok(report) => {
             // A slave's shared configuration is master-owned. If an external
@@ -762,10 +1115,26 @@ pub async fn apply_config_document_event(
                     if let Err(e) =
                         apply_full_config_locked(ctx, &previous, filter_apply, hooks).await
                     {
+                        // The file is the operator's external edit and is
+                        // deliberately never rewritten here. If the live
+                        // rollback also fails, the runtime and the file (and
+                        // the HA expectations for them) disagree; do not claim
+                        // the previous configuration remains active.
+                        let detail = format!(
+                            "the configuration produces a {bytes}-byte HA bundle, above the {limit}-byte replication limit, and the in-memory rollback to the previous configuration failed ({}). The live runtime may still be the rejected candidate; the external file was not rewritten. Re-read the configuration and restart the service once they agree",
+                            e.detail
+                        );
                         tracing::error!(
                             error = %e.detail,
-                            "Failed to roll back an oversized file-watcher apply"
+                            bytes,
+                            limit,
+                            "Failed to roll back an oversized file-watcher apply; live and file state may diverge"
                         );
+                        ctx.readiness
+                            .set_listeners_unavailable("config_divergence", detail.clone());
+                        return ConfigFileApplyOutcome::Rejected(ProblemDetails::config_diverged(
+                            detail,
+                        ));
                     }
                     if let Err(e) = ctx.publish_bundle().await {
                         tracing::warn!(
@@ -889,6 +1258,18 @@ async fn stage_config(
 
 /// Maps an apply error to the REST problem document.
 pub(crate) fn problem_from_apply(error: ApplyError) -> ProblemDetails {
+    problem_from_apply_for_request(error, false)
+}
+
+/// Maps an apply error, conditioning the `GenerationConflict` guidance on
+/// whether the originating request carried an `Idempotency-Key`.
+///
+/// Unkeyed clients have no key to discard, so they must not be told that
+/// "their" key is terminal; only keyed requests get the terminal-key guidance.
+pub(crate) fn problem_from_apply_for_request(
+    error: ApplyError,
+    idempotency_keyed: bool,
+) -> ProblemDetails {
     match error {
         ApplyError::Validation(e) => {
             ProblemDetails::bad_request(format!("Configuration error: {e}"))
@@ -905,9 +1286,16 @@ pub(crate) fn problem_from_apply(error: ApplyError) -> ProblemDetails {
         ApplyError::Internal(reason) => {
             ProblemDetails::internal_error(format!("Configuration apply failed: {reason}"))
         }
-        ApplyError::GenerationConflict { expected, actual } => ProblemDetails::conflict(format!(
-            "configuration generation changed while the write was staged (expected {expected}, current {actual}); retry the write"
-        )),
+        ApplyError::GenerationConflict { expected, actual } => {
+            let guidance = if idempotency_keyed {
+                "this Idempotency-Key is terminal for the idempotency store. Retry the write with a new Idempotency-Key; a retry with the same key replays this 409 instead of applying again"
+            } else {
+                "retry the write"
+            };
+            ProblemDetails::conflict(format!(
+                "configuration generation changed while the write was staged (expected {expected}, current {actual}); {guidance}"
+            ))
+        }
     }
 }
 
@@ -1025,8 +1413,15 @@ pub fn restart_required_fields(old: &Config, new: &Config) -> Vec<String> {
     // default (`[auth]` with the default values) is equivalent to omitting the
     // section, and HA sanitization strips inert legacy keys such as
     // `admin_password_hash`/`tokens` from the replicated table.
+    // `auth.api_rate_limit_per_minute` is the exception: it is hot-applied
+    // through the live limiter, so it is excluded from the restart comparison.
+    let auth_without_live_limit = |config: &Config| {
+        let mut auth = config.get_auth_config();
+        auth.api_rate_limit_per_minute = sito_core::config::DEFAULT_API_RATE_LIMIT_PER_MINUTE;
+        auth
+    };
     mark(
-        old.get_auth_config() != new.get_auth_config(),
+        auth_without_live_limit(old) != auth_without_live_limit(new),
         "auth",
         &mut fields,
     );
@@ -1071,7 +1466,7 @@ pub fn restart_required_fields(old: &Config, new: &Config) -> Vec<String> {
 /// The complete restart-only matrix (D11), in the order reported by
 /// [`restart_required_fields`].
 ///
-/// `GET /api/v1/config/restart-required` publishes this list so the UI can
+/// `GET /api/v2/config/restart-required` publishes this list so the UI can
 /// show which edits require a process restart. Keep it in sync with the
 /// comparisons above; the parity test asserts every name is reachable.
 #[must_use]
@@ -1129,6 +1524,80 @@ mod tests {
         assert_eq!(no_delivery.status, "connected_no_delivery");
         assert_eq!(no_delivery.slaves_connected, Some(2));
         assert_eq!(no_delivery.slaves_queued, Some(0));
+    }
+
+    /// S7 wording: only a request that carried an `Idempotency-Key` may be
+    /// told that its key is terminal. Unkeyed callers keep the plain retry
+    /// guidance.
+    #[test]
+    fn test_generation_conflict_guidance_depends_on_idempotency_key() {
+        let conflict = || ApplyError::GenerationConflict {
+            expected: runtime_generation(1),
+            actual: runtime_generation(2),
+        };
+
+        let keyed = problem_from_apply_for_request(conflict(), true);
+        assert_eq!(keyed.status, 409);
+        assert!(keyed.detail.contains("new Idempotency-Key"));
+        assert!(keyed.detail.contains("same key replays this 409"));
+
+        let unkeyed = problem_from_apply_for_request(conflict(), false);
+        assert_eq!(unkeyed.status, 409);
+        assert!(unkeyed.detail.contains("retry the write"));
+        assert!(
+            !unkeyed.detail.contains("Idempotency-Key"),
+            "an unkeyed client has no key to discard: {}",
+            unkeyed.detail
+        );
+    }
+
+    fn runtime_generation(value: u64) -> sito_runtime::RuntimeGeneration {
+        sito_runtime::RuntimeGeneration::new(value)
+    }
+
+    /// Fails the second hook commit (the rollback) while allowing the first
+    /// candidate apply to succeed. Used to pin the divergence behavior when a
+    /// persisted/oversized write cannot be rolled back in memory.
+    struct FailRollbackCommitHooks {
+        commits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FailRollbackCommitHooks {
+        fn new() -> Self {
+            Self {
+                commits: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ConfigApplyHooks for FailRollbackCommitHooks {
+        fn prepare<'a>(
+            &'a self,
+            cfg: &'a Config,
+            _clients: &'a sito_clients::ClientsConfig,
+        ) -> PrepareFuture<'a> {
+            Box::pin(async move {
+                Ok(PreparedHooks {
+                    dnssec_policy: sito_runtime::DnssecPolicy::from_config(&cfg.dns.dnssec),
+                    commit: Box::new(()),
+                })
+            })
+        }
+
+        fn commit(&self, _prepared: PreparedHooks) -> ApplyFuture<'_> {
+            let call = self
+                .commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 0 {
+                    Ok(())
+                } else {
+                    Err(ApplyError::Internal(
+                        "injected rollback commit failure".to_string(),
+                    ))
+                }
+            })
+        }
     }
 
     #[test]
@@ -1390,6 +1859,237 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// A TTL-only HA slave push (which uses the same apply function as the API
+    /// and the file watcher) keeps warm entries and does not advance the
+    /// generation. Filter/DNSSEC invalidation is covered separately.
+    #[tokio::test]
+    async fn test_ha_ttl_only_push_keeps_warm_cache_entries() {
+        use sito_proto::{
+            DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType,
+        };
+
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_ha_warm_ttl");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let name = sito_proto::Name::from_ascii("ha-warm-ttl.example.").unwrap();
+        let mut query = Message::new(7, MessageType::Query, OpCode::Query);
+        query
+            .queries
+            .push(Query::query(name.clone(), RecordType::A));
+        let mut response = Message::response(7, OpCode::Query);
+        response.queries = query.queries.clone();
+        response.answers.push(Record::from_rdata(
+            name.clone(),
+            300,
+            RData::A(sito_proto::rdata::A("192.0.2.210".parse().unwrap())),
+        ));
+        ctx.cache.insert(&query, &response).await;
+        let before = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("cache seed must be warm");
+        assert_eq!(before.answers[0].ttl, 300);
+
+        let generation = ctx.runtime.generation();
+        let filter_epoch = ctx.cache.filter_epoch();
+        let applies = ctx.runtime.apply_count();
+
+        let mut candidate = (**ctx.config.load()).clone();
+        candidate.dns.cache.min_ttl = 0;
+        candidate.dns.cache.max_ttl = 5;
+        let document = toml::to_string_pretty(&candidate).unwrap();
+        apply_and_persist_document_rejecting_restart(
+            &ctx,
+            &candidate,
+            &document,
+            FilterApply::Deferred,
+            None,
+        )
+        .await
+        .expect("HA TTL-only push");
+
+        assert_eq!(ctx.runtime.apply_count(), applies + 1);
+        assert_eq!(
+            ctx.runtime.generation(),
+            generation,
+            "a TTL-only HA push must not advance the generation"
+        );
+        assert_eq!(ctx.cache.policy_epoch(), generation);
+        assert_eq!(
+            ctx.cache.filter_epoch(),
+            filter_epoch,
+            "a TTL-only HA push must not touch the filter epoch"
+        );
+
+        let after = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("a TTL-only HA push must keep warm entries servable");
+        assert!(
+            after.answers[0].ttl <= 5,
+            "the warm entry must be re-clamped to the pushed max_ttl (got {})",
+            after.answers[0].ttl
+        );
+
+        let persisted =
+            Config::from_toml_str(&tokio::fs::read_to_string(&ctx.config_path).await.unwrap())
+                .expect("persisted config must parse");
+        assert_eq!(persisted.dns.cache.max_ttl, 5);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Production HA uses `FilterApply::Sync` and a non-empty client group.
+    /// A TTL-only push must keep warm entries when the recompiled filter/group
+    /// content is identical, and a group rule change must still invalidate.
+    #[tokio::test]
+    async fn test_ha_sync_ttl_only_push_with_groups_warm_then_invalidates() {
+        use sito_proto::{
+            DNSClass, Message, MessageType, OpCode, Query, RData, Record, RecordType,
+        };
+
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_ha_sync_warm_groups");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut clients = sito_clients::ClientsConfig::default();
+        clients.groups.insert(
+            "kids".to_string(),
+            sito_clients::ClientGroupConfig {
+                custom_rules: vec!["||blocked-by-group.example^".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let mut seed = (**ctx.config.load()).clone();
+        seed.filtering.enabled = true;
+        seed.filtering.custom_rules = vec!["||global-sync.example^".to_string()];
+        seed.clients = Some(toml::Value::try_from(&clients).unwrap());
+        apply_and_persist_config(&ctx, &seed, FilterApply::Sync, None)
+            .await
+            .expect("initial Sync apply");
+
+        let initial = ctx.runtime.snapshot();
+        assert!(
+            !initial
+                .filter
+                .as_ref()
+                .expect("global filter")
+                .rules
+                .is_empty(),
+            "the fixture must compile non-empty global rules"
+        );
+        assert!(
+            !initial
+                .group_filters
+                .get("kids")
+                .expect("kids group")
+                .rules
+                .is_empty(),
+            "the fixture must compile non-empty group rules"
+        );
+
+        let name = sito_proto::Name::from_ascii("sync-ha-warm.example.").unwrap();
+        let mut query = Message::new(8, MessageType::Query, OpCode::Query);
+        query
+            .queries
+            .push(Query::query(name.clone(), RecordType::A));
+        let mut response = Message::response(8, OpCode::Query);
+        response.queries = query.queries.clone();
+        response.answers.push(Record::from_rdata(
+            name.clone(),
+            300,
+            RData::A(sito_proto::rdata::A("192.0.2.211".parse().unwrap())),
+        ));
+        ctx.cache.insert(&query, &response).await;
+
+        let generation = ctx.runtime.generation();
+        let filter_epoch = ctx.cache.filter_epoch();
+
+        // TTL-only push: `Sync` recompiles the same global and group rules into
+        // new Arcs; content equality must keep the entry warm.
+        let mut ttl_only = seed.clone();
+        ttl_only.dns.cache.min_ttl = 0;
+        ttl_only.dns.cache.max_ttl = 5;
+        let document = toml::to_string_pretty(&ttl_only).unwrap();
+        apply_and_persist_document_rejecting_restart(
+            &ctx,
+            &ttl_only,
+            &document,
+            FilterApply::Sync,
+            None,
+        )
+        .await
+        .expect("HA Sync TTL-only push");
+
+        assert_eq!(
+            ctx.runtime.generation(),
+            generation,
+            "identical recompiled filter content must keep a TTL-only apply warm"
+        );
+        assert_eq!(
+            ctx.cache.filter_epoch(),
+            filter_epoch,
+            "identical recompiled filter content must not advance the filter epoch"
+        );
+        let warm = ctx
+            .cache
+            .get(&name, RecordType::A, DNSClass::IN)
+            .await
+            .expect("warm entry must survive a Sync TTL-only push");
+        assert!(
+            warm.answers[0].ttl <= 5,
+            "the warm entry must be re-clamped to the pushed max_ttl (got {})",
+            warm.answers[0].ttl
+        );
+
+        // A group rule change must invalidate: the compiled group snapshots
+        // differ even though the cache policy is otherwise unchanged.
+        let mut group_changed = ttl_only.clone();
+        let mut changed_clients: sito_clients::ClientsConfig = group_changed
+            .clients
+            .clone()
+            .expect("clients")
+            .try_into()
+            .expect("clients config");
+        changed_clients
+            .groups
+            .get_mut("kids")
+            .expect("kids group")
+            .custom_rules
+            .push("||blocked-second.example^".to_string());
+        group_changed.clients = Some(toml::Value::try_from(&changed_clients).unwrap());
+        let document = toml::to_string_pretty(&group_changed).unwrap();
+        apply_and_persist_document_rejecting_restart(
+            &ctx,
+            &group_changed,
+            &document,
+            FilterApply::Sync,
+            None,
+        )
+        .await
+        .expect("HA Sync group-change push");
+
+        assert!(
+            ctx.runtime.generation() > generation,
+            "a group rule change must advance the generation"
+        );
+        assert!(
+            ctx.cache.filter_epoch() > filter_epoch,
+            "a group rule change must advance the filter epoch"
+        );
+        assert!(
+            ctx.cache
+                .get(&name, RecordType::A, DNSClass::IN)
+                .await
+                .is_none(),
+            "a group rule change must invalidate entries from the old generation"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// B regression: two rapid pushes end at the newer document (a stale event
     /// for A re-reads B), but an external revert to the older A document within
     /// the old 120 s window must be applied, leaving runtime and file at A.
@@ -1487,6 +2187,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// S2: the file watcher must enforce the same restart-only, HA write-gate
+    /// and replica shared-config boundaries as the admin write paths. None of
+    /// the rejected documents may be applied; the operator's file is left as
+    /// written (an external edit is not the server's to rewrite).
+    #[tokio::test]
+    async fn test_config_document_event_rejects_restart_only_and_fenced_changes() {
+        // 1. Restart-only change: rejected before any apply, file preserved.
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_watcher_restart_only");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let original = (**ctx.config.load()).clone();
+        let mut restart_only = original.clone();
+        restart_only.web = Some(toml::from_str("port = 19090").unwrap());
+        let restart_document = toml::to_string_pretty(&restart_only).unwrap();
+        tokio::fs::write(&ctx.config_path, &restart_document)
+            .await
+            .unwrap();
+
+        match apply_config_document_event(&ctx, &restart_document, FilterApply::Sync, None).await {
+            ConfigFileApplyOutcome::Rejected(problem) => {
+                assert_eq!(problem.status, 409, "restart-only edit: {problem:?}");
+                assert!(
+                    problem
+                        .restart_required
+                        .as_deref()
+                        .is_some_and(|fields| fields.contains(&"web".to_string())),
+                    "the rejection must name the restart-only field: {problem:?}"
+                );
+            }
+            other => panic!("a restart-only watcher edit must be rejected, got {other:?}"),
+        }
+        assert_eq!(
+            **ctx.config.load(),
+            original,
+            "a rejected restart-only edit must not change the runtime"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            restart_document,
+            "the watcher must leave the operator's file as written"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // 2. A blocked/fenced HA write gate rejects a hot change before apply.
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_watcher_fenced");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let original = (**ctx.config.load()).clone();
+        let mut hot_change = original.clone();
+        hot_change.upstream.servers = vec!["9.9.9.9".to_string()];
+        let hot_document = toml::to_string_pretty(&hot_change).unwrap();
+        tokio::fs::write(&ctx.config_path, &hot_document)
+            .await
+            .unwrap();
+        ctx.ha_write_gate.fence("ha_promotion_fenced");
+
+        match apply_config_document_event(&ctx, &hot_document, FilterApply::Sync, None).await {
+            ConfigFileApplyOutcome::Rejected(problem) => {
+                assert_eq!(problem.status, 409, "fenced edit: {problem:?}");
+                assert_eq!(
+                    problem.error_type, "urn:sito:ha:promotion_fenced",
+                    "the watcher must surface the same stable fence type as the API"
+                );
+            }
+            other => panic!("a fenced watcher edit must be rejected, got {other:?}"),
+        }
+        assert_eq!(
+            **ctx.config.load(),
+            original,
+            "a rejected fenced edit must not change the runtime"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            hot_document,
+            "the watcher must leave the operator's file as written"
+        );
+
+        // 3. A replica slave may not change master-managed configuration
+        // through the watcher either, and no watermark may be written.
+        #[cfg(feature = "ha")]
+        {
+            let temp_dir = crate::test_support::temp_dir("sito_cfg_watcher_slave_shared");
+            let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+            let slave_document = "config_version = 2\n[server]\nrole = \"slave\"\ninstance_name = \"slave-a\"\n[upstream]\nservers = [\"9.9.9.9\"]\n";
+            tokio::fs::write(&ctx.config_path, slave_document)
+                .await
+                .unwrap();
+            ctx.set_config(Config::from_toml_str(slave_document).unwrap());
+            let original = (**ctx.config.load()).clone();
+            let watermark_path = temp_dir.join("ha_watermark.toml");
+            ctx.slave_tracker = Some(
+                sito_ha::SlaveStatusTracker::new("slave-a".to_string(), 0, None)
+                    .with_watermark_path(watermark_path.clone())
+                    .expect("watermark path"),
+            );
+
+            let mut shared_change = original.clone();
+            shared_change.upstream.servers = vec!["1.1.1.1".to_string()];
+            let shared_document = toml::to_string_pretty(&shared_change).unwrap();
+            tokio::fs::write(&ctx.config_path, &shared_document)
+                .await
+                .unwrap();
+
+            match apply_config_document_event(&ctx, &shared_document, FilterApply::Sync, None).await
+            {
+                ConfigFileApplyOutcome::Rejected(problem) => {
+                    assert_eq!(problem.status, 409, "slave shared edit: {problem:?}");
+                    assert_eq!(
+                        problem.error_type, "urn:sito:ha:shared_config_read_only",
+                        "the watcher must enforce the replica shared boundary"
+                    );
+                    assert_eq!(
+                        problem.shared_config_fields.as_deref().map(Vec::as_slice),
+                        Some(["upstream.servers".to_string()].as_slice())
+                    );
+                }
+                other => {
+                    panic!("a shared-field watcher edit on a slave must be rejected, got {other:?}")
+                }
+            }
+            assert_eq!(
+                **ctx.config.load(),
+                original,
+                "a rejected shared-field edit must not change the runtime"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+                shared_document,
+                "the watcher must leave the operator's file as written"
+            );
+            assert!(
+                !watermark_path.exists(),
+                "a rejected shared-field edit must not write the HA watermark"
+            );
+            assert_eq!(
+                ctx.slave_tracker.as_ref().expect("tracker").get_version(),
+                0,
+                "a rejected shared-field edit must not advance the applied HA version"
+            );
+
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// WP-2.7: a successful apply prunes metrics for upstream names that were
     /// removed, while keeping series for names that still exist.
     #[tokio::test]
@@ -1527,6 +2372,367 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// Builds a client entry for the pruning tests. `upstreams` is `None` when
+    /// the entry inherits the global list.
+    fn prune_test_client(
+        name: &str,
+        ids: &[&str],
+        use_global_upstreams: bool,
+        upstreams: &[&str],
+    ) -> sito_clients::ClientEntryConfig {
+        sito_clients::ClientEntryConfig {
+            name: name.to_string(),
+            ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            group: "default".to_string(),
+            ignore_query_log: false,
+            ignore_stats: false,
+            use_global_upstreams,
+            upstreams: (!upstreams.is_empty()).then(|| {
+                upstreams
+                    .iter()
+                    .map(|upstream| (*upstream).to_string())
+                    .collect()
+            }),
+            upstream_weights: Default::default(),
+            trusted: false,
+        }
+    }
+
+    fn set_prune_test_clients(config: &mut Config, entries: Vec<sito_clients::ClientEntryConfig>) {
+        let clients = sito_clients::ClientsConfig {
+            entries,
+            ..Default::default()
+        };
+        config.clients = Some(toml::Value::try_from(&clients).expect("[clients] serializes"));
+    }
+
+    fn seed_prune_test_metrics(ctx: &ServerContext, names: &[&str]) {
+        for name in names {
+            ctx.metrics.observe_upstream_rtt(name, 0.010);
+            ctx.metrics.inc_upstream_errors(name, "timeout");
+            ctx.metrics.set_upstream_health(name, 0.0);
+        }
+    }
+
+    /// G1: an upstream that only existed in a per-client scope must be pruned
+    /// when that client drops it, while a sibling scope entry survives.
+    #[tokio::test]
+    async fn test_config_apply_prunes_removed_client_only_upstream() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_prune_client_only");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut previous = (**ctx.config.load()).clone();
+        previous.upstream.servers = vec!["9.9.9.9".to_string()];
+        set_prune_test_clients(
+            &mut previous,
+            vec![prune_test_client(
+                "laptop",
+                &["10.70.0.10"],
+                false,
+                &["10.60.0.53", "10.60.0.54"],
+            )],
+        );
+        ctx.config.store(std::sync::Arc::new(previous.clone()));
+        seed_prune_test_metrics(&ctx, &["9.9.9.9", "10.60.0.53", "10.60.0.54"]);
+
+        let mut candidate = previous;
+        set_prune_test_clients(
+            &mut candidate,
+            vec![prune_test_client(
+                "laptop",
+                &["10.70.0.10"],
+                false,
+                &["10.60.0.53"],
+            )],
+        );
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("the client-only upstream removal must apply");
+
+        let rendered = ctx.metrics.render_prometheus();
+        assert!(
+            !rendered.contains(r#"upstream="10.60.0.54""#),
+            "the removed per-client-only upstream must be pruned: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#"sito_upstream_health{upstream="10.60.0.53"}"#),
+            "the retained per-client upstream must keep its series: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#"sito_upstream_health{upstream="9.9.9.9"}"#),
+            "the global upstream must keep its series: {rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// G1: switching a client back to the global upstream list retires its
+    /// former per-client scope, so those labels are pruned.
+    #[tokio::test]
+    async fn test_config_apply_prunes_upstream_after_use_global_conversion() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_prune_use_global");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut previous = (**ctx.config.load()).clone();
+        previous.upstream.servers = vec!["9.9.9.9".to_string()];
+        set_prune_test_clients(
+            &mut previous,
+            vec![prune_test_client(
+                "phone",
+                &["10.70.0.11"],
+                false,
+                &["10.60.0.60"],
+            )],
+        );
+        ctx.config.store(std::sync::Arc::new(previous.clone()));
+        seed_prune_test_metrics(&ctx, &["9.9.9.9", "10.60.0.60"]);
+
+        let mut candidate = previous;
+        set_prune_test_clients(
+            &mut candidate,
+            vec![prune_test_client("phone", &["10.70.0.11"], true, &[])],
+        );
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("the use_global_upstreams conversion must apply");
+
+        let rendered = ctx.metrics.render_prometheus();
+        assert!(
+            !rendered.contains(r#"upstream="10.60.0.60""#),
+            "the retired per-client scope must be pruned: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#"sito_upstream_health{upstream="9.9.9.9"}"#),
+            "the global upstream must keep its series: {rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// G1: a name shared by the global list and two client scopes stays live
+    /// while any scope still references it, and is pruned once the last one
+    /// drops it (no sequential per-scope pruning).
+    #[tokio::test]
+    async fn test_config_apply_keeps_upstream_shared_across_scopes() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_prune_shared_scope");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let shared = "9.9.9.9";
+
+        let mut previous = (**ctx.config.load()).clone();
+        previous.upstream.servers = vec![shared.to_string(), "1.1.1.1".to_string()];
+        set_prune_test_clients(
+            &mut previous,
+            vec![
+                prune_test_client("one", &["10.70.0.21"], false, &[shared]),
+                prune_test_client("two", &["10.70.0.22"], false, &[shared]),
+            ],
+        );
+        ctx.config.store(std::sync::Arc::new(previous.clone()));
+        seed_prune_test_metrics(&ctx, &[shared, "1.1.1.1"]);
+
+        // Drop the name from the global list only.
+        let mut candidate = previous.clone();
+        candidate.upstream.servers = vec!["1.1.1.1".to_string()];
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("removing the global-only reference must apply");
+        assert!(
+            ctx.metrics
+                .render_prometheus()
+                .contains(r#"sito_upstream_health{upstream="9.9.9.9"}"#),
+            "a name still live through two client scopes must not be pruned"
+        );
+
+        // Drop it from client "one"; client "two" still uses it.
+        set_prune_test_clients(
+            &mut candidate,
+            vec![
+                prune_test_client("one", &["10.70.0.21"], true, &[]),
+                prune_test_client("two", &["10.70.0.22"], false, &[shared]),
+            ],
+        );
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("removing one of two client references must apply");
+        assert!(
+            ctx.metrics
+                .render_prometheus()
+                .contains(r#"sito_upstream_health{upstream="9.9.9.9"}"#),
+            "a name still live through the last client scope must not be pruned"
+        );
+
+        // Drop the last reference.
+        set_prune_test_clients(
+            &mut candidate,
+            vec![
+                prune_test_client("one", &["10.70.0.21"], true, &[]),
+                prune_test_client("two", &["10.70.0.22"], true, &[]),
+            ],
+        );
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("removing the last reference must apply");
+        assert!(
+            !ctx.metrics
+                .render_prometheus()
+                .contains(r#"upstream="9.9.9.9""#),
+            "the name must be pruned once no scope references it"
+        );
+        assert!(
+            ctx.metrics
+                .render_prometheus()
+                .contains(r#"sito_upstream_health{upstream="1.1.1.1"}"#),
+            "the retained global upstream must keep its series"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// G1 regression: per-domain-only removals still prune (the original
+    /// `[upstream]`/`per_domain` behavior).
+    #[tokio::test]
+    async fn test_config_apply_prunes_removed_per_domain_upstream() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_prune_per_domain");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut previous = (**ctx.config.load()).clone();
+        previous.upstream.servers = vec!["9.9.9.9".to_string()];
+        previous.upstream.per_domain = vec![sito_core::config::PerDomainUpstream {
+            domains: vec!["internal.example".to_string()],
+            servers: vec!["10.60.0.70".to_string()],
+            weights: Vec::new(),
+        }];
+        ctx.config.store(std::sync::Arc::new(previous.clone()));
+        seed_prune_test_metrics(&ctx, &["9.9.9.9", "10.60.0.70"]);
+
+        let mut candidate = previous;
+        candidate.upstream.per_domain.clear();
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("the per-domain removal must apply");
+
+        let rendered = ctx.metrics.render_prometheus();
+        assert!(
+            !rendered.contains(r#"upstream="10.60.0.70""#),
+            "a removed per-domain-only upstream must still be pruned: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#"sito_upstream_health{upstream="9.9.9.9"}"#),
+            "the global upstream must keep its series: {rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// G1: a configuration without a `[clients]` section is handled as "no
+    /// client scopes" instead of panicking or skipping global pruning.
+    #[tokio::test]
+    async fn test_config_apply_without_clients_section_does_not_panic() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_prune_no_clients");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut previous = (**ctx.config.load()).clone();
+        previous.upstream.servers = vec!["1.1.1.1".to_string()];
+        assert!(previous.clients.is_none(), "the test needs no [clients]");
+        ctx.config.store(std::sync::Arc::new(previous.clone()));
+        seed_prune_test_metrics(&ctx, &["1.1.1.1"]);
+
+        let mut candidate = previous;
+        candidate.upstream.servers = vec!["9.9.9.9".to_string()];
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("a config without [clients] must still apply");
+        assert!(
+            !ctx.metrics
+                .render_prometheus()
+                .contains(r#"upstream="1.1.1.1""#),
+            "global pruning must still work without a [clients] section"
+        );
+
+        let names = active_upstream_names(&candidate).expect("no [clients] means no parse failure");
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            vec!["9.9.9.9".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// G1: the `sito_dnssec_bogus_total` series for a removed per-client-only
+    /// name is pruned together with the health/RTT/error series.
+    #[tokio::test]
+    async fn test_config_apply_prunes_dnssec_bogus_for_removed_client_upstream() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_prune_client_bogus");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut previous = (**ctx.config.load()).clone();
+        previous.upstream.servers = vec!["9.9.9.9".to_string()];
+        set_prune_test_clients(
+            &mut previous,
+            vec![prune_test_client(
+                "lab",
+                &["10.70.0.31"],
+                false,
+                &["10.60.0.80"],
+            )],
+        );
+        ctx.config.store(std::sync::Arc::new(previous.clone()));
+        seed_prune_test_metrics(&ctx, &["10.60.0.80"]);
+        ctx.metrics.inc_dnssec_bogus("10.60.0.80");
+
+        let mut candidate = previous;
+        set_prune_test_clients(
+            &mut candidate,
+            vec![prune_test_client("lab", &["10.70.0.31"], true, &[])],
+        );
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("the client-only upstream removal must apply");
+
+        let rendered = ctx.metrics.render_prometheus();
+        assert!(
+            !rendered.contains(r#"sito_dnssec_bogus_total{upstream="10.60.0.80"}"#),
+            "the removed per-client name must lose its dnssec_bogus series: {rendered}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// G1: a malformed `[clients]` section can hide a live label, so pruning is
+    /// skipped (logged) instead of dropping series that may still be produced.
+    #[tokio::test]
+    async fn test_config_apply_skips_pruning_when_clients_malformed() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_prune_malformed_clients");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+
+        let mut previous = (**ctx.config.load()).clone();
+        previous.upstream.servers = vec!["1.1.1.1".to_string()];
+        // Not a table: the typed conversion fails, but the config is already
+        // live (for example restored from an older in-memory snapshot).
+        previous.clients = Some(toml::Value::String("not-a-table".to_string()));
+        ctx.config.store(std::sync::Arc::new(previous.clone()));
+        seed_prune_test_metrics(&ctx, &["1.1.1.1"]);
+        assert!(
+            active_upstream_names(&previous).is_none(),
+            "a malformed [clients] section must not yield a name set"
+        );
+
+        let mut candidate = (**ctx.config.load()).clone();
+        candidate.clients = None;
+        candidate.upstream.servers = vec!["9.9.9.9".to_string()];
+        apply_full_config(&ctx, &candidate, FilterApply::Sync, None)
+            .await
+            .expect("the apply must not fail because the previous [clients] is malformed");
+        assert!(
+            ctx.metrics
+                .render_prometheus()
+                .contains(r#"sito_upstream_health{upstream="1.1.1.1"}"#),
+            "pruning must be skipped when the previous [clients] section is malformed"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// D-01: the HA path persists the exact document it built (preserving
     /// `[ha]`, identity and credentials) while applying the same config.
     #[tokio::test]
@@ -1556,6 +2762,182 @@ mod tests {
         assert_eq!(
             ctx.runtime.snapshot().config.upstream.servers,
             vec!["9.9.9.9".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// S6: when the persist fails and the in-memory rollback also fails, the
+    /// node must not report a generic persist error or stay ready: the live
+    /// configuration and `config.toml` may now disagree.
+    #[tokio::test]
+    async fn test_persist_rollback_failure_marks_readiness_not_ready() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_persist_rollback_diverged");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.config_path = std::path::PathBuf::from("/proc/forbidden_diverged_test/config.toml");
+
+        let original = (**ctx.config.load()).clone();
+        let mut candidate = original.clone();
+        candidate.upstream.servers = vec!["9.9.9.9".to_string()];
+        candidate.dns.cache.min_ttl = original.dns.cache.min_ttl.saturating_add(7);
+        let document = toml::to_string_pretty(&candidate).unwrap();
+        let hooks = FailRollbackCommitHooks::new();
+
+        let error = apply_and_persist_document(
+            &ctx,
+            &candidate,
+            &document,
+            FilterApply::Sync,
+            Some(&hooks),
+        )
+        .await
+        .expect_err("the persist and its rollback must both fail");
+        assert_eq!(error.status, 500);
+        assert_eq!(
+            error.error_type, "urn:sito:config:diverged",
+            "a persist+rollback failure must use the stable divergence type: {error:?}"
+        );
+        assert!(
+            error
+                .detail
+                .contains("config.toml still holds the previous document"),
+            "the problem detail must describe the live/file mismatch: {}",
+            error.detail
+        );
+
+        let listeners = ctx.readiness.listeners();
+        assert!(
+            !listeners.ready,
+            "a diverged node must not report readiness"
+        );
+        assert_eq!(listeners.code, Some("config_divergence"));
+
+        // The rollback failed, so the candidate is still live and the file was
+        // never written. That mismatch is exactly what readiness now reports.
+        assert_eq!(
+            ctx.config.load().upstream.servers,
+            vec!["9.9.9.9".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(feature = "ha")]
+    fn oversized_web_candidate(original: &Config) -> (Config, String) {
+        let mut candidate = original.clone();
+        // A hot field that survives HA sanitization and pushes the signed
+        // bundle over the 1 MiB replication limit.
+        candidate.web = Some(
+            toml::from_str(&format!(
+                "public_url = \"https://example.test/{}\"",
+                "x".repeat(1_100_000)
+            ))
+            .unwrap(),
+        );
+        let document = toml::to_string_pretty(&candidate).unwrap();
+        assert!(
+            document.len() > 1024 * 1024,
+            "the oversized fixture must exceed the 1 MiB replication limit"
+        );
+        (candidate, document)
+    }
+
+    #[cfg(feature = "ha")]
+    async fn master_context_for_oversized(
+        temp_dir: &std::path::Path,
+        label: &str,
+    ) -> crate::state::ServerContext {
+        let mut ctx = crate::test_support::mock_context(temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            label.to_string(),
+            0,
+            std::sync::Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        ctx
+    }
+
+    /// An oversized bundle whose in-memory rollback also fails must not claim
+    /// the previous configuration is active: the live runtime may still be the
+    /// rejected candidate while the previous document was restored on disk.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_oversized_bundle_rollback_failure_marks_readiness_not_ready() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_oversized_rollback_diverged");
+        let ctx = master_context_for_oversized(&temp_dir, "oversized-rollback-test").await;
+
+        let original = (**ctx.config.load()).clone();
+        let (candidate, document) = oversized_web_candidate(&original);
+        let hooks = FailRollbackCommitHooks::new();
+
+        let error = apply_and_persist_document(
+            &ctx,
+            &candidate,
+            &document,
+            FilterApply::Sync,
+            Some(&hooks),
+        )
+        .await
+        .expect_err("the oversized publish and its rollback must both fail");
+
+        assert_eq!(error.status, 500, "{error:?}");
+        assert_eq!(error.error_type, "urn:sito:config:diverged");
+        assert!(
+            error.detail.contains("oversized HA bundle")
+                && error.detail.contains("rollback")
+                && error.detail.contains("injected rollback commit failure"),
+            "the detail must name the oversized bundle and the failed rollback: {}",
+            error.detail
+        );
+        let listeners = ctx.readiness.listeners();
+        assert!(
+            !listeners.ready,
+            "a diverged node must not report readiness"
+        );
+        assert_eq!(listeners.code, Some("config_divergence"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The file-watcher variant has the same divergence contract: the external
+    /// file is never rewritten, but a failed live rollback must be truthful.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_oversized_watcher_apply_rollback_failure_reports_divergence() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_oversized_watcher_diverged");
+        let ctx = master_context_for_oversized(&temp_dir, "oversized-watcher-test").await;
+
+        let original = (**ctx.config.load()).clone();
+        let (_candidate, document) = oversized_web_candidate(&original);
+        tokio::fs::write(&ctx.config_path, &document).await.unwrap();
+        let hooks = FailRollbackCommitHooks::new();
+
+        let outcome =
+            apply_config_document_event(&ctx, &document, FilterApply::Sync, Some(&hooks)).await;
+
+        let ConfigFileApplyOutcome::Rejected(error) = outcome else {
+            panic!("an oversized watcher apply must be rejected, got {outcome:?}");
+        };
+        assert_eq!(error.status, 500, "{error:?}");
+        assert_eq!(error.error_type, "urn:sito:config:diverged");
+        assert!(
+            error.detail.contains("injected rollback commit failure")
+                && error.detail.contains("external file was not rewritten"),
+            "the detail must explain the preserved file and failed rollback: {}",
+            error.detail
+        );
+        let listeners = ctx.readiness.listeners();
+        assert!(
+            !listeners.ready,
+            "a diverged node must not report readiness"
+        );
+        assert_eq!(listeners.code, Some("config_divergence"));
+        assert_eq!(
+            tokio::fs::read_to_string(&ctx.config_path).await.unwrap(),
+            document,
+            "the watcher must never rewrite the operator's file"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1651,6 +3033,50 @@ mod tests {
             "changing only the DoH hostname must not require a restart: {:?}",
             restart_required_fields(&old, &new2)
         );
+    }
+
+    /// D5a: `auth.api_rate_limit_per_minute` is deliberately hot-applied so an
+    /// operator can tune the account ceiling without a restart, unlike the rest
+    /// of `[auth]`.
+    #[tokio::test]
+    async fn test_api_rate_limit_change_is_hot_applied() {
+        let temp_dir = crate::test_support::temp_dir("sito_cfg_api_rate_limit");
+        let ctx = crate::test_support::mock_context(&temp_dir).await;
+        let previous = (**ctx.config.load()).clone();
+        let mut candidate = previous.clone();
+        candidate.auth =
+            Some(toml::from_str("api_rate_limit_per_minute = 10").expect("valid [auth] table"));
+
+        let report = apply_full_config(&ctx, &candidate, FilterApply::Deferred, None)
+            .await
+            .expect("a rate-limit-only auth change must apply without a restart");
+        assert!(
+            report.restart_required.is_empty(),
+            "the live rate limit must not claim restart-required: {:?}",
+            report.restart_required
+        );
+        assert_eq!(
+            ctx.auth_mgr.api_rate_limit_per_minute(),
+            10,
+            "the live limiter must pick up the applied configuration"
+        );
+
+        // Other [auth] policy changes still require a restart.
+        let mut restarting = candidate.clone();
+        restarting.auth = Some(
+            toml::from_str(
+                "api_rate_limit_per_minute = 10\nlogin_rate_limit = 7\nsession_ttl_hours = 12",
+            )
+            .expect("valid [auth] table"),
+        );
+        assert!(
+            restart_required_fields(&candidate, &restarting)
+                .iter()
+                .any(|field| field == "auth"),
+            "restart-only auth policy must still be reported"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// `[dns.tls]` is the effective TLS source (top-level `[tls]` is the
@@ -1983,6 +3409,7 @@ acme_enabled = false
                 username: "operator".to_string(),
                 role: Role::Operator,
                 token_id: None,
+                owner: None,
             })
         }
 
@@ -2038,6 +3465,7 @@ acme_enabled = false
                     ignore_stats: false,
                     use_global_upstreams: None,
                     upstreams: None,
+                    upstream_weights: None,
                     trusted: None,
                     has_secret: false,
                     secret_hint: None,
@@ -2107,6 +3535,7 @@ acme_enabled = false
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             });
             seed.clients = Some(toml::Value::try_from(&clients).unwrap());
@@ -2158,6 +3587,7 @@ acme_enabled = false
                     ignore_stats: false,
                     use_global_upstreams: None,
                     upstreams: None,
+                    upstream_weights: None,
                     trusted: None,
                     has_secret: false,
                     secret_hint: None,
@@ -2202,6 +3632,8 @@ acme_enabled = false
                     timeout_ms: 2000,
                     probe_domain: "example.com".to_string(),
                     pool_size: 2,
+                    weights: None,
+                    per_domain: None,
                 }),
             )
             .await

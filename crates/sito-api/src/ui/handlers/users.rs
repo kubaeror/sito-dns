@@ -68,9 +68,9 @@ pub(crate) fn account_problem_page(
 }
 
 pub async fn users_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     render_users_page(&ctx, &user, &csrf, "", StatusCode::OK)
 }
@@ -94,9 +94,9 @@ pub async fn users_create_handler(
     headers: HeaderMap,
     Form(form): Form<CreateUserForm>,
 ) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let username = form.username.trim();
@@ -174,9 +174,9 @@ pub async fn users_role_handler(
     Path(username): Path<String>,
     Form(form): Form<UpdateUserRoleForm>,
 ) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
     let role = match Role::from_str(form.role.trim()) {
@@ -215,15 +215,42 @@ pub async fn users_role_handler(
     Redirect::to("/users").into_response()
 }
 
+#[derive(Deserialize)]
+pub struct DeleteUserForm {
+    /// Caller's current password; every UI account deletion requires it.
+    #[serde(default)]
+    pub reauth_password: Option<String>,
+    /// Caller's TOTP or backup code when TOTP is enabled.
+    #[serde(default)]
+    pub reauth_code: Option<String>,
+}
+
 pub async fn users_delete_handler(
     State(ctx): State<ServerContext>,
+    crate::auth::MaybeConnectInfo(peer_addr): crate::auth::MaybeConnectInfo,
     headers: HeaderMap,
     Path(username): Path<String>,
+    Form(form): Form<DeleteUserForm>,
 ) -> Response {
-    let (user, csrf) = match admin_or_forbidden(&ctx, &headers) {
-        Ok(value) => value,
-        Err(response) => return *response,
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Admin) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
+
+    // Deleting an account is destructive: prove the caller's own credential
+    // before touching the store so a stolen session cannot wipe accounts.
+    if let Err(problem) = ui_reauth(
+        &ctx,
+        &user,
+        &headers,
+        peer_addr,
+        form.reauth_password.as_deref(),
+        form.reauth_code.as_deref(),
+    )
+    .await
+    {
+        return users_problem_page(&ctx, &user, &csrf, problem);
+    }
 
     if let Err(err) = ctx.auth_mgr.delete_user_checked(&username).await {
         let problem = user_mutation_problem(&username, "delete", err);

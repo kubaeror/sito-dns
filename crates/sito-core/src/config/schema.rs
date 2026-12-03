@@ -91,6 +91,18 @@ pub struct WebConfig {
     /// A trusted reverse proxy terminates TLS in front of the admin UI.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tls_terminated_by_proxy: bool,
+    /// Enable `Idempotency-Key` processing for the allowlisted mutating
+    /// `/api/v2` endpoints. `false` makes the header inert; unkeyed requests
+    /// are unaffected.
+    #[serde(default = "default_idempotency_enabled")]
+    pub idempotency_enabled: bool,
+    /// Idempotency-record lifetime in hours (default 24, range 1–168).
+    #[serde(default = "default_idempotency_ttl_hours")]
+    pub idempotency_ttl_hours: u32,
+    /// Maximum number of stored idempotency records (default 10000, range
+    /// 100–100000). Expired rows and the oldest completed rows are evicted.
+    #[serde(default = "default_idempotency_max_entries")]
+    pub idempotency_max_entries: usize,
 
     // Deprecated v1 aliases, accepted for one 2.0 alpha. The migration moves
     // them into typed `[acme]`; new configuration must use `[acme]`.
@@ -113,6 +125,18 @@ fn is_false(value: &bool) -> bool {
 
 fn default_metrics_auth() -> bool {
     true
+}
+
+fn default_idempotency_enabled() -> bool {
+    true
+}
+
+fn default_idempotency_ttl_hours() -> u32 {
+    24
+}
+
+fn default_idempotency_max_entries() -> usize {
+    10_000
 }
 
 fn default_web_enabled() -> bool {
@@ -140,6 +164,9 @@ impl Default for WebConfig {
             metrics_auth: default_metrics_auth(),
             public_url: None,
             tls_terminated_by_proxy: false,
+            idempotency_enabled: default_idempotency_enabled(),
+            idempotency_ttl_hours: default_idempotency_ttl_hours(),
+            idempotency_max_entries: default_idempotency_max_entries(),
             acme_enabled: false,
             acme_email: None,
             acme_domains: Vec::new(),
@@ -168,6 +195,18 @@ impl WebConfig {
                     format!("public_url '{url}' must start with http:// or https://"),
                 ));
             }
+        }
+        if !(1..=168).contains(&self.idempotency_ttl_hours) {
+            return Err(ConfigError::validation(
+                "web.idempotency_ttl_hours",
+                "idempotency_ttl_hours must be between 1 and 168 hours",
+            ));
+        }
+        if !(100..=100_000).contains(&self.idempotency_max_entries) {
+            return Err(ConfigError::validation(
+                "web.idempotency_max_entries",
+                "idempotency_max_entries must be between 100 and 100000",
+            ));
         }
         // Deprecated [web] acme_* aliases share the typed [acme] rules.
         if self.acme_enabled || !self.acme_domains.is_empty() || self.acme_email.is_some() {
@@ -206,6 +245,14 @@ pub struct StatsConfig {
     /// long-lived aggregates do not retain identifiable device labels.
     #[serde(default)]
     pub rollup_client_names: bool,
+    /// Conservative dirty/no-rows retention guard (ADR-0013). When `true`,
+    /// retention may skip a closed hour only when it is not marked in
+    /// `stats_dirty_hours` and has no detailed rows. Discovery and
+    /// `keep_aggregates` are unchanged, and no speedup is claimed; the default
+    /// is `false`. A missing/unexpected marker table disables the guard for that
+    /// sweep.
+    #[serde(default)]
+    pub watermark_skip: bool,
 }
 
 fn default_retention_days() -> u32 {
@@ -222,6 +269,7 @@ impl Default for StatsConfig {
             retention_days: default_retention_days(),
             rollup_retention_days: default_rollup_retention_days(),
             rollup_client_names: false,
+            watermark_skip: false,
         }
     }
 }
@@ -263,10 +311,54 @@ pub struct AuthConfig {
     /// Defaults to 90 days so credentials do not live forever by omission.
     #[serde(default = "default_token_ttl_days")]
     pub token_default_ttl_days: u64,
+    /// Maximum lifetime an operator may request for a newly created API token
+    /// in days (`0` = no maximum). Defaults to 365 days. This caps the optional
+    /// per-token `expires_in_days`; existing persisted tokens are never
+    /// rewritten or shortened by a change to this value.
+    #[serde(default = "default_token_max_ttl_days")]
+    pub token_max_ttl_days: u64,
+    /// Maximum authenticated API requests per minute per account.
+    ///
+    /// Sessions and API tokens owned by the same account share one bucket;
+    /// legacy ownerless tokens are limited per token. `0` disables this
+    /// account-wide ceiling. Existing per-endpoint limits still apply; the
+    /// stricter limit wins. Accepted range is `0` through
+    /// [`MAX_API_RATE_LIMIT_PER_MINUTE`].
+    #[serde(default = "default_api_rate_limit_per_minute")]
+    pub api_rate_limit_per_minute: u32,
+}
+
+/// Upper bound accepted for [`AuthConfig::api_rate_limit_per_minute`].
+///
+/// Values above one million requests per minute for one account are not a real
+/// deployment; operators who want no account-wide ceiling can set `0`
+/// (disabled). Bounding the value also keeps the limiter arithmetic and the
+/// `Retry-After` conversion predictable.
+pub const MAX_API_RATE_LIMIT_PER_MINUTE: u32 = 1_000_000;
+
+/// Default per-account API rate limit (requests per minute).
+pub const DEFAULT_API_RATE_LIMIT_PER_MINUTE: u32 = 600;
+
+/// Default maximum lifetime for newly created API tokens in days.
+pub const DEFAULT_TOKEN_MAX_TTL_DAYS: u64 = 365;
+
+/// Upper bound accepted for [`AuthConfig::token_max_ttl_days`].
+///
+/// Ten years is already far beyond a reasonable credential lifetime; a larger
+/// value is indistinguishable from no cap for practical purposes and can be
+/// requested explicitly with `0` (= no maximum).
+pub const MAX_TOKEN_MAX_TTL_DAYS: u64 = 3_650;
+
+fn default_api_rate_limit_per_minute() -> u32 {
+    DEFAULT_API_RATE_LIMIT_PER_MINUTE
 }
 
 fn default_token_ttl_days() -> u64 {
     90
+}
+
+fn default_token_max_ttl_days() -> u64 {
+    DEFAULT_TOKEN_MAX_TTL_DAYS
 }
 
 fn default_session_ttl_hours() -> u64 {
@@ -288,6 +380,8 @@ impl Default for AuthConfig {
             login_rate_limit: default_login_rate_limit(),
             session_persist: default_session_persist(),
             token_default_ttl_days: default_token_ttl_days(),
+            token_max_ttl_days: default_token_max_ttl_days(),
+            api_rate_limit_per_minute: default_api_rate_limit_per_minute(),
         }
     }
 }
@@ -298,6 +392,33 @@ impl AuthConfig {
             return Err(ConfigError::validation(
                 "auth.session_ttl_hours",
                 "session_ttl_hours must be greater than 0 (sessions would expire immediately)",
+            ));
+        }
+        if self.api_rate_limit_per_minute > MAX_API_RATE_LIMIT_PER_MINUTE {
+            return Err(ConfigError::validation(
+                "auth.api_rate_limit_per_minute",
+                format!(
+                    "api_rate_limit_per_minute must be 0 (disabled) or between 1 and {MAX_API_RATE_LIMIT_PER_MINUTE} (got {})",
+                    self.api_rate_limit_per_minute
+                ),
+            ));
+        }
+        if self.token_max_ttl_days > MAX_TOKEN_MAX_TTL_DAYS {
+            return Err(ConfigError::validation(
+                "auth.token_max_ttl_days",
+                format!(
+                    "token_max_ttl_days must be 0 (no maximum) or between 1 and {MAX_TOKEN_MAX_TTL_DAYS} (got {})",
+                    self.token_max_ttl_days
+                ),
+            ));
+        }
+        if self.token_max_ttl_days > 0 && self.token_default_ttl_days > self.token_max_ttl_days {
+            return Err(ConfigError::validation(
+                "auth.token_default_ttl_days",
+                format!(
+                    "token_default_ttl_days ({}) must be 0 or at most token_max_ttl_days ({}) when a maximum is configured",
+                    self.token_default_ttl_days, self.token_max_ttl_days
+                ),
             ));
         }
         Ok(())
@@ -900,6 +1021,24 @@ pub enum UpstreamEcs {
 pub struct PerDomainUpstream {
     pub domains: Vec<String>,
     pub servers: Vec<String>,
+    /// Optional weights index-aligned with `servers`; same rules as
+    /// [`UpstreamConfig::weights`]. Affects `load_balance` for this rule only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<u32>,
+}
+
+impl PerDomainUpstream {
+    /// One weight per `servers` entry, expanding the default when absent.
+    #[must_use]
+    pub fn effective_weights(&self) -> Vec<u32> {
+        expand_weights(&self.weights, self.servers.len())
+    }
+
+    /// Effective weight for `index`, defaulting out-of-range to 1.
+    #[must_use]
+    pub fn effective_weight(&self, index: usize) -> u32 {
+        effective_weight(&self.weights, index)
+    }
 }
 
 /// Largest accepted `upstream.timeout_ms` (60 seconds).
@@ -915,6 +1054,71 @@ pub const MAX_UPSTREAM_TIMEOUT_MS: u64 = 60_000;
 /// Each pooled connection is a live TLS/TCP socket; an unbounded pool would let
 /// a typo exhaust file descriptors and memory on every configured upstream.
 pub const MAX_UPSTREAM_POOL_SIZE: usize = 64;
+
+/// Largest accepted per-upstream load-balancing weight.
+///
+/// Weights are relative, so the cap only keeps the cumulative total (and its
+/// arithmetic) bounded; it does not change the 1:1 default.
+pub const MAX_UPSTREAM_WEIGHT: u32 = 100;
+
+/// Default load-balancing weight for an upstream server.
+pub const DEFAULT_UPSTREAM_WEIGHT: u32 = 1;
+
+/// Expands an optional weight list to one entry per server.
+fn expand_weights(weights: &[u32], server_count: usize) -> Vec<u32> {
+    if weights.is_empty() {
+        vec![DEFAULT_UPSTREAM_WEIGHT; server_count]
+    } else {
+        weights.to_vec()
+    }
+}
+
+/// Returns the effective weight for one index, defaulting to 1.
+fn effective_weight(weights: &[u32], index: usize) -> u32 {
+    if weights.is_empty() {
+        DEFAULT_UPSTREAM_WEIGHT
+    } else {
+        weights
+            .get(index)
+            .copied()
+            .unwrap_or(DEFAULT_UPSTREAM_WEIGHT)
+    }
+}
+
+/// Validates one optional weight list against its server list.
+fn validate_weight_list(
+    weights: &[u32],
+    server_count: usize,
+    field: &str,
+) -> Result<(), ConfigError> {
+    if weights.is_empty() {
+        return Ok(());
+    }
+    if weights.len() != server_count {
+        return Err(ConfigError::validation(
+            field,
+            format!(
+                "weights must have exactly one entry per upstream server (got {} weights for {server_count} servers)",
+                weights.len()
+            ),
+        ));
+    }
+    for (index, weight) in weights.iter().enumerate() {
+        if *weight == 0 {
+            return Err(ConfigError::validation(
+                format!("{field}[{index}]"),
+                "weight must be between 1 and 100; 0 would disable an upstream silently, so remove the server or let health checks mark it down instead",
+            ));
+        }
+        if *weight > MAX_UPSTREAM_WEIGHT {
+            return Err(ConfigError::validation(
+                format!("{field}[{index}]"),
+                format!("weight must be at most {MAX_UPSTREAM_WEIGHT} (got {weight})"),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Upstream resolvers and forwarding configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -959,6 +1163,23 @@ pub struct UpstreamConfig {
     /// (otherwise matching queries would fail closed with SERVFAIL).
     #[serde(default)]
     pub per_domain: Vec<PerDomainUpstream>,
+    /// Optional load-balancing weights, index-aligned with `servers`.
+    ///
+    /// An empty list (the default) means every upstream has weight
+    /// [`DEFAULT_UPSTREAM_WEIGHT`]. A non-empty list must contain exactly one
+    /// entry per server; each value is bounded to `1..=MAX_UPSTREAM_WEIGHT`.
+    /// Weight `0` is rejected instead of silently disabling an upstream:
+    /// health checks alone decide eligibility, and a disabled-by-weight server
+    /// would hide configuration mistakes while still being probed and counted.
+    ///
+    /// Weights apply to the `load_balance` strategy. `failover` keeps its
+    /// configuration order and `parallel` races every eligible candidate, so
+    /// neither strategy changes behavior when weights are left at 1.
+    ///
+    /// The field is omitted from serialization when empty so a default or
+    /// weight-less configuration keeps its previous on-disk bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<u32>,
 }
 
 fn default_upstream_servers() -> Vec<String> {
@@ -992,11 +1213,75 @@ impl Default for UpstreamConfig {
             allow_private_targets: false,
             ecs: UpstreamEcs::default(),
             per_domain: Vec::new(),
+            weights: Vec::new(),
         }
     }
 }
 
 impl UpstreamConfig {
+    /// Returns one weight per configured `servers` entry.
+    ///
+    /// An absent `weights` list expands to the default weight for every
+    /// server, so callers never need to special-case the unweighted form.
+    #[must_use]
+    pub fn effective_weights(&self) -> Vec<u32> {
+        expand_weights(&self.weights, self.servers.len())
+    }
+
+    /// Returns the effective weight of `index`, falling back to the default
+    /// for an out-of-range index (callers iterate `servers`, so this only
+    /// happens for a transient, concurrently-edited configuration).
+    #[must_use]
+    pub fn effective_weight(&self, index: usize) -> u32 {
+        effective_weight(&self.weights, index)
+    }
+
+    /// Resolves the weights for one per-client scoped upstream list.
+    ///
+    /// Precedence is deterministic and exact-match by target string:
+    /// 1. an explicit `explicit` entry for the target wins;
+    /// 2. otherwise, if the target also appears in the global `servers` list,
+    ///    the global weight at that position is inherited (including the
+    ///    expanded default when `weights` is absent);
+    /// 3. otherwise the weight is [`DEFAULT_UPSTREAM_WEIGHT`].
+    ///
+    /// The returned vector is index-aligned with `servers`, which is what
+    /// `UpstreamConfig::weights` expects when the scope manager is built.
+    #[must_use]
+    pub fn resolve_client_weights(
+        &self,
+        servers: &[String],
+        explicit: &std::collections::BTreeMap<String, u32>,
+    ) -> Vec<u32> {
+        servers
+            .iter()
+            .map(|server| {
+                if let Some(weight) = explicit.get(server) {
+                    return *weight;
+                }
+                if let Some(index) = self.servers.iter().position(|global| global == server) {
+                    return self.effective_weight(index);
+                }
+                DEFAULT_UPSTREAM_WEIGHT
+            })
+            .collect()
+    }
+
+    /// Checks every optional weight list before target validation so an
+    /// index-alignment error is reported against the weight field instead of a
+    /// confusing server-target error.
+    fn validate_weights(&self) -> Result<(), ConfigError> {
+        validate_weight_list(&self.weights, self.servers.len(), "upstream.weights")?;
+        for (index, rule) in self.per_domain.iter().enumerate() {
+            validate_weight_list(
+                &rule.weights,
+                rule.servers.len(),
+                &format!("upstream.per_domain[{index}].weights"),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.servers.is_empty() {
             return Err(ConfigError::validation(
@@ -1004,6 +1289,7 @@ impl UpstreamConfig {
                 "servers list cannot be empty",
             ));
         }
+        self.validate_weights()?;
         if self.timeout_ms == 0 {
             return Err(ConfigError::validation(
                 "upstream.timeout_ms",
@@ -1072,11 +1358,17 @@ impl UpstreamConfig {
                     bootstrap_configured,
                 )?;
             }
-            if rule.domains.iter().all(|d| d.trim().is_empty()) {
+            if rule.domains.is_empty() {
                 return Err(ConfigError::validation(
                     format!("upstream.per_domain[{i}].domains"),
                     "per-domain rule must list at least one non-empty domain",
                 ));
+            }
+            for (domain_index, domain) in rule.domains.iter().enumerate() {
+                Self::validate_per_domain_suffix(
+                    domain,
+                    &format!("upstream.per_domain[{i}].domains[{domain_index}]"),
+                )?;
             }
             if rule.servers.iter().all(|s| s.trim().is_empty()) {
                 return Err(ConfigError::validation(
@@ -1085,6 +1377,37 @@ impl UpstreamConfig {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Validates one per-domain suffix using the same domain normalization as
+    /// the runtime router.
+    ///
+    /// The runtime lowercases, strips every leading wildcard/dot marker and
+    /// every trailing dot, then calls `NormalizedDomain::parse_idna`
+    /// (`crates/sito-upstream/src/manager.rs::clean_rule_domain`). This
+    /// validator mirrors that pipeline exactly so a suffix that loads and
+    /// matches at runtime is never rejected here, and vice versa. In
+    /// particular UTS46 dot equivalents (for example `。` and `．`) and
+    /// repeated/trailing dots remain valid. Internal wildcard labels, empty
+    /// labels, the root and invalid IDNA are rejected.
+    fn validate_per_domain_suffix(domain: &str, field: &str) -> Result<(), ConfigError> {
+        let lowered = domain.trim().to_lowercase();
+        let candidate = lowered
+            .trim_start_matches('*')
+            .trim_start_matches('.')
+            .trim_end_matches('.');
+        if candidate.is_empty() || candidate.contains('*') {
+            return Err(ConfigError::validation(
+                field,
+                format!(
+                    "invalid per-domain suffix '{domain}': expected a domain name or '*.suffix'"
+                ),
+            ));
+        }
+        NormalizedDomain::parse_idna(candidate).map_err(|e| {
+            ConfigError::validation(field, format!("invalid per-domain suffix '{domain}': {e}"))
+        })?;
         Ok(())
     }
 

@@ -280,6 +280,7 @@ use keys::*;
 #[allow(clippy::wildcard_imports)]
 use verify::*;
 
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
 #[cfg(test)]

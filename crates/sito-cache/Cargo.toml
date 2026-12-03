@@ -17,7 +17,7 @@ tracing.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 hickory-proto.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 
 [features]
 # Test-only accessors used by cross-crate integration tests. Not enabled by

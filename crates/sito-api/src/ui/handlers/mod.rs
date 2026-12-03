@@ -33,15 +33,17 @@ use crate::error::ProblemDetails;
 use crate::handlers::auth_handlers::{
     user_mutation_problem, validate_password_policy, validate_username,
 };
-use crate::models::{AcmeStatus, FilterListDto, StatusResponse};
+use crate::models::FilterListDto;
 use crate::probe::probe_upstream_target;
 use crate::state::ServerContext;
 use crate::ui::templates::{
-    AccountTemplate, ClientDiscoveryViewItem, ClientViewItem, ClientsTemplate,
+    AccountTemplate, BlockedServiceViewItem, CatalogServiceGroupViewItem, CatalogServiceViewItem,
+    ClientDiscoveryViewItem, ClientGroupServicesViewItem, ClientViewItem, ClientsTemplate,
     DashboardStatsPartialTemplate, DashboardTemplate, FilteringTemplate, HtmlTemplate,
-    LoginTemplate, QueryLogRowItem, QueryLogRowsPartialTemplate, QueryLogTemplate, RewriteViewItem,
-    RewritesTemplate, SettingsTemplate, SystemTemplate, TokenViewItem, TotpSetupView,
-    UpstreamViewItem, UpstreamsTemplate, UserViewItem, UsersTemplate, WizardTemplate,
+    LoginTemplate, PerDomainUpstreamViewItem, QueryLogRowItem, QueryLogRowsPartialTemplate,
+    QueryLogTemplate, RewriteViewItem, RewritesTemplate, SettingsTemplate, SystemTemplate,
+    TokenViewItem, TotpSetupView, UpstreamViewItem, UpstreamsTemplate, UserViewItem, UsersTemplate,
+    WizardTemplate,
 };
 use sito_core::FilterEngine;
 use sito_core::config::{BlockingMode, Config, FilterListConfig, UpstreamStrategy};
@@ -60,6 +62,7 @@ mod system;
 mod upstreams;
 mod users;
 mod wizard;
+pub(crate) mod wizard_acl;
 
 pub use account::*;
 pub use clients::*;

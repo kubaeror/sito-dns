@@ -3,21 +3,15 @@
 #![allow(clippy::pedantic)]
 #![cfg(feature = "embed-ui")]
 
-use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use sito_api::auth::AuthManager;
 use sito_api::router::create_router;
 use sito_api::state::ServerContext;
-use sito_cache::DnsCache;
 use sito_core::config::Config;
-use sito_filter::HostsFilterEngine;
-use sito_stats::{MetricsRegistry, QueryLogWriter, StatsDb};
-use sito_upstream::UpstreamManager;
-use std::collections::HashMap;
+use sito_test::{TestAuthMode, TestContextBuilder};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 /// Non-default password used by router tests so the bootstrap-admin gate does
@@ -27,96 +21,26 @@ const TEST_ADMIN_PASSWORD: &str = "TestAdminPassword123!";
 async fn create_test_context() -> (ServerContext, PathBuf) {
     let temp_dir = std::env::temp_dir().join(format!("sito_m6_{}", rand::random::<u64>()));
     tokio::fs::create_dir_all(&temp_dir).await.unwrap();
-    let db_path = temp_dir.join("test_stats.db");
-    let stats_db = StatsDb::open(&db_path).await.unwrap();
-    let querylog_writer = QueryLogWriter::spawn(stats_db.clone(), 100);
-    let querylog_sender = querylog_writer.sender();
-    let metrics = MetricsRegistry::new("0.1.0", "test-commit");
-
-    let config_path = temp_dir.join("config.toml");
-    let mut config = Config::default();
-    config.server.data_dir = temp_dir.clone();
     // Self-contained filtering source: the wizard and background refresh must
     // never depend on a network blocklist (`big.oisd.nl`) in tests.
     let local_list = temp_dir.join("local-list.txt");
     tokio::fs::write(&local_list, "||ads.example^\n||tracker.example^\n")
         .await
         .unwrap();
+    let mut config = Config::default();
     config.filtering.lists = vec![sito_core::config::FilterListConfig {
         name: "Local".to_string(),
         url: format!("file://{}", local_list.display()),
         enabled: true,
         refresh_hours: None,
     }];
-    let config_toml = toml::to_string_pretty(&config).unwrap();
-    tokio::fs::write(&config_path, &config_toml).await.unwrap();
-
-    let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-    let cache = Arc::new(DnsCache::new(config.dns.cache.clone()));
-    let filter =
-        Arc::new(HostsFilterEngine::init(config.filtering.clone(), temp_dir.clone()).await);
-    let bootstrap = sito_upstream::BootstrapResolver::new(
-        vec!["127.0.0.1".parse().unwrap()],
-        Duration::from_secs(1),
-    );
-    let upstream = Arc::new(
-        UpstreamManager::from_config(&config.upstream, &bootstrap)
-            .await
-            .unwrap(),
-    );
-    let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-        Default::default(),
-    ))));
-    let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-        Default::default(),
-    ))));
-    let auth_mgr = Arc::new(AuthManager::new());
-    // Router tests run against a configured deployment, not the bootstrap
-    // state: use a non-default password so the setup gate stays out of the way.
-    auth_mgr
-        .update_user_password("admin", TEST_ADMIN_PASSWORD)
+    let built = TestContextBuilder::new(temp_dir)
+        .config(config)
+        .auth_mode(TestAuthMode::Password(TEST_ADMIN_PASSWORD.to_string()))
+        .embed_ui()
+        .build()
         .await;
-
-    let runtime = Arc::new(sito_runtime::RuntimeState::new(
-        config_arc.clone(),
-        clients.clone(),
-        rewrites.clone(),
-    ));
-    let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-        Arc::new(
-            sito_clients::ParentalRegistry::try_bundled()
-                .expect("bundled parental lists must load"),
-        ),
-        Arc::new(sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load")),
-    ));
-    let ctx = ServerContext {
-        config: config_arc,
-        runtime,
-        runtime_lists,
-        config_path,
-        auth_mgr,
-        stats_db,
-        querylog_sender,
-        metrics,
-        filter,
-        cache,
-        upstream,
-        clients,
-        rewrites,
-        start_time: Instant::now(),
-        restore_tokens: Arc::new(Mutex::new(HashMap::new())),
-        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-        master_coordinator: None,
-        slave_tracker: None,
-        resync_sender: None,
-        setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        readiness: Arc::new(sito_api::readiness::ReadinessState::default()),
-        cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-        acme_challenges: None,
-        dns_starter: None,
-    };
-
-    (ctx, temp_dir)
+    (built.ctx, built.temp_dir)
 }
 
 #[cfg(feature = "embed-ui")]
@@ -242,7 +166,7 @@ async fn test_embedded_ui_api_route_not_found_returns_problem_details() {
     let app = create_router(ctx);
 
     let req = Request::builder()
-        .uri("/api/v1/nonexistent-endpoint")
+        .uri("/api/v2/nonexistent-endpoint")
         .body(Body::empty())
         .unwrap();
 
@@ -286,8 +210,7 @@ async fn test_wizard_gate_forbidden_after_setup() {
     //    `filtering_enabled=on` keeps the seeded local `file://` list instead
     //    of pulling the OISD default, so the test never touches the network.
     let app = create_router(ctx.clone());
-    let form_body =
-        "admin_user=admin&admin_password=newpassword123&upstream=1.1.1.1&filtering_enabled=on";
+    let form_body = "admin_user=admin&admin_password=newpassword123&upstream=1.1.1.1&filtering_enabled=on&client_acl_present=1";
     let req = Request::builder()
         .method("POST")
         .uri("/ui/wizard/complete")
@@ -380,10 +303,10 @@ async fn test_setup_pending_route_gating_and_wizard_flow() {
 
     // 2. API v1 endpoints return 503 Service Unavailable with "Setup not completed"
     for path in [
-        "/api/v1/status",
-        "/api/v1/config",
-        "/api/v1/clients",
-        "/api/v1/rewrites",
+        "/api/v2/status",
+        "/api/v2/config",
+        "/api/v2/clients",
+        "/api/v2/rewrites",
     ] {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -421,7 +344,7 @@ async fn test_setup_pending_route_gating_and_wizard_flow() {
         .uri("/ui/wizard/complete")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(
-            "admin_user=setupadmin&admin_password=Setuppassword123!&confirm_password=Setuppassword123!&bind_ipv4=on&port=5353&upstreams=1.1.1.1"
+            "admin_user=setupadmin&admin_password=Setuppassword123!&confirm_password=Setuppassword123!&bind_ipv4=on&port=5353&upstreams=1.1.1.1&client_acl_present=1"
         ))
         .unwrap();
     let resp = app.clone().oneshot(complete_req).await.unwrap();
@@ -448,7 +371,7 @@ async fn test_setup_pending_route_gating_and_wizard_flow() {
 
     // 7. API v1 endpoints no longer return 503
     let req = Request::builder()
-        .uri("/api/v1/status")
+        .uri("/api/v2/status")
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -483,7 +406,7 @@ async fn test_csrf_cookie_enforced_for_session_mutations() {
 
     let login = Request::builder()
         .method("POST")
-        .uri("/api/v1/auth/login")
+        .uri("/api/v2/auth/login")
         .header(header::HOST, "localhost")
         .header(header::ORIGIN, "http://localhost")
         .header(header::CONTENT_TYPE, "application/json")
@@ -501,7 +424,7 @@ async fn test_csrf_cookie_enforced_for_session_mutations() {
     // request succeeded.)
     let missing_csrf = Request::builder()
         .method("POST")
-        .uri("/api/v1/cache/flush")
+        .uri("/api/v2/cache/flush")
         .header(header::HOST, "localhost")
         .header(header::ORIGIN, "http://localhost")
         .header(header::COOKIE, format!("sito_session={session}"))
@@ -514,7 +437,7 @@ async fn test_csrf_cookie_enforced_for_session_mutations() {
     // Cookie + matching header token: accepted.
     let valid = Request::builder()
         .method("POST")
-        .uri("/api/v1/cache/flush")
+        .uri("/api/v2/cache/flush")
         .header(header::HOST, "localhost")
         .header(header::ORIGIN, "http://localhost")
         .header(
@@ -591,7 +514,7 @@ async fn test_setup_pending_with_existing_users_requires_admin() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/auth/login")
+                .uri("/api/v2/auth/login")
                 .header(header::HOST, "localhost")
                 .header(header::ORIGIN, "http://localhost")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -633,7 +556,7 @@ async fn test_default_admin_with_existing_config_is_gated_by_setup_token() {
             app.oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/auth/login")
+                    .uri("/api/v2/auth/login")
                     .header(header::HOST, "localhost")
                     .header(header::ORIGIN, "http://localhost")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -663,7 +586,7 @@ async fn test_default_admin_with_existing_config_is_gated_by_setup_token() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/status")
+                .uri("/api/v2/status")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -729,7 +652,7 @@ async fn test_default_admin_with_existing_config_is_gated_by_setup_token() {
                 .uri("/ui/wizard/complete")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(format!(
-                    "setup_token={token}&admin_user=admin&admin_password=Recovered-Password-1!&confirm_password=Recovered-Password-1!"
+                    "setup_token={token}&admin_user=admin&admin_password=Recovered-Password-1!&confirm_password=Recovered-Password-1!&client_acl_present=1"
                 )))
                 .unwrap(),
         )
@@ -775,7 +698,7 @@ async fn test_custom_admin_restart_does_not_reengage_setup_gate() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/auth/login")
+                .uri("/api/v2/auth/login")
                 .header(header::HOST, "localhost")
                 .header(header::ORIGIN, "http://localhost")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -813,7 +736,7 @@ async fn test_custom_admin_restart_does_not_reengage_setup_gate() {
     let resp = app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/status")
+                .uri("/api/v2/status")
                 .header(header::COOKIE, format!("sito_session={session}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -1047,7 +970,7 @@ async fn test_reset_admin_custom_password_restores_login() {
             app.oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/v1/auth/login")
+                    .uri("/api/v2/auth/login")
                     .header(header::HOST, "localhost")
                     .header(header::ORIGIN, "http://localhost")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -1081,13 +1004,13 @@ async fn test_sensitive_responses_have_no_store_and_vary_cookie() {
     // integrations, upstream, rewrites, cache and status routes) and /metrics
     // must be uncacheable. Methods differ where the route only supports POST.
     for (method, path) in [
-        ("GET", "/api/v1/clients"),
-        ("GET", "/api/v1/filtering/lists"),
-        ("GET", "/api/v1/integrations/lists"),
-        ("GET", "/api/v1/upstream"),
-        ("GET", "/api/v1/rewrites"),
-        ("POST", "/api/v1/cache/flush"),
-        ("GET", "/api/v1/status"),
+        ("GET", "/api/v2/clients"),
+        ("GET", "/api/v2/filtering/lists"),
+        ("GET", "/api/v2/integrations/lists"),
+        ("GET", "/api/v2/upstream"),
+        ("GET", "/api/v2/rewrites"),
+        ("POST", "/api/v2/cache/flush"),
+        ("GET", "/api/v2/status"),
         ("GET", "/metrics"),
     ] {
         let resp = app

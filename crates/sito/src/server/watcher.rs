@@ -21,6 +21,10 @@ pub(super) struct ServerApplyHooks {
     /// hot reload must not forget that a zone was proven signed/unsigned.
     pub(super) dnssec_chain_cache: Arc<sito_dnssec::ChainCache>,
     pub(super) scoped_upstreams: Arc<ArcSwap<HashMap<String, Arc<UpstreamManager>>>>,
+    /// Stable client → scoped-manager-key association used to carry health
+    /// across a weight-only rebuild without confusing clients that share a
+    /// server list.
+    pub(super) scoped_upstream_clients: Arc<ArcSwap<HashMap<String, String>>>,
     pub(super) rate_limiters: Arc<std::sync::Mutex<Vec<Arc<sito_transport::RateLimiter>>>>,
     pub(super) listener_manager: Arc<tokio::sync::Mutex<Option<DnsListenerManager>>>,
     pub(super) listener_acceptors: Arc<tokio::sync::Mutex<Option<ListenerAcceptors>>>,
@@ -38,6 +42,7 @@ pub(super) struct PreparedServerComponents {
     pub(super) config: Config,
     pub(super) dnssec_validator: Arc<DnssecValidator>,
     pub(super) scoped_upstreams: HashMap<String, Arc<UpstreamManager>>,
+    pub(super) scoped_upstream_clients: HashMap<String, String>,
 }
 
 impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
@@ -61,7 +66,10 @@ impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
             // is unchanged. Built here so a bad scope fails the apply before
             // anything is published.
             let scoped_upstreams = {
-                let existing = self.scoped_upstreams.load_full();
+                let existing = ScopedUpstreams {
+                    managers: (*self.scoped_upstreams.load_full()).clone(),
+                    client_keys: (*self.scoped_upstream_clients.load_full()).clone(),
+                };
                 build_scoped_upstreams(cfg, clients, &existing)
                     .await
                     .map_err(|e| {
@@ -80,7 +88,8 @@ impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
                 commit: Box::new(PreparedServerComponents {
                     config: cfg.clone(),
                     dnssec_validator: validator,
-                    scoped_upstreams,
+                    scoped_upstreams: scoped_upstreams.managers,
+                    scoped_upstream_clients: scoped_upstreams.client_keys,
                 }),
             })
         })
@@ -167,6 +176,8 @@ impl sito_api::config_apply::ConfigApplyHooks for ServerApplyHooks {
             self.dnssec.store(prepared.dnssec_validator);
             self.scoped_upstreams
                 .store(Arc::new(prepared.scoped_upstreams));
+            self.scoped_upstream_clients
+                .store(Arc::new(prepared.scoped_upstream_clients));
             {
                 let limiters = sito_core::sync::lock_or_recover(&self.rate_limiters);
                 for limiter in limiters.iter() {
@@ -220,13 +231,51 @@ pub(super) fn spawn_slave_worker_after_listeners(
         config_path: Some(config_path.to_path_buf()),
         applier,
     };
-    let _slave_worker_handle = sito_ha::spawn_slave_worker(
+
+    // Give the promotion runtime a per-slave shutdown switch so a candidate can
+    // stop the slave role before it starts the master listener. Without
+    // promotion the worker keeps the global shutdown receiver.
+    let slave_shutdown_rx = if let Some(promotion) = ha_runtime.promotion.as_ref() {
+        let (tx, rx) = watch::channel(false);
+        if let Ok(mut slot) = promotion.slave_shutdown.lock() {
+            *slot = Some(tx.clone());
+        }
+        let mut global = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if *global.borrow() {
+                    let _ = tx.send(true);
+                    break;
+                }
+                if global.changed().await.is_err() {
+                    let _ = tx.send(true);
+                    break;
+                }
+            }
+        });
+        rx
+    } else {
+        shutdown_rx.clone()
+    };
+
+    let slave_worker_handle = sito_ha::spawn_slave_worker(
         ha_runtime.config.clone(),
         tracker,
         slave_handles,
         resync_rx,
-        shutdown_rx.clone(),
+        slave_shutdown_rx,
     );
+
+    if let Some(promotion) = ha_runtime.promotion.clone() {
+        if let Ok(mut slot) = promotion.live_config.lock() {
+            *slot = Some(server_ctx.config.clone());
+        }
+        *promotion
+            .slave_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slave_worker_handle);
+        spawn_promotion_supervisor(promotion, shutdown_rx.clone());
+    }
 }
 
 /// Watches the configuration file and applies hot reloads in-process. Returns

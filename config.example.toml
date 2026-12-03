@@ -1,4 +1,4 @@
-# sito config v2 (frozen at 2.0.0-rc.2). A v1 document must be migrated:
+# sito config v2 (frozen at 2.0.0). A v1 document must be migrated:
 #   sito config migrate --from v1 --to v2 --backup
 # Unknown keys are rejected. See docs/config-v2.md.
 config_version = 2
@@ -87,6 +87,10 @@ timeout_ms = 5000
 probe_domain = "example.com"
 # Persistent connections per endpoint. Must be 1..=64.
 pool_size = 4
+# Optional load-balancing weights, index-aligned with `servers` (default 1).
+# Each value must be 1..=100; 0 is rejected. Only used by
+# strategy = "load_balance"; a failed weighted pick still fails over.
+# weights = [3, 1]
 # Hostname-configured upstreams may not resolve to private/reserved addresses
 # unless this is true. IP literals are always accepted.
 allow_private_targets = false
@@ -128,9 +132,20 @@ session_persist = true
 # Default API-token lifetime in days; 0 = no expiry. 90 keeps credentials from
 # living forever by omission.
 token_default_ttl_days = 90
+# Maximum API-token lifetime in days; 0 = no maximum. Applies to the optional
+# per-token expires_in_days at creation. Existing tokens are never shortened.
+token_max_ttl_days = 365
+# Account-wide ceiling for authenticated /api/v2 requests per minute; 0 disables.
+# Sessions and tokens of one account share the bucket; ownerless tokens are
+# limited per token. Hot-applied without a restart.
+api_rate_limit_per_minute = 600
 
 [stats]
 retention_days = 90
+# Conservative dirty/no-rows guard for retention discovery (ADR-0013). Default
+# false; it never skips rows without a closed, row-free, clean hour and makes no
+# speedup claim. `stats_watermark` remains diagnostic/v1.9 compatibility only.
+watermark_skip = false
 # Hourly rollups keep aggregate totals and top domains; client IPs are stored
 # as keyed BLAKE3 hashes and names are omitted unless explicitly enabled.
 rollup_retention_days = 365
@@ -144,6 +159,9 @@ anonymize_querylog = false
 # path / DoT SNI identification requires a shared secret per entry.
 # [clients]
 # trust_routeros_lease_names = false
+# Trust the ARP-resolved MAC as client identity even when no entry lists it
+# (MAC-only; no ARP hostname/other attribute is trusted).
+# trust_arp = false
 # [clients.client_id_secrets]
 # "phone" = "change-me-shared-secret"
 # [clients.groups.kids]
@@ -154,6 +172,15 @@ anonymize_querylog = false
 # name = "phone"
 # ids = ["192.168.1.20"]
 # group = "kids"
+# Resolve only through these upstreams. Optional weights are keyed by an exact
+# target from `upstreams`; an explicit weight wins, then a matching global
+# upstream name, then 1. Config-file/REST only: the 2.0 web UI has no
+# client-weight editor.
+# use_global_upstreams = false
+# upstreams = ["1.1.1.1", "9.9.9.9"]
+# [clients.entries.upstream_weights]
+# "1.1.1.1" = 3
+# "9.9.9.9" = 1
 
 # Local DNS rewrites (TTL applies to synthesized records).
 # [rewrites]
@@ -173,8 +200,37 @@ anonymize_querylog = false
 # ping_interval_secs = 15
 # stats_interval_secs = 30
 # slave_token = "change-me"          # required for plaintext ws:// only
-# allow_insecure_ws = false          # plaintext ws:// (token still required)
+# allow_insecure_ws = false          # explicit plaintext opt-in (never implicit; token required on both ends;
+#                                    # incompatible with pins/CA; trusted/private/loopback links only)
 # allow_unpinned_tls = false         # accept any server cert (testing only)
+# require_slaves = false             # master readiness needs >= 1 synced slave
+# require_all_slaves = false         # master readiness needs every slave synced
+#
+# Opt-in automatic promotion with a lease witness (ADR-0010). Default false:
+# the section is inert and no witness connection/thread/file is created.
+# [ha.promotion]
+# enabled = false
+# candidate = false                  # exactly one slave; requires role = "slave"
+# cluster_id = "home-dns"            # must match the witness
+# node_id = "sito-node-a"            # unique and stable per node
+# backend = "witness"                # only supported backend in 2.0
+# lease_ttl_secs = 30                # 5..300, >= 3 * renew_interval_secs
+# renew_interval_secs = 10           # 1..(lease_ttl_secs / 3)
+# heartbeat_timeout_secs = 45        # default max(45, 3 * ping_interval_secs)
+# state_distribution = "manual"      # manual | public_artifacts | encrypted_key
+# candidate_node_id = "sito-node-b"  # single authorized recipient (required when distributing)
+# candidate_fingerprint = "blake3:..." # binds candidate_node_id to its mTLS client cert
+# distribution_recipient = "age1..." # X25519 recipient for encrypted_key
+# distribution_identity_file = "/etc/sito/ha_age_identity" # candidate age identity (0600)
+# revoked_distribution_recipients = ["age1..."] # refuse these recipients
+# require_manual_confirmation = false
+# reconcile_window_secs = 10         # 1..60
+# [ha.promotion.witness]
+# url = "https://witness.lan:8954"   # https only, no userinfo/path/query/fragment
+# ca = "/etc/sito/certs/witness-ca.crt"
+# server_name = "witness.lan"        # default: the URL host
+# fingerprint = "blake3:<64 hex>"    # optional DER pin, in addition to CA
+# token_file = "/etc/sito/witness.token"  # 0600, shared cluster token
 
 # Curated parental/service list updates (bundled data is the fallback).
 # [integrations.lists]
@@ -204,6 +260,10 @@ anonymize_querylog = false
 enabled = true
 bind = "127.0.0.1"
 port = 8080
+# Opt-in Idempotency-Key replay on the non-secret allowlist (ADR-0012).
+idempotency_enabled = true
+idempotency_ttl_hours = 24
+idempotency_max_entries = 10000
 metrics_auth = true
 # When binding non-loopback over plain HTTP the admin interface is reachable
 # without transport encryption; use an SSH tunnel or a TLS reverse proxy. The

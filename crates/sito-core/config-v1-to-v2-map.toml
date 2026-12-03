@@ -295,6 +295,14 @@ status = "kept"
 path = "upstream.per_domain[].servers"
 status = "kept"
 
+[[field]]
+path = "upstream.per_domain[].weights"
+status = "kept"
+
+[[field]]
+path = "upstream.weights"
+status = "kept"
+
 # ---------------------------------------------------------------------------
 # [filtering]
 # ---------------------------------------------------------------------------
@@ -406,6 +414,18 @@ path = "web.tls_terminated_by_proxy"
 status = "kept"
 
 [[field]]
+path = "web.idempotency_enabled"
+status = "kept"
+
+[[field]]
+path = "web.idempotency_ttl_hours"
+status = "kept"
+
+[[field]]
+path = "web.idempotency_max_entries"
+status = "kept"
+
+[[field]]
 path = "web.acme_enabled"
 status = "deprecated"
 to = "acme.enabled"
@@ -450,6 +470,14 @@ path = "auth.token_default_ttl_days"
 status = "kept"
 
 [[field]]
+path = "auth.token_max_ttl_days"
+status = "kept"
+
+[[field]]
+path = "auth.api_rate_limit_per_minute"
+status = "kept"
+
+[[field]]
 path = "auth.admin_password_hash"
 status = "removed"
 
@@ -477,6 +505,10 @@ status = "kept"
 path = "stats.rollup_client_names"
 status = "kept"
 
+[[field]]
+path = "stats.watermark_skip"
+status = "kept"
+
 # ---------------------------------------------------------------------------
 # [clients]
 # ---------------------------------------------------------------------------
@@ -486,6 +518,30 @@ status = "kept"
 
 [[field]]
 path = "clients.trust_routeros_lease_names"
+status = "kept"
+
+[[field]]
+path = "clients.trust_arp"
+status = "kept"
+
+[[field]]
+path = "clients.default_policy"
+status = "kept"
+
+[[field]]
+path = "clients.acl.allow"
+status = "kept"
+
+[[field]]
+path = "clients.acl.deny"
+status = "kept"
+
+[[field]]
+path = "clients.acl.allow_entry_ids"
+status = "kept"
+
+[[field]]
+path = "clients.acl.deny_response"
 status = "kept"
 
 [[field]]
@@ -514,6 +570,10 @@ status = "kept"
 
 [[field]]
 path = "clients.entries[].upstreams"
+status = "kept"
+
+[[field]]
+path = "clients.entries[].upstream_weights.*"
 status = "kept"
 
 [[field]]
@@ -655,11 +715,103 @@ path = "ha.allow_insecure_ws"
 status = "kept"
 
 [[field]]
+path = "ha.require_slaves"
+status = "kept"
+
+[[field]]
+path = "ha.require_all_slaves"
+status = "kept"
+
+[[field]]
 path = "ha.stats_interval_secs"
 status = "kept"
 
 [[field]]
 path = "ha.ping_interval_secs"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.enabled"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.candidate"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.cluster_id"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.node_id"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.backend"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.state_distribution"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.candidate_node_id"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.candidate_fingerprint"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.distribution_recipient"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.distribution_identity_file"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.revoked_distribution_recipients"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.lease_ttl_secs"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.renew_interval_secs"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.heartbeat_timeout_secs"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.require_manual_confirmation"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.reconcile_window_secs"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.witness.url"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.witness.ca"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.witness.server_name"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.witness.fingerprint"
+status = "kept"
+
+[[field]]
+path = "ha.promotion.witness.token_file"
 status = "kept"
 
 # ---------------------------------------------------------------------------

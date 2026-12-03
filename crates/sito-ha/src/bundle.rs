@@ -90,6 +90,32 @@ pub fn build_config_bundle(
     term: u64,
     known_secrets: &[&str],
 ) -> Result<ConfigBundle, HaError> {
+    if raw_toml.trim().is_empty() {
+        return Err(HaError::Validation {
+            field: "config_toml".to_string(),
+            reason:
+                "Refusing to publish an empty HA bundle; check the configuration before retrying"
+                    .to_string(),
+        });
+    }
+    // The bundle is assembled from the live structured configuration and the
+    // document on disk. If those describe different configurations (a stale
+    // file, a concurrent edit, or a caller pairing mismatched inputs), the
+    // slave would receive structured fields that contradict its TOML. Fail
+    // closed instead of publishing a self-inconsistent bundle.
+    let parsed_toml = Config::from_toml_str(raw_toml).map_err(|e| HaError::Validation {
+        field: "config_toml".to_string(),
+        reason: format!("Failed to parse the configuration document for HA publication: {e}"),
+    })?;
+    if parsed_toml != *config {
+        return Err(HaError::Validation {
+            field: "config_toml".to_string(),
+            reason: "The configuration document does not match the running configuration; \
+                     refusing to publish a divergent HA bundle"
+                .to_string(),
+        });
+    }
+
     let sanitized_toml = sanitize_config_for_bundle(raw_toml)?;
     if sanitized_toml.trim().is_empty() {
         return Err(HaError::Validation {
@@ -147,6 +173,172 @@ pub fn sanitized_configs_equal(a: &str, b: &str) -> bool {
     match (a.parse::<toml::Table>(), b.parse::<toml::Table>()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
+    }
+}
+
+/// Field paths reported when a document cannot be classified as shared or
+/// node-local.
+///
+/// Returned by [`shared_config_diff`] instead of an empty (node-local-only)
+/// result so an unparseable candidate can never be accepted as a local edit.
+pub const SHARED_DIFF_UNPARSEABLE: &str = "<unparseable-config>";
+
+/// Computes the semantic difference between the *shared* projections of two
+/// configuration documents.
+///
+/// This is the edit-time counterpart of [`shared_config_digest`]. Both
+/// documents are passed through [`sanitize_config_for_bundle`] (the HA
+/// shared-document source of truth) and then stripped of the fields the slave
+/// merge preserves node-locally (`[ha]`, identity/logging, `[dns] bind`/TLS,
+/// `[tls]`, `[acme]`, the `[web]` node-local keys, `[integrations.mikrotik]`
+/// and `clients.client_id_secrets`). The remaining tables are compared
+/// recursively; every differing leaf is reported as a dotted TOML path
+/// (arrays are reported at the array key rather than per index).
+///
+/// An empty result means the edit is node-local-only (or formatting-only) and
+/// may be applied locally on a slave. A non-empty result lists the shared
+/// fields a slave must not change locally.
+///
+/// An unparseable document fails closed with [`SHARED_DIFF_UNPARSEABLE`]:
+/// a slave never treats a document it cannot classify as node-local.
+#[must_use]
+pub fn shared_config_diff(current: &str, candidate: &str) -> Vec<String> {
+    let Ok(current) = shared_config_projection(current) else {
+        return vec![SHARED_DIFF_UNPARSEABLE.to_string()];
+    };
+    let Ok(candidate) = shared_config_projection(candidate) else {
+        return vec![SHARED_DIFF_UNPARSEABLE.to_string()];
+    };
+
+    let mut paths = Vec::new();
+    diff_toml_tables(&current, &candidate, &mut Vec::new(), &mut paths);
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Builds the shared projection used by [`shared_config_diff`].
+///
+/// Sanitization alone is not enough: the sanitizer keeps node-local values
+/// that are harmless in a bundle because the slave merge overwrites them
+/// before persisting (`dns.bind`, `[web] bind/TLS`, `server.data_dir`, ...).
+/// Removing them here keeps the edit-time decision aligned with the merge,
+/// while identity and logging are node-local because the merge restores the
+/// local values (and the sanitizer rewrites the role for every replica).
+fn shared_config_projection(document: &str) -> Result<toml::Table, HaError> {
+    let sanitized = sanitize_config_for_bundle(document)?;
+    let mut table: toml::Table = toml::from_str(&sanitized).map_err(|e| HaError::Validation {
+        field: "config_toml".to_string(),
+        reason: format!("Failed to parse the sanitized configuration for comparison: {e}"),
+    })?;
+    remove_node_local_fields(&mut table);
+    Ok(table)
+}
+
+/// Removes every field the slave merge preserves from the local node.
+///
+/// Keep in sync with `slave/worker/config_merge.rs` and
+/// [`NODE_LOCAL_WEB_KEYS`]; this is the edit-time node-local boundary.
+fn remove_node_local_fields(table: &mut toml::Table) {
+    table.remove("ha");
+    table.remove("tls");
+    table.remove("acme");
+
+    if let Some(server) = table.get_mut("server").and_then(toml::Value::as_table_mut) {
+        // Role is rewritten by the sanitizer and is restart-only; logging and
+        // identity describe this node, not the cluster.
+        for key in [
+            "role",
+            "instance_name",
+            "data_dir",
+            "log_level",
+            "log_format",
+        ] {
+            server.remove(key);
+        }
+    }
+    if let Some(dns) = table.get_mut("dns").and_then(toml::Value::as_table_mut) {
+        dns.remove("bind");
+        dns.remove("tls");
+    }
+    if let Some(web) = table.get_mut("web").and_then(toml::Value::as_table_mut) {
+        for key in NODE_LOCAL_WEB_KEYS {
+            web.remove(key);
+        }
+    }
+    let empty_integrations = table
+        .get_mut("integrations")
+        .and_then(toml::Value::as_table_mut)
+        .is_some_and(|integrations| {
+            integrations.remove("mikrotik");
+            integrations.is_empty()
+        });
+    if empty_integrations {
+        table.remove("integrations");
+    }
+    if let Some(clients) = table.get_mut("clients").and_then(toml::Value::as_table_mut) {
+        clients.remove("client_id_secrets");
+    }
+
+    // Removing node-local values can leave a section empty (for example a
+    // `[web]` that only set `bind`, or `[clients]` that only held
+    // `client_id_secrets`). An empty table carries no shared value, so treat
+    // "empty" and "absent" as equal instead of reporting the section itself as
+    // a shared change.
+    prune_empty_tables(table);
+}
+
+/// Recursively drops tables that have no keys left.
+fn prune_empty_tables(table: &mut toml::Table) {
+    table.retain(|_, value| match value {
+        toml::Value::Table(child) => {
+            prune_empty_tables(child);
+            !child.is_empty()
+        }
+        _ => true,
+    });
+}
+
+/// Recursively appends the dotted paths that differ between two tables.
+fn diff_toml_tables(
+    current: &toml::Table,
+    candidate: &toml::Table,
+    path: &mut Vec<String>,
+    out: &mut Vec<String>,
+) {
+    for (key, value) in current {
+        path.push(key.clone());
+        match candidate.get(key) {
+            Some(other) => diff_toml_values(value, other, path, out),
+            None => out.push(path.join(".")),
+        }
+        path.pop();
+    }
+    for key in candidate.keys() {
+        if !current.contains_key(key) {
+            path.push(key.clone());
+            out.push(path.join("."));
+            path.pop();
+        }
+    }
+}
+
+/// Recursively compares two values, reporting leaves and whole arrays.
+fn diff_toml_values(
+    current: &toml::Value,
+    candidate: &toml::Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<String>,
+) {
+    match (current, candidate) {
+        (toml::Value::Table(current), toml::Value::Table(candidate)) => {
+            diff_toml_tables(current, candidate, path, out);
+        }
+        _ => {
+            if current != candidate {
+                out.push(path.join("."));
+            }
+        }
     }
 }
 
@@ -293,53 +485,27 @@ pub(crate) const NODE_LOCAL_WEB_KEYS: [&str; 7] = [
 /// Computes the digest of the *shared* projection of a persisted document.
 ///
 /// The applied document contains node-local settings merged back from this
-/// node (`[ha]`, identity/data_dir, listener/TLS/ACME identity, web bind
-/// settings, MikroTik credentials and per-client secrets). A local edit to
+/// node (`[ha]`, identity/data_dir/logging, listener/TLS/ACME identity, web
+/// bind settings, MikroTik credentials and per-client secrets). A local edit to
 /// those fields must not force a full re-apply; a change to shared state
 /// (upstreams, filtering, shared runtime policy) must. The watermark stores
 /// this projection digest instead of the raw document digest.
+///
+/// The projection is built by [`shared_config_projection`], the same function
+/// [`shared_config_diff`] uses, so the drift detector and the edit-time
+/// read-only gate cannot disagree about the shared/node-local boundary.
 ///
 /// An unparseable document falls back to the raw digest so a corrupt file still
 /// compares as drifted (and then fails validation on re-apply rather than being
 /// silently accepted).
 #[must_use]
 pub fn shared_config_digest(document: &str) -> String {
-    let Ok(mut table) = document.parse::<toml::Table>() else {
-        return config_digest(document);
-    };
-
-    table.remove("ha");
-    table.remove("tls");
-    table.remove("acme");
-
-    if let Some(server) = table.get_mut("server").and_then(toml::Value::as_table_mut) {
-        server.remove("instance_name");
-        server.remove("data_dir");
-    }
-    if let Some(dns) = table.get_mut("dns").and_then(toml::Value::as_table_mut) {
-        dns.remove("bind");
-        dns.remove("tls");
-    }
-    if let Some(web) = table.get_mut("web").and_then(toml::Value::as_table_mut) {
-        for key in NODE_LOCAL_WEB_KEYS {
-            web.remove(key);
+    match shared_config_projection(document) {
+        Ok(table) => {
+            toml::to_string(&table).map_or_else(|_| config_digest(document), |s| config_digest(&s))
         }
+        Err(_) => config_digest(document),
     }
-    let empty_integrations = table
-        .get_mut("integrations")
-        .and_then(toml::Value::as_table_mut)
-        .is_some_and(|integrations| {
-            integrations.remove("mikrotik");
-            integrations.is_empty()
-        });
-    if empty_integrations {
-        table.remove("integrations");
-    }
-    if let Some(clients) = table.get_mut("clients").and_then(toml::Value::as_table_mut) {
-        clients.remove("client_id_secrets");
-    }
-
-    toml::to_string(&table).map_or_else(|_| config_digest(document), |s| config_digest(&s))
 }
 
 /// Extracts the signed payload hash from a `ConfigPush` envelope.
@@ -906,6 +1072,7 @@ password = "mikrotik_secret_password"
 role = "slave"
 instance_name = "slave-a"
 data_dir = "/var/lib/sito"
+log_level = "info"
 
 [ha]
 master_url = "wss://master:8953"
@@ -932,10 +1099,12 @@ token = "node-token"
 "#;
         let digest = shared_config_digest(base);
 
-        // Node-local edits: identity, [ha], listener/TLS, web bind, MikroTik
-        // credentials and per-client secrets.
+        // Node-local edits: identity, role, logging, [ha], listener/TLS, web
+        // bind, MikroTik credentials and per-client secrets.
         let node_local = base
             .replace("slave-a", "slave-renamed")
+            .replace("role = \"slave\"", "role = \"master\"")
+            .replace("log_level = \"info\"", "log_level = \"debug\"")
             .replace("/var/lib/sito", "/srv/sito")
             .replace("wss://master:8953", "wss://other-master:8953")
             .replace("0.0.0.0:53", "127.0.0.1:5353")
@@ -953,7 +1122,6 @@ token = "node-token"
         // Shared-field edits must change the projection digest.
         for shared_edit in [
             base.replace("9.9.9.9", "1.1.1.1"),
-            base.replace("role = \"slave\"", "role = \"master\""),
             format!("{base}\n[filtering]\ncustom_rules = [\"||blocked.example^\"]\n"),
         ] {
             assert_ne!(
@@ -962,6 +1130,173 @@ token = "node-token"
                 "a shared-field edit must be detected as drift"
             );
         }
+    }
+
+    const SHARED_DIFF_BASE: &str = r#"config_version = 2
+[server]
+role = "slave"
+instance_name = "slave-a"
+data_dir = "/var/lib/sito"
+log_level = "info"
+
+[ha]
+master_url = "wss://master:8953"
+
+[upstream]
+servers = ["9.9.9.9"]
+
+[dns]
+bind = ["0.0.0.0:53"]
+
+[dns.tls]
+cert = "/node/local.crt"
+
+[web]
+bind = "127.0.0.1"
+port = 8080
+public_url = "https://dns-a.example"
+
+[tls]
+cert = "/node/cert.pem"
+key = "/node/key.pem"
+
+[acme]
+enabled = true
+email = "admin@example.com"
+
+[filtering]
+enabled = true
+custom_rules = ["||ads.example^"]
+
+[clients.client_id_secrets]
+laptop = "node-secret"
+
+[integrations.mikrotik]
+host = "192.168.88.1"
+token = "node-token"
+"#;
+
+    /// Formatting-only rewrites and node-local edits are not shared changes.
+    #[test]
+    fn test_shared_config_diff_is_empty_for_formatting_and_node_local_edits() {
+        assert!(
+            shared_config_diff(SHARED_DIFF_BASE, SHARED_DIFF_BASE).is_empty(),
+            "an identical document has no shared changes"
+        );
+
+        // Re-serialize with different whitespace/comments: still semantic.
+        let reformatted = SHARED_DIFF_BASE
+            .replace("role = \"slave\"", "role    =    \"slave\"")
+            .replace("[upstream]", "# a comment\n[upstream]");
+        assert!(
+            shared_config_diff(SHARED_DIFF_BASE, &reformatted).is_empty(),
+            "formatting-only differences must not count as shared changes"
+        );
+
+        let node_local = SHARED_DIFF_BASE
+            .replace("slave-a", "slave-renamed")
+            .replace("/var/lib/sito", "/srv/sito")
+            .replace("log_level = \"info\"", "log_level = \"debug\"")
+            .replace("wss://master:8953", "wss://other-master:8953")
+            .replace("0.0.0.0:53", "127.0.0.1:5353")
+            .replace("/node/local.crt", "/etc/other.crt")
+            .replace("127.0.0.1", "0.0.0.0")
+            .replace("8080", "9090")
+            .replace("https://dns-a.example", "https://dns-b.example")
+            .replace("/node/cert.pem", "/etc/other-cert.pem")
+            .replace("/node/key.pem", "/etc/other-key.pem")
+            .replace("admin@example.com", "other@example.com")
+            .replace("node-secret", "rotated-secret")
+            .replace("node-token", "rotated-token");
+        assert!(
+            shared_config_diff(SHARED_DIFF_BASE, &node_local).is_empty(),
+            "node-local edits must be allowed on a slave: {:?}",
+            shared_config_diff(SHARED_DIFF_BASE, &node_local)
+        );
+
+        // Removing a section that only contains node-local values must also be
+        // node-local (an emptied section is not a shared change).
+        let removed_sections = SHARED_DIFF_BASE
+            .replace("[dns.tls]\ncert = \"/node/local.crt\"\n\n", "")
+            .replace("[tls]\ncert = \"/node/cert.pem\"\nkey = \"/node/key.pem\"\n\n", "")
+            .replace("[acme]\nenabled = true\nemail = \"admin@example.com\"\n\n", "")
+            .replace(
+                "[web]\nbind = \"127.0.0.1\"\nport = 8080\npublic_url = \"https://dns-a.example\"\n\n",
+                "",
+            )
+            .replace(
+                "[clients.client_id_secrets]\nlaptop = \"node-secret\"\n\n",
+                "",
+            );
+        assert!(
+            shared_config_diff(SHARED_DIFF_BASE, &removed_sections).is_empty(),
+            "removing node-local-only sections must be allowed: {:?}",
+            shared_config_diff(SHARED_DIFF_BASE, &removed_sections)
+        );
+    }
+
+    /// Shared policy changes are reported by their dotted path, and a mixed
+    /// edit reports only the shared part.
+    #[test]
+    fn test_shared_config_diff_reports_shared_paths() {
+        let shared = SHARED_DIFF_BASE.replace("9.9.9.9", "1.1.1.1");
+        assert_eq!(
+            shared_config_diff(SHARED_DIFF_BASE, &shared),
+            vec!["upstream.servers".to_string()]
+        );
+
+        let filtering = SHARED_DIFF_BASE.replace(
+            "custom_rules = [\"||ads.example^\"]",
+            "custom_rules = [\"||ads.example^\", \"||tracker.example^\"]",
+        );
+        assert_eq!(
+            shared_config_diff(SHARED_DIFF_BASE, &filtering),
+            vec!["filtering.custom_rules".to_string()]
+        );
+
+        let mixed = shared
+            .replace("log_level = \"info\"", "log_level = \"trace\"")
+            .replace("9.9.9.9", "1.1.1.1");
+        assert_eq!(
+            shared_config_diff(SHARED_DIFF_BASE, &mixed),
+            vec!["upstream.servers".to_string()],
+            "mixed edits must name the shared paths only"
+        );
+
+        // A removed and an added shared table are both detected.
+        let removed = SHARED_DIFF_BASE
+            .lines()
+            .filter(|line| !line.starts_with("custom_rules"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shared_config_diff(SHARED_DIFF_BASE, &removed)
+                .contains(&"filtering.custom_rules".to_string())
+        );
+
+        let added = SHARED_DIFF_BASE.replace(
+            "enabled = true\ncustom_rules = [\"||ads.example^\"]",
+            "enabled = true\ncustom_rules = [\"||ads.example^\"]\n\n[privacy]\nanonymize_querylog = true",
+        );
+        assert!(
+            shared_config_diff(SHARED_DIFF_BASE, &added).contains(&"privacy".to_string()),
+            "an added shared table must be reported: {:?}",
+            shared_config_diff(SHARED_DIFF_BASE, &added)
+        );
+    }
+
+    /// The diff is fail-closed: a document the sanitizer cannot parse is never
+    /// classified as node-local-only.
+    #[test]
+    fn test_shared_config_diff_fails_closed_on_unparseable_documents() {
+        assert_eq!(
+            shared_config_diff("not = [valid", SHARED_DIFF_BASE),
+            vec![SHARED_DIFF_UNPARSEABLE.to_string()]
+        );
+        assert_eq!(
+            shared_config_diff(SHARED_DIFF_BASE, "not = [valid"),
+            vec![SHARED_DIFF_UNPARSEABLE.to_string()]
+        );
     }
 
     #[test]
@@ -1205,9 +1540,9 @@ slave_token = "cluster-token-value"
             refresh_hours: Some(12),
         }];
         config.filtering.custom_rules = vec!["||custom.example^".to_string()];
-        config.rewrites = Some(
-            toml::from_str("[rewrite]\nexample = \"target.example\"").expect("rewrites table"),
-        );
+        config.rewrites = Some(toml::Value::Table(
+            toml::from_str("auto_ptr = true\nttl = 60\nentries = []\n").expect("rewrites table"),
+        ));
         let raw = toml::to_string_pretty(&config).expect("serialize config");
 
         let bundle = build_config_bundle(&config, &raw, 1, 0, &[]).expect("build the bundle");
@@ -1271,6 +1606,36 @@ ids = ["10.0.0.5"]
     }
 
     #[test]
+    fn test_bundle_rejects_raw_toml_that_differs_from_live_config() {
+        let mut config_a = sito_core::config::Config::default();
+        config_a.server.role = "master".to_string();
+        config_a.filtering.custom_rules = vec!["||ads.example^".to_string()];
+        let toml_a = toml::to_string_pretty(&config_a).expect("serialize config A");
+
+        // The live config moved on but the document on disk did not: the bundle
+        // must not pair the new structured fields with the old TOML.
+        let mut live_b = config_a.clone();
+        live_b
+            .filtering
+            .custom_rules
+            .push("||tracker.example^".to_string());
+
+        let err = build_config_bundle(&live_b, &toml_a, 1, 0, &[])
+            .expect_err("a stale document must not be published");
+
+        match err {
+            HaError::Validation { field, reason } => {
+                assert_eq!(field, "config_toml");
+                assert!(
+                    reason.contains("does not match"),
+                    "reason must explain the mismatch: {reason}"
+                );
+            }
+            other => panic!("expected a config_toml validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn build_config_bundle_rejects_an_empty_document() {
         let config = sito_core::config::Config::default();
 
@@ -1291,19 +1656,203 @@ ids = ["10.0.0.5"]
 
     #[test]
     fn build_config_bundle_scans_the_final_bundle_json_for_secrets() {
-        // The secret is only in the structured `custom_rules` field, not in the
-        // raw TOML: scanning the final bundle JSON is what must catch it.
-        let raw = "config_version = 2\n[server]\nrole = \"master\"\n";
-        let mut config =
-            sito_core::config::Config::from_toml_str(raw).expect("valid master config");
+        // The secret is carried in the structured `custom_rules` field. The
+        // document and the live config agree (required by the consistency
+        // guard); the final bundle JSON scan must still catch the material.
+        let mut config = sito_core::config::Config::default();
+        config.server.role = "master".to_string();
         config.filtering.custom_rules = vec!["secret-in-custom-rules-1234".to_string()];
+        let raw = toml::to_string_pretty(&config).expect("serialize the master config");
 
-        let err = build_config_bundle(&config, raw, 1, 0, &["secret-in-custom-rules-1234"])
+        let err = build_config_bundle(&config, &raw, 1, 0, &["secret-in-custom-rules-1234"])
             .expect_err("a known secret in the final bundle must fail the build");
 
         assert!(
             matches!(err, HaError::SecretLeak { .. }),
             "expected a secret-leak error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_ha_sanitizer_preserves_acl_and_strips_only_client_secrets() {
+        let master_toml = r#"
+config_version = 2
+
+[server]
+role = "master"
+instance_name = "master-prod"
+
+[clients]
+default_policy = "deny"
+
+[clients.acl]
+allow = ["192.168.1.0/24", "::1/128"]
+deny = ["192.168.1.128/25"]
+allow_entry_ids = false
+deny_response = "drop"
+
+[clients.client_id_secrets]
+tablet = "client_shared_secret_9876"
+"#;
+        let sanitized = sanitize_config_for_bundle(master_toml).unwrap();
+        for expected in [
+            "default_policy = \"deny\"",
+            "192.168.1.0/24",
+            "::1/128",
+            "192.168.1.128/25",
+            "allow_entry_ids = false",
+            "deny_response = \"drop\"",
+        ] {
+            assert!(
+                sanitized.contains(expected),
+                "shared ACL value {expected} must survive sanitization: {sanitized}"
+            );
+        }
+        assert!(!sanitized.contains("client_id_secrets"));
+        assert!(!sanitized.contains("client_shared_secret_9876"));
+
+        let parsed = sito_core::config::Config::from_toml_str(&sanitized)
+            .expect("sanitized ACL document must load as v2");
+        let clients = parsed
+            .clients
+            .as_ref()
+            .and_then(toml::Value::as_table)
+            .expect("clients table");
+        assert_eq!(
+            clients.get("default_policy").and_then(toml::Value::as_str),
+            Some("deny")
+        );
+        let acl = clients
+            .get("acl")
+            .and_then(toml::Value::as_table)
+            .expect("acl table");
+        assert_eq!(
+            acl.get("deny_response").and_then(toml::Value::as_str),
+            Some("drop")
+        );
+    }
+
+    /// F1: upstream weights are shared configuration and must travel in the
+    /// bundle, while node-local client secrets are still stripped.
+    #[test]
+    fn test_ha_sanitizer_replicates_upstream_weights_and_strips_client_secrets() {
+        let master_toml = r#"
+config_version = 2
+
+[server]
+role = "master"
+instance_name = "master-prod"
+
+[upstream]
+servers = ["tls://dns.quad9.net", "1.1.1.1"]
+weights = [3, 1]
+
+[[upstream.per_domain]]
+domains = ["lan"]
+servers = ["192.168.1.1", "192.168.1.2"]
+weights = [4, 1]
+
+[clients.client_id_secrets]
+tablet = "client_shared_secret_9876"
+"#;
+        let config = sito_core::config::Config::from_toml_str(master_toml)
+            .expect("weighted master config is valid");
+        let bundle =
+            build_config_bundle(&config, master_toml, 4, 1, &[]).expect("weighted bundle builds");
+
+        assert!(
+            bundle.config_toml.contains("weights") && bundle.config_toml.contains('3'),
+            "shared upstream weights must be in the bundle: {}",
+            bundle.config_toml
+        );
+        assert!(
+            !bundle.config_toml.contains("client_id_secrets")
+                && !bundle.config_toml.contains("client_shared_secret_9876"),
+            "node-local client secrets must never travel: {}",
+            bundle.config_toml
+        );
+        let parsed = sito_core::config::Config::from_toml_str(&bundle.config_toml)
+            .expect("sanitized weighted bundle parses as config v2");
+        assert_eq!(parsed.server.role, "slave");
+        assert_eq!(parsed.upstream.weights, vec![3, 1]);
+        assert_eq!(
+            parsed.upstream.servers,
+            vec!["tls://dns.quad9.net", "1.1.1.1"]
+        );
+        assert_eq!(parsed.upstream.per_domain.len(), 1);
+        assert_eq!(parsed.upstream.per_domain[0].domains, vec!["lan"]);
+        assert_eq!(parsed.upstream.per_domain[0].weights, vec![4, 1]);
+        assert!(
+            bundle.config_toml.contains("per_domain"),
+            "shared per-domain rules must be in the bundle: {}",
+            bundle.config_toml
+        );
+    }
+
+    /// F1: per-client scoped upstream weights are shared configuration and
+    /// must travel in the bundle, while node-local client secrets remain
+    /// stripped.
+    #[test]
+    fn test_ha_sanitizer_replicates_per_client_weights_and_strips_secrets() {
+        let master_toml = r#"
+config_version = 2
+
+[server]
+role = "master"
+instance_name = "master-prod"
+
+[upstream]
+servers = ["1.1.1.1", "1.0.0.1"]
+weights = [3, 1]
+
+[clients]
+[[clients.entries]]
+name = "phone"
+use_global_upstreams = false
+upstreams = ["1.1.1.1", "9.9.9.9"]
+
+[clients.entries.upstream_weights]
+"9.9.9.9" = 20
+
+[clients.client_id_secrets]
+phone = "client_shared_secret_9876"
+"#;
+        let config = sito_core::config::Config::from_toml_str(master_toml)
+            .expect("weighted per-client config is valid");
+        let bundle = build_config_bundle(&config, master_toml, 4, 1, &[])
+            .expect("per-client weighted bundle builds");
+
+        assert!(
+            bundle.config_toml.contains("upstream_weights")
+                && bundle.config_toml.contains("9.9.9.9"),
+            "per-client weights must be in the bundle: {}",
+            bundle.config_toml
+        );
+        assert!(
+            !bundle.config_toml.contains("client_id_secrets")
+                && !bundle.config_toml.contains("client_shared_secret_9876"),
+            "node-local client secrets must never travel: {}",
+            bundle.config_toml
+        );
+        let parsed = sito_core::config::Config::from_toml_str(&bundle.config_toml)
+            .expect("sanitized per-client weighted bundle parses as config v2");
+        let clients = parsed
+            .clients
+            .as_ref()
+            .and_then(toml::Value::as_table)
+            .expect("structured clients are replicated");
+        assert!(clients.get("client_id_secrets").is_none());
+        let entries = clients
+            .get("entries")
+            .and_then(toml::Value::as_array)
+            .expect("client entries");
+        let weights = entries[0]
+            .get("upstream_weights")
+            .and_then(toml::Value::as_table)
+            .expect("per-client weights survive the bundle");
+        assert_eq!(
+            weights.get("9.9.9.9").and_then(toml::Value::as_integer),
+            Some(20)
         );
     }
 

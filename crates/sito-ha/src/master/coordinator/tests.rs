@@ -117,8 +117,11 @@ fn test_state_persists_and_restores_across_restart() {
     assert!(second.update_bundle(test_bundle(2)).is_err());
     assert_eq!(second.update_bundle(test_bundle(3)).unwrap(), 3);
 
-    // Corrupt state is moved aside and treated as absent.
-    std::fs::write(&state_path, "not-json").unwrap();
+    // Corrupt state is left byte-for-byte in place and refused; the sequence
+    // is never reset silently. The operator must restore a backup or re-seed
+    // explicitly.
+    let corrupt_bytes = b"not-json".to_vec();
+    std::fs::write(&state_path, &corrupt_bytes).unwrap();
     let third = MasterCoordinator::new(
         "test-master".to_string(),
         0,
@@ -126,7 +129,22 @@ fn test_state_persists_and_restores_across_restart() {
         sito_stats::MetricsRegistry::new("test", "test"),
     )
     .with_state_path(state_path.clone());
-    assert_eq!(third.restore_state().unwrap(), None);
+    let error = third
+        .restore_state()
+        .expect_err("corrupt state must fail closed, not reset the sequence");
+    assert!(
+        error.to_string().contains("corrupt HA state"),
+        "unexpected corrupt-state error: {error}"
+    );
+    assert!(
+        error.to_string().contains("left in place"),
+        "the corrupt-state error must say the file was left in place: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        corrupt_bytes,
+        "corrupt state must be left byte-for-byte in place"
+    );
     let corrupt_backups: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -137,12 +155,43 @@ fn test_state_persists_and_restores_across_restart() {
                 .starts_with("ha_state.corrupt.")
         })
         .collect();
-    assert_eq!(
-        corrupt_backups.len(),
-        1,
-        "corrupt state must be moved aside instead of deleted"
+    assert!(
+        corrupt_backups.is_empty(),
+        "corrupt state must not be renamed or backed up aside"
     );
-    assert_eq!(third.update_bundle(test_bundle(1)).unwrap(), 1);
+    assert_eq!(
+        third.get_current_version(),
+        0,
+        "a failed restore must not install a reset sequence"
+    );
+
+    // Simulate the systemd `Restart=on-failure` loop: the next start must see
+    // the same corrupt file and fail closed again instead of treating the
+    // state as absent and beginning a fresh sequence.
+    let fourth = MasterCoordinator::new(
+        "test-master".to_string(),
+        0,
+        Arc::new(Ed25519SigningKey::generate().unwrap()),
+        sito_stats::MetricsRegistry::new("test", "test"),
+    )
+    .with_state_path(state_path.clone());
+    let restart_error = fourth
+        .restore_state()
+        .expect_err("a restart loop must keep failing closed on the corrupt state");
+    assert!(
+        restart_error.to_string().contains("corrupt HA state"),
+        "unexpected corrupt-state error after restart: {restart_error}"
+    );
+    assert_eq!(
+        fourth.get_current_version(),
+        0,
+        "a failed restore after restart must not install a reset sequence"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        corrupt_bytes,
+        "corrupt state must still be in place after the failed restart"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -164,6 +213,17 @@ fn test_restore_preserves_term_and_rejects_v1_state() {
         protocol_version: crate::protocol::PROTOCOL_VERSION,
         bundle: promoted,
         signing_key_pubkey: None,
+        publication_state: None,
+        published_version: None,
+        published_hash: None,
+        pending_hash: None,
+        promotion_origin: None,
+        lease_holder: None,
+        cluster_id: None,
+        node_id: None,
+        promoted_at_unix_ms: None,
+        last_applied_version: None,
+        last_applied_hash: None,
     };
     std::fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
     let restored = MasterCoordinator::new(
@@ -732,6 +792,343 @@ async fn test_master_replication_disabled_is_ready_and_explained() {
     );
 }
 
+fn install_slave(coordinator: &MasterCoordinator, instance: &str, synced_version: u64) {
+    let (tx, _rx) = mpsc::channel::<HaMessage>(1);
+    coordinator.slaves.lock().unwrap().insert(
+        instance.to_string(),
+        ActiveSlave {
+            instance: instance.to_string(),
+            remote_addr: "127.0.0.1:1000".parse().unwrap(),
+            synced_version,
+            last_ping: Instant::now(),
+            connected_at: Utc::now(),
+            last_stats: None,
+            sender: tx,
+            capabilities: vec![],
+            connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
+        },
+    );
+}
+
+#[test]
+fn test_no_slave_requirements_keeps_master_ready_without_slaves() {
+    let coordinator = test_coordinator();
+    coordinator.mark_replication_ready();
+    let readiness = coordinator.readiness();
+    assert!(
+        readiness.ready,
+        "the default policy must not require slaves: {readiness:?}"
+    );
+    assert!(readiness.reason.is_none());
+}
+
+#[test]
+fn test_require_slaves_without_slaves_is_not_ready() {
+    let coordinator = test_coordinator().with_slave_requirements(true, false);
+    coordinator.mark_replication_ready();
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready);
+    assert_eq!(
+        readiness.reason.as_deref(),
+        Some("HA requires at least one synced slave (0/0 connected)")
+    );
+}
+
+#[test]
+fn test_require_slaves_with_one_synced_slave_is_ready() {
+    let coordinator = test_coordinator().with_slave_requirements(true, false);
+    coordinator.mark_replication_ready();
+    install_slave(&coordinator, "slave-1", coordinator.get_current_version());
+    let readiness = coordinator.readiness();
+    assert!(readiness.ready, "one synced slave satisfies the policy");
+    assert!(readiness.reason.is_none());
+}
+
+#[test]
+fn test_require_slaves_with_only_behind_slaves_is_not_ready() {
+    let coordinator = test_coordinator().with_slave_requirements(true, false);
+    coordinator.mark_replication_ready();
+    let current = coordinator.get_current_version();
+    install_slave(&coordinator, "slave-1", current.saturating_sub(1));
+    install_slave(&coordinator, "slave-2", 0);
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready);
+    assert_eq!(
+        readiness.reason.as_deref(),
+        Some("HA requires at least one synced slave (0/2 connected)")
+    );
+}
+
+#[test]
+fn test_require_slaves_is_ready_when_any_slave_is_synced() {
+    let coordinator = test_coordinator().with_slave_requirements(true, false);
+    coordinator.mark_replication_ready();
+    let current = coordinator.get_current_version();
+    install_slave(&coordinator, "slave-1", current);
+    install_slave(&coordinator, "slave-2", current.saturating_sub(1));
+    assert!(
+        coordinator.readiness().ready,
+        "require_slaves needs one synced slave, not all of them"
+    );
+}
+
+#[test]
+fn test_require_slaves_treats_diverged_current_slave_as_unsynced() {
+    let coordinator = test_coordinator().with_slave_requirements(true, false);
+    coordinator.mark_replication_ready();
+    let current = coordinator.get_current_version();
+    install_slave(&coordinator, "slave-1", current);
+    coordinator.mark_diverged(
+        DivergenceKind::Term,
+        "slave-1",
+        current,
+        1,
+        "newer term".to_string(),
+    );
+    let readiness = coordinator.readiness();
+    assert!(
+        !readiness.ready,
+        "a latched divergence must override an equal version"
+    );
+    assert_eq!(
+        readiness.reason.as_deref(),
+        Some("HA requires at least one synced slave (0/1 connected)")
+    );
+}
+
+#[test]
+fn test_require_all_slaves_without_slaves_is_not_ready() {
+    let coordinator = test_coordinator().with_slave_requirements(false, true);
+    coordinator.mark_replication_ready();
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready);
+    assert_eq!(
+        readiness.reason.as_deref(),
+        Some("HA requires all slaves synced (0/0 synced)")
+    );
+}
+
+#[test]
+fn test_require_all_slaves_with_all_synced_is_ready() {
+    let coordinator = test_coordinator().with_slave_requirements(false, true);
+    coordinator.mark_replication_ready();
+    let current = coordinator.get_current_version();
+    install_slave(&coordinator, "slave-1", current);
+    install_slave(&coordinator, "slave-2", current);
+    let readiness = coordinator.readiness();
+    assert!(readiness.ready);
+    assert!(readiness.reason.is_none());
+}
+
+#[test]
+fn test_require_all_slaves_with_one_behind_is_not_ready() {
+    let coordinator = test_coordinator().with_slave_requirements(false, true);
+    coordinator.mark_replication_ready();
+    let current = coordinator.get_current_version();
+    install_slave(&coordinator, "slave-1", current);
+    install_slave(&coordinator, "slave-2", current.saturating_sub(1));
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready);
+    assert_eq!(
+        readiness.reason.as_deref(),
+        Some("HA requires all slaves synced (1/2 synced)")
+    );
+}
+
+#[test]
+fn test_mixed_version_acl_capability_is_required_only_for_deny() {
+    // An allow-policy cluster stays ready with a legacy peer.
+    let allow = test_coordinator().with_acl_enforcement(false);
+    allow.mark_replication_ready();
+    install_slave(&allow, "legacy-slave", allow.get_current_version());
+    assert!(
+        allow.readiness().ready,
+        "allow-policy clusters may keep legacy peers"
+    );
+
+    // A deny-enforcing master reports the missing capability.
+    let deny = test_coordinator().with_acl_enforcement(true);
+    deny.mark_replication_ready();
+    install_slave(&deny, "legacy-slave", deny.get_current_version());
+    let readiness = deny.readiness();
+    assert!(!readiness.ready);
+    let reason = readiness.reason.unwrap_or_default();
+    assert!(
+        reason.contains("acl_capability_missing") && reason.contains("legacy-slave"),
+        "mixed-version deny must name acl_capability_missing: {reason}"
+    );
+
+    // Advertising `client_acl` clears it.
+    {
+        let mut slaves = sito_core::sync::lock_or_recover(&deny.slaves);
+        slaves
+            .get_mut("legacy-slave")
+            .expect("installed slave")
+            .capabilities
+            .push(crate::protocol::CAPABILITY_CLIENT_ACL.to_string());
+    }
+    assert!(
+        deny.readiness().ready,
+        "an ACL-aware peer satisfies the deny readiness gate"
+    );
+}
+
+#[test]
+fn test_mixed_version_promotion_capability_is_required_only_when_enabled() {
+    // Promotion disabled: a legacy v2 peer without `have_bundle_hash` is fine.
+    let off = test_coordinator().with_promotion_enabled(false);
+    off.mark_replication_ready();
+    install_slave(&off, "legacy-slave", off.get_current_version());
+    assert!(
+        off.readiness().ready,
+        "promotion-disabled clusters may keep legacy peers"
+    );
+
+    // Promotion enabled: the peer must advertise the hash capability.
+    let on = test_coordinator().with_promotion_enabled(true);
+    on.mark_replication_ready();
+    install_slave(&on, "legacy-slave", on.get_current_version());
+    let readiness = on.readiness();
+    assert!(!readiness.ready);
+    let reason = readiness.reason.unwrap_or_default();
+    assert!(
+        reason.contains("promotion_peer_capability_missing") && reason.contains("legacy-slave"),
+        "promotion must name the missing peer capability: {reason}"
+    );
+    let summary = on
+        .slaves
+        .lock()
+        .unwrap()
+        .get("legacy-slave")
+        .expect("installed slave")
+        .to_summary(on.get_current_version(), false);
+    assert!(!summary.bundle_hash_known);
+
+    // Advertising the hash clears both the readiness reason and the summary flag.
+    {
+        let mut slaves = sito_core::sync::lock_or_recover(&on.slaves);
+        slaves
+            .get_mut("legacy-slave")
+            .expect("installed slave")
+            .have_bundle_hash = Some("ab".repeat(32));
+    }
+    assert!(
+        on.readiness().ready,
+        "a hash-capable peer satisfies the promotion readiness gate"
+    );
+    let summary = on
+        .slaves
+        .lock()
+        .unwrap()
+        .get("legacy-slave")
+        .expect("installed slave")
+        .to_summary(on.get_current_version(), false);
+    assert!(summary.bundle_hash_known);
+}
+
+#[test]
+fn test_per_slave_ack_history_is_bounded_and_exposed() {
+    let coordinator = test_coordinator();
+    coordinator.mark_replication_ready();
+    install_slave(&coordinator, "slave-1", 0);
+
+    for version in 1..=10 {
+        let ack = HaMessage::Ack {
+            version,
+            term: 0,
+            applied: true,
+            conflict: None,
+            error: None,
+        }
+        .to_json()
+        .unwrap();
+        assert!(coordinator.process_slave_msg("slave-1", 1, &ack));
+    }
+
+    let slaves = coordinator.list_slaves();
+    assert_eq!(slaves.len(), 1);
+    let history = &slaves[0].recent_acks;
+    assert_eq!(history.len(), 8, "history must be bounded");
+    assert_eq!(history.first().unwrap().version, 3);
+    assert_eq!(history.last().unwrap().version, 10);
+    assert!(history.iter().all(|record| record.applied));
+}
+
+#[test]
+fn test_require_all_slaves_implies_require_slaves() {
+    // Only require_all_slaves is set: with no slaves it must still fail, so
+    // the stricter flag cannot be satisfied by the laxer default.
+    let coordinator = test_coordinator().with_slave_requirements(false, true);
+    coordinator.mark_replication_ready();
+    assert!(!coordinator.readiness().ready);
+}
+
+#[test]
+fn test_slave_requirement_policy_is_shared_with_coordinator_clones() {
+    // `spawn_master_server` applies the policy to a clone; the API/health
+    // reader holds a clone made before that, so the policy must be shared.
+    let observer = test_coordinator();
+    let coordinator = observer.clone().with_slave_requirements(true, false);
+    coordinator.mark_replication_ready();
+    let readiness = observer.readiness();
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("at least one synced slave")),
+        "the clone must observe the configured policy: {readiness:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_master_server_applies_slave_requirements_from_config() {
+    let coordinator = test_coordinator();
+    let observer = coordinator.clone();
+    let port = sito_test_support::reserve_port_number().unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_master_server(
+        HaConfig {
+            replication_port: port,
+            listen_addr: "127.0.0.1".to_string(),
+            allow_insecure_ws: true,
+            slave_token: Some("tok".to_string()),
+            require_slaves: true,
+            ..Default::default()
+        },
+        coordinator,
+        shutdown_rx,
+    );
+
+    let mut readiness = observer.readiness();
+    for _ in 0..50 {
+        if readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("at least one synced slave"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        readiness = observer.readiness();
+    }
+    assert!(
+        !readiness.ready,
+        "require_slaves must gate the listener-ready master: {readiness:?}"
+    );
+    assert_eq!(
+        readiness.reason.as_deref(),
+        Some("HA requires at least one synced slave (0/0 connected)")
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}
+
 #[tokio::test]
 async fn test_broadcast_falls_back_to_async_delivery_when_queue_full() {
     let coordinator = test_coordinator();
@@ -752,6 +1149,9 @@ async fn test_broadcast_falls_back_to_async_delivery_when_queue_full() {
             sender: tx.clone(),
             capabilities: vec!["stats-v1".to_string()],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -789,6 +1189,9 @@ async fn test_broadcast_respects_per_slave_queue_byte_budget() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
     // Pretend the session has a full byte budget queued even though the
@@ -964,6 +1367,7 @@ async fn test_reconnect_resets_per_slave_queue_accounting() {
         token: None,
         role: Some("slave".to_string()),
         protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
     };
     client_ws
         .send(WsMessage::Text(hello.to_json().unwrap().into()))
@@ -1179,6 +1583,9 @@ async fn test_pending_coalesced_task_does_not_charge_reconnected_session() {
             sender: old_tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
     let old_key = ("slave-1".to_string(), 1);
@@ -1228,6 +1635,9 @@ async fn test_pending_coalesced_task_does_not_charge_reconnected_session() {
                 sender: new_tx,
                 capabilities: vec![],
                 connection_id: 2,
+                have_term: 0,
+                have_version: 0,
+                have_bundle_hash: None,
             },
         );
     }
@@ -1298,6 +1708,7 @@ async fn test_master_pong_watchdog_marks_stale_and_pong_refreshes() {
             token: None,
             role: Some("slave".to_string()),
             protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+            have_bundle_hash: None,
         },
     )
     .expect("a v2 slave must be admitted");
@@ -1373,6 +1784,9 @@ fn test_publish_history_is_capped_and_evicted_fork_ack_is_ignored() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -1426,6 +1840,9 @@ async fn test_publish_outcome_reports_connected_closed_and_queued() {
             sender,
             capabilities: vec![],
             connection_id,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         }
     }
 
@@ -1569,6 +1986,9 @@ fn test_unregister_superseded_session_keeps_live_entry() {
         sender,
         capabilities: vec![],
         connection_id,
+        have_term: 0,
+        have_version: 0,
+        have_bundle_hash: None,
     };
 
     coordinator
@@ -1613,6 +2033,9 @@ async fn test_stale_repushes_are_cleaned_up_on_disconnect() {
             sender: tx,
             capabilities: vec![],
             connection_id: 7,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -1714,6 +2137,7 @@ async fn test_ahead_slave_same_term_does_not_seed_or_rebase() {
         token: None,
         role: Some("slave".to_string()),
         protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
     };
     client_ws
         .send(WsMessage::Text(hello.to_json().unwrap().into()))
@@ -1810,6 +2234,9 @@ async fn test_slave_ahead_ack_marks_diverged_without_republishing() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -1866,6 +2293,9 @@ async fn test_same_version_fork_ack_marks_divergence_and_unsyncs_slave() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -1914,6 +2344,9 @@ async fn test_two_slaves_both_record_fork_for_same_published_envelope() {
                 sender: tx,
                 capabilities: vec![],
                 connection_id,
+                have_term: 0,
+                have_version: 0,
+                have_bundle_hash: None,
             },
         );
     }
@@ -1967,6 +2400,9 @@ async fn test_term_divergence_survives_other_slave_and_clears_on_own_ack() {
             sender: tx_a,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
     let (tx_b, _rx_b) = mpsc::channel::<HaMessage>(8);
@@ -1982,6 +2418,9 @@ async fn test_term_divergence_survives_other_slave_and_clears_on_own_ack() {
             sender: tx_b,
             capabilities: vec![],
             connection_id: 2,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -2070,6 +2509,9 @@ async fn test_fork_divergence_does_not_block_publishing_and_clears_on_accept() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
     let (other_tx, mut other_rx) = mpsc::channel::<HaMessage>(8);
@@ -2085,6 +2527,9 @@ async fn test_fork_divergence_does_not_block_publishing_and_clears_on_accept() {
             sender: other_tx,
             capabilities: vec![],
             connection_id: 2,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -2160,6 +2605,9 @@ async fn test_fabricated_fork_ack_without_matching_push_is_ignored() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -2213,6 +2661,9 @@ async fn test_same_term_ahead_divergence_clears_only_on_slave_ack() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -2274,6 +2725,9 @@ async fn test_ack_from_newer_term_marks_master_stale() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -2343,6 +2797,7 @@ async fn test_hello_from_newer_term_rejects_stale_master() {
         token: None,
         role: Some("slave".to_string()),
         protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
     };
     client_ws
         .send(WsMessage::Text(hello.to_json().unwrap().into()))
@@ -2430,6 +2885,9 @@ fn test_unregister_removes_divergence_metric_series() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
     coordinator.mark_diverged(
@@ -2477,6 +2935,9 @@ fn test_disconnected_divergence_is_never_recreated() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
     coordinator.mark_diverged(
@@ -2502,6 +2963,9 @@ fn test_disconnected_divergence_is_never_recreated() {
             sender: tx,
             capabilities: vec![],
             connection_id: 2,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
     coordinator.mark_diverged(
@@ -2536,6 +3000,9 @@ fn test_slave_summary_flags_diverged_slave() {
         sender: mpsc::channel::<HaMessage>(1).0,
         capabilities: vec![],
         connection_id: 1,
+        have_term: 0,
+        have_version: 0,
+        have_bundle_hash: None,
     };
     let diverged = entry.to_summary(5, false);
     assert!(diverged.diverged);
@@ -2557,6 +3024,227 @@ fn test_slave_summary_flags_diverged_slave() {
 }
 
 #[tokio::test]
+async fn test_master_refuses_plaintext_without_opt_in() {
+    let port = sito_test_support::reserve_port_number().unwrap();
+    let coordinator = test_coordinator().with_token(Some("tok".to_string()));
+    let master_cfg = HaConfig {
+        replication_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        slave_token: Some("tok".to_string()),
+        allow_insecure_ws: false,
+        ..Default::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_master_server(master_cfg, coordinator.clone(), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let readiness = coordinator.readiness();
+    assert!(
+        !readiness.ready,
+        "a master without TLS must not report ready: {readiness:?}"
+    );
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("allow_insecure_ws")),
+        "the readiness reason must name the opt-in: {readiness:?}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "no listener (and therefore no plaintext port) may be opened"
+    );
+    assert!(
+        handle.is_finished(),
+        "the listener task must exit instead of waiting in plaintext mode"
+    );
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_master_refuses_plaintext_with_pins_even_when_opted_in() {
+    let port = sito_test_support::reserve_port_number().unwrap();
+    let coordinator = test_coordinator().with_token(Some("tok".to_string()));
+    let master_cfg = HaConfig {
+        replication_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        slave_token: Some("tok".to_string()),
+        pinned_slave_fingerprints: vec!["blake3:abc123".to_string()],
+        allow_insecure_ws: true,
+        ..Default::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_master_server(master_cfg, coordinator.clone(), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready, "{readiness:?}");
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pin")),
+        "the refusal must name the unenforceable pin: {readiness:?}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "the listener must not silently drop pin verification"
+    );
+    assert!(handle.is_finished());
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_master_refuses_plaintext_without_token() {
+    let port = sito_test_support::reserve_port_number().unwrap();
+    let coordinator = test_coordinator();
+    let master_cfg = HaConfig {
+        replication_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        allow_insecure_ws: true,
+        slave_token: None,
+        ..Default::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_master_server(master_cfg, coordinator.clone(), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready, "{readiness:?}");
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("slave_token")),
+        "the refusal must name the missing token: {readiness:?}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "a tokenless plaintext listener must not bind"
+    );
+    assert!(handle.is_finished());
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_master_refuses_plaintext_with_ca_even_when_opted_in() {
+    let port = sito_test_support::reserve_port_number().unwrap();
+    let coordinator = test_coordinator().with_token(Some("tok".to_string()));
+    let master_cfg = HaConfig {
+        replication_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        slave_token: Some("tok".to_string()),
+        ca: Some(std::path::PathBuf::from("/etc/sito/ca.crt")),
+        allow_insecure_ws: true,
+        ..Default::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_master_server(master_cfg, coordinator.clone(), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready, "{readiness:?}");
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pin/CA")),
+        "the refusal must name the unenforceable CA: {readiness:?}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "the listener must not silently drop CA verification"
+    );
+    assert!(handle.is_finished());
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_master_refuses_a_partial_cert_key_pair() {
+    let port = sito_test_support::reserve_port_number().unwrap();
+    let coordinator = test_coordinator();
+    let master_cfg = HaConfig {
+        replication_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        cert: Some(std::path::PathBuf::from("/etc/sito/master.crt")),
+        key: None,
+        allow_insecure_ws: true,
+        slave_token: Some("tok".to_string()),
+        ..Default::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_master_server(master_cfg, coordinator.clone(), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let readiness = coordinator.readiness();
+    assert!(!readiness.ready, "{readiness:?}");
+    assert!(
+        readiness
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("cert and key")),
+        "a partial TLS pair must not fall back to plaintext: {readiness:?}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    );
+    assert!(handle.is_finished());
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_master_with_tls_never_serves_plaintext_even_when_opted_in() {
+    let dir = std::env::temp_dir().join(format!(
+        "sito_ha_no_plaintext_downgrade_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let certs = crate::generate_ha_certs(&dir, true, true).unwrap();
+    let port = sito_test_support::reserve_port_number().unwrap();
+    let coordinator = test_coordinator().with_token(Some("tok".to_string()));
+    let master_cfg = HaConfig {
+        replication_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        cert: certs.master_cert_path.clone(),
+        key: certs.master_key_path.clone(),
+        pinned_slave_fingerprints: vec![certs.slave_fingerprint.clone().unwrap()],
+        slave_token: Some("tok".to_string()),
+        // Even an explicit plaintext opt-in must not downgrade a TLS listener.
+        allow_insecure_ws: true,
+        ..Default::default()
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_master_server(master_cfg, coordinator.clone(), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(coordinator.readiness().ready);
+
+    let plaintext = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")),
+    )
+    .await
+    .expect("the plaintext attempt must not hang");
+    assert!(
+        plaintext.is_err(),
+        "a TLS listener must not serve a plaintext WebSocket"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn test_master_rejects_v1_slave_and_keeps_listening() {
     let port = sito_test_support::reserve_port_number().unwrap();
     let coordinator = test_coordinator();
@@ -2564,6 +3252,7 @@ async fn test_master_rejects_v1_slave_and_keeps_listening() {
         replication_port: port,
         listen_addr: "127.0.0.1".to_string(),
         allow_insecure_ws: true,
+        slave_token: Some("tok".to_string()),
         ..Default::default()
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2614,9 +3303,10 @@ async fn test_master_rejects_v1_slave_and_keeps_listening() {
         have_version: 0,
         have_term: 0,
         capabilities: vec![],
-        token: None,
+        token: Some("tok".to_string()),
         role: Some("slave".to_string()),
         protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
     };
     ws2.send(WsMessage::Text(hello.to_json().unwrap().into()))
         .await
@@ -2667,6 +3357,7 @@ async fn test_master_rejects_oversized_websocket_hello() {
         token: Some("tok".to_string()),
         role: Some("slave".to_string()),
         protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
     };
     let _ = ws
         .send(WsMessage::Text(hello.to_json().unwrap().into()))
@@ -2728,6 +3419,17 @@ fn test_restore_rejects_u64_max_state_instead_of_freezing() {
         protocol_version: crate::protocol::PROTOCOL_VERSION,
         bundle: test_bundle(u64::MAX),
         signing_key_pubkey: None,
+        publication_state: None,
+        published_version: None,
+        published_hash: None,
+        pending_hash: None,
+        promotion_origin: None,
+        lease_holder: None,
+        cluster_id: None,
+        node_id: None,
+        promoted_at_unix_ms: None,
+        last_applied_version: None,
+        last_applied_hash: None,
     };
     std::fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
 
@@ -2777,6 +3479,7 @@ async fn test_hello_u64_max_does_not_seed_or_register() {
         token: None,
         role: Some("slave".to_string()),
         protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
     };
     client_ws
         .send(WsMessage::Text(hello.to_json().unwrap().into()))
@@ -2824,6 +3527,9 @@ async fn test_ack_u64_max_does_not_freeze_publishing() {
             sender: tx,
             capabilities: vec![],
             connection_id: 1,
+            have_term: 0,
+            have_version: 0,
+            have_bundle_hash: None,
         },
     );
 
@@ -2851,5 +3557,641 @@ async fn test_ack_u64_max_does_not_freeze_publishing() {
         coordinator.update_bundle(test_bundle(3)).unwrap(),
         3,
         "publishing must keep working after an implausible ACK"
+    );
+}
+
+#[test]
+fn hello_only_reconciliation_withholds_config_push_and_records_hash() {
+    let coordinator = test_coordinator();
+    coordinator.update_bundle(test_bundle(2)).unwrap();
+    coordinator.begin_hello_only();
+
+    let hello = HelloFields {
+        instance: "slave-1".to_string(),
+        have_version: 1,
+        have_term: 1,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: Some("ab".repeat(32)),
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:1000".parse().unwrap(), hello)
+        .expect("fresh v2 slave admitted");
+    let mut rx = session.register();
+    assert!(
+        rx.try_recv().is_err(),
+        "hello-only registration must not enqueue a ConfigPush"
+    );
+    coordinator.broadcast(&HaMessage::Ping { ts: 1 });
+    assert!(
+        rx.try_recv().is_err(),
+        "broadcasts during the reconcile window must be suppressed"
+    );
+
+    let reports = coordinator.hello_only_peer_reports();
+    let report = reports
+        .iter()
+        .find(|report| report.instance == "slave-1")
+        .expect("peer report is recorded");
+    assert_eq!(report.have_term, 1);
+    assert_eq!(report.have_version, 1);
+    assert_eq!(
+        report.have_bundle_hash.as_deref(),
+        Some("ab".repeat(32).as_str())
+    );
+
+    coordinator.end_hello_only();
+    let hello = HelloFields {
+        instance: "slave-2".to_string(),
+        have_version: 0,
+        have_term: 0,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:1001".parse().unwrap(), hello)
+        .expect("fresh v2 slave admitted");
+    let mut rx = session.register();
+    assert!(
+        rx.try_recv().is_ok(),
+        "after the window the normal push-on-Hello resumes"
+    );
+}
+
+#[test]
+fn normal_publish_preserves_promotion_published_baseline() {
+    use crate::promotion::state::{PromotionBookkeeping, PublicationBaseline};
+
+    let dir = std::env::temp_dir().join(format!(
+        "sito_coord_promotion_state_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let path = dir.join("ha_state.toml");
+    let key = Arc::new(Ed25519SigningKey::generate().unwrap());
+    let coordinator = MasterCoordinator::new(
+        "test-master".to_string(),
+        1,
+        key.clone(),
+        sito_stats::MetricsRegistry::new("test", "test"),
+    )
+    .with_state_path(path.clone());
+    coordinator.set_promotion_bookkeeping(Some(PromotionBookkeeping::published(
+        PublicationBaseline::new(5, &"ab".repeat(32)).unwrap(),
+    )));
+    coordinator.update_bundle(test_bundle(6)).unwrap();
+
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value["published_version"], 6);
+    assert!(
+        value["published_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64)
+    );
+    assert_eq!(value["publication_state"], "published");
+
+    let restored = MasterCoordinator::new(
+        "test-master".to_string(),
+        1,
+        key,
+        sito_stats::MetricsRegistry::new("test", "test"),
+    )
+    .with_state_path(path.clone());
+    restored.restore_state().unwrap();
+    let bookkeeping = restored
+        .promotion_bookkeeping()
+        .expect("bookkeeping must survive a restart");
+    assert_eq!(bookkeeping.published_version, 6);
+    assert_eq!(bookkeeping.published_hash.len(), 64);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn durable_published_baseline_advances_only_after_broadcast() {
+    use crate::promotion::state::{PromotionBookkeeping, PublicationBaseline};
+
+    let dir = std::env::temp_dir().join(format!(
+        "sito_coord_persist_broadcast_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let path = dir.join("ha_state.toml");
+    let key = Arc::new(Ed25519SigningKey::generate().unwrap());
+    let coordinator = MasterCoordinator::new(
+        "test-master".to_string(),
+        1,
+        key,
+        sito_stats::MetricsRegistry::new("test", "test"),
+    )
+    .with_state_path(path.clone());
+    let baseline = "ab".repeat(32);
+    coordinator.set_promotion_bookkeeping(Some(PromotionBookkeeping::published(
+        PublicationBaseline::new(1, &baseline).unwrap(),
+    )));
+    let (tx, mut rx) = mpsc::channel::<HaMessage>(8);
+    coordinator.slaves.lock().unwrap().insert(
+        "slave-1".to_string(),
+        ActiveSlave {
+            instance: "slave-1".to_string(),
+            remote_addr: "127.0.0.1:1000".parse().unwrap(),
+            synced_version: 1,
+            last_ping: Instant::now(),
+            connected_at: Utc::now(),
+            last_stats: None,
+            sender: tx,
+            capabilities: vec![],
+            have_term: 0,
+            have_version: 1,
+            have_bundle_hash: Some(baseline.clone()),
+            connection_id: 1,
+        },
+    );
+    // Observe the state file between the pre-publish write and the broadcast.
+    let window = Arc::new(Mutex::new(None));
+    let window_hook = Arc::clone(&window);
+    let path_for_hook = path.clone();
+    coordinator.set_before_broadcast_hook(Box::new(move || {
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path_for_hook).unwrap()).unwrap();
+        *window_hook.lock().unwrap() = Some((
+            value["published_version"].as_u64().unwrap(),
+            value["publication_state"].as_str().unwrap().to_string(),
+        ));
+    }));
+
+    assert_eq!(
+        coordinator
+            .update_bundle_async(test_bundle(2))
+            .await
+            .unwrap(),
+        2
+    );
+    let (version, state) = window
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("hook ran inside the publish");
+    assert_eq!(
+        version, 1,
+        "the durable published baseline must not advance before the broadcast"
+    );
+    assert_eq!(state, "publishing");
+
+    // After the enqueue the durable baseline advances with the push.
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value["published_version"], 2);
+    assert_eq!(value["publication_state"], "published");
+    assert!(
+        matches!(rx.try_recv(), Ok(HaMessage::ConfigPush { version: 2, .. })),
+        "the slave must be enqueued the new version"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failed_second_persist_does_not_advance_the_durable_baseline() {
+    use crate::promotion::state::{PromotionBookkeeping, PublicationBaseline};
+
+    let dir = std::env::temp_dir().join(format!(
+        "sito_coord_persist_fail_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let path = dir.join("ha_state.toml");
+    let key = Arc::new(Ed25519SigningKey::generate().unwrap());
+    let coordinator = MasterCoordinator::new(
+        "test-master".to_string(),
+        1,
+        key,
+        sito_stats::MetricsRegistry::new("test", "test"),
+    )
+    .with_state_path(path.clone());
+    let baseline = "ab".repeat(32);
+    coordinator.set_promotion_bookkeeping(Some(PromotionBookkeeping::published(
+        PublicationBaseline::new(1, &baseline).unwrap(),
+    )));
+    // The first (pre-publish) state write succeeds; the durable published
+    // baseline update after the push fails.
+    coordinator.fail_state_write_after(1);
+    let error = coordinator
+        .update_bundle_async(test_bundle(2))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("injected"), "{error}");
+
+    // The durable state records the installed bundle as `publishing` above the
+    // old published baseline; it never claims version 2 was published.
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value["publication_state"], "publishing");
+    assert_eq!(value["published_version"], 1);
+    assert_eq!(value["published_hash"], baseline);
+    assert_eq!(value["bundle"]["version"], 2);
+    assert!(
+        value["pending_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64),
+        "the pending publish hash is durable for reconciliation: {value}"
+    );
+
+    // The in-memory baseline is restored to the pre-publish value: a renewal
+    // host reading it must see 1, never the uncommitted 2.
+    let bookkeeping = coordinator.promotion_bookkeeping().expect("bookkeeping");
+    assert_eq!(bookkeeping.published_version, 1);
+    assert_eq!(bookkeeping.published_hash, baseline);
+    assert_eq!(coordinator.get_current_version(), 2);
+
+    // A retry at 3 starts from the durable published baseline 1.
+    coordinator.fail_state_write_after(usize::MAX);
+    assert_eq!(
+        coordinator
+            .update_bundle_async(test_bundle(3))
+            .await
+            .unwrap(),
+        3
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value["publication_state"], "published");
+    assert_eq!(value["published_version"], 3);
+    assert_eq!(value["bundle"]["version"], 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hello_only_blocks_normal_publishes_before_reconciliation() {
+    let coordinator = test_coordinator();
+    coordinator.update_bundle(test_bundle(2)).unwrap();
+    coordinator.begin_hello_only();
+    let error = coordinator.update_bundle(test_bundle(3)).unwrap_err();
+    assert!(
+        error.to_string().contains("hello-only"),
+        "a normal publish during reconciliation must be refused: {error}"
+    );
+    assert_eq!(coordinator.get_current_version(), 2);
+    coordinator.end_hello_only();
+    assert_eq!(coordinator.update_bundle(test_bundle(3)).unwrap(), 3);
+}
+
+#[test]
+fn read_only_or_fenced_master_never_queues_a_push_for_an_inflight_hello() {
+    let coordinator = test_coordinator();
+    coordinator.update_bundle(test_bundle(2)).unwrap();
+    let hello = HelloFields {
+        instance: "inflight".to_string(),
+        have_version: 0,
+        have_term: 0,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:1000".parse().unwrap(), hello)
+        .expect("serving master admits the handshake");
+
+    // The handshake was admitted, but the node becomes read-only/fenced before
+    // registration. It must not enqueue the already-active push.
+    coordinator.mark_fenced();
+    coordinator.close_all_sessions();
+    assert!(!coordinator.is_serving());
+    let mut rx = session.register();
+    assert!(
+        rx.try_recv().is_err(),
+        "a fenced master must not push to an in-flight Hello"
+    );
+    coordinator.broadcast(&HaMessage::Ping { ts: 1 });
+    assert!(rx.try_recv().is_err());
+
+    // A new Hello after the fence is rejected outright.
+    let hello = HelloFields {
+        instance: "after-fence".to_string(),
+        have_version: 0,
+        have_term: 0,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: None,
+    };
+    let error = SessionMachine::admit(&coordinator, "127.0.0.1:1001".parse().unwrap(), hello)
+        .err()
+        .expect("fenced listener refuses new slave sessions");
+    assert!(error.contains("fenced"), "{error}");
+}
+
+#[test]
+fn hello_only_with_pushes_disabled_still_admits_and_reports_peers() {
+    use crate::promotion::PeerReport;
+    use crate::promotion::reconcile::{ReconcileDecision, ReconcileInput, evaluate};
+    use crate::promotion::state::PublicationBaseline;
+
+    let coordinator = test_coordinator();
+    coordinator.update_bundle(test_bundle(2)).unwrap();
+    // The runtime does this before entering hello-only: no pushes, but Hellos
+    // must still be admitted and registered.
+    coordinator.set_serving(false);
+    coordinator.allow_sessions();
+    coordinator.begin_hello_only();
+
+    let peer_hash = "ab".repeat(32);
+    let hello = HelloFields {
+        instance: "reconcile-peer".to_string(),
+        have_version: 1,
+        have_term: 1,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: Some(peer_hash.clone()),
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:1000".parse().unwrap(), hello)
+        .expect("hello-only must still admit a peer");
+    let mut rx = session.register();
+    assert!(
+        rx.try_recv().is_err(),
+        "hello-only must not queue the active push"
+    );
+
+    let reports = coordinator.hello_only_peer_reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].instance, "reconcile-peer");
+    assert_eq!(
+        reports[0].have_bundle_hash.as_deref(),
+        Some(peer_hash.as_str())
+    );
+
+    let witness = crate::witness::LeaseRecord {
+        schema: 1,
+        cluster_id: "home-dns".to_string(),
+        holder: "node-a/boot".to_string(),
+        node_id: "node-a".to_string(),
+        term: 1,
+        revision: 1,
+        version: 1,
+        bundle_hash: "cd".repeat(32),
+        acquired_unix_ms: 1,
+        expires_unix_ms: 2,
+    };
+    let baseline = PublicationBaseline::new(1, &"cd".repeat(32)).unwrap();
+    let input = ReconcileInput {
+        term: 2,
+        witness,
+        baseline: baseline.clone(),
+        publish_version: 2,
+        publication_state: sito_ha_types::status::PublicationState::Pending,
+        pending_hash: None,
+        peers: reports.clone(),
+    };
+    assert_eq!(
+        evaluate(&input),
+        ReconcileDecision::Abort(crate::promotion::acquisition::PromotionRefusal::ClusterForked),
+        "a real same-version/different-hash Hello must abort reconciliation"
+    );
+
+    let ahead = PeerReport {
+        instance: "ahead-peer".to_string(),
+        have_term: 1,
+        have_version: 3,
+        have_bundle_hash: Some("ef".repeat(32)),
+    };
+    let input = ReconcileInput {
+        peers: vec![ahead],
+        ..input
+    };
+    assert_eq!(
+        evaluate(&input),
+        ReconcileDecision::Abort(crate::promotion::acquisition::PromotionRefusal::CandidateBehind),
+        "a real ahead Hello must abort reconciliation"
+    );
+
+    // After the window the same registered peer must receive the first push.
+    coordinator.end_hello_only();
+    coordinator.set_serving(true);
+    let push = coordinator
+        .active_push
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("active push");
+    coordinator.broadcast(&push);
+    assert!(
+        matches!(rx.try_recv(), Ok(HaMessage::ConfigPush { version: 2, .. })),
+        "the registered reconciliation peer must receive the first publish"
+    );
+}
+
+#[test]
+fn late_ahead_hello_is_latched_synchronously_and_never_pushed() {
+    let coordinator = test_coordinator();
+    coordinator.update_bundle(test_bundle(2)).unwrap();
+    // A normal promotion runs hello-only through the reconcile window and then
+    // ends it; only afterwards is a new Hello "late".
+    coordinator.begin_hello_only();
+    coordinator.end_hello_only();
+    assert!(coordinator.is_serving());
+
+    let hello = HelloFields {
+        instance: "late-ahead".to_string(),
+        have_version: 3,
+        have_term: 0,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: Some("ef".repeat(32)),
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:2000".parse().unwrap(), hello)
+        .expect("authenticated v2 peer is admitted");
+    // Admission latches synchronously: registration (and therefore the active
+    // push on Hello) sees the latch and queues nothing.
+    assert!(coordinator.is_late_peer_latched("late-ahead"));
+    assert!(coordinator.is_diverged(), "the latched peer is diverged");
+    let mut rx = session.register();
+    assert!(
+        rx.try_recv().is_err(),
+        "a late ahead peer must not receive the active push at registration"
+    );
+    let reports = coordinator.take_late_peer_reports();
+    let report = reports
+        .iter()
+        .find(|report| report.instance == "late-ahead")
+        .expect("late ahead hello must be reported to the promotion engine");
+    assert_eq!(report.have_version, 3);
+    assert_eq!(report.have_term, 0);
+    assert_eq!(
+        report.have_bundle_hash.as_deref(),
+        Some("ef".repeat(32).as_str())
+    );
+
+    // A broadcast must not queue anything for the latched peer.
+    let push = coordinator
+        .active_push
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("active push");
+    coordinator.broadcast(&push);
+    assert!(
+        rx.try_recv().is_err(),
+        "a latched ahead peer must never receive a push"
+    );
+
+    // Re-registering the latched instance queues no push either.
+    let hello = HelloFields {
+        instance: "late-ahead".to_string(),
+        have_version: 3,
+        have_term: 0,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: Some("ef".repeat(32)),
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:2001".parse().unwrap(), hello)
+        .expect("latched peer may reconnect but is not served");
+    let mut rx = session.register();
+    assert!(
+        rx.try_recv().is_err(),
+        "a reconnecting latched peer receives no initial push"
+    );
+    coordinator.broadcast(&push);
+    assert!(rx.try_recv().is_err());
+
+    // A healthy peer still receives pushes.
+    let healthy = HelloFields {
+        instance: "healthy".to_string(),
+        have_version: 2,
+        have_term: 0,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: Some("ab".repeat(32)),
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:2002".parse().unwrap(), healthy)
+        .expect("healthy peer admitted");
+    let mut rx = session.register();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HaMessage::ConfigPush { version: 2, .. })
+    ));
+    coordinator.broadcast(&push);
+    assert!(
+        matches!(rx.try_recv(), Ok(HaMessage::ConfigPush { version: 2, .. })),
+        "a healthy peer keeps receiving pushes"
+    );
+}
+
+#[tokio::test]
+async fn coalesced_delivery_does_not_reach_a_late_latched_peer() {
+    use crate::promotion::PeerReport;
+
+    let coordinator = test_coordinator();
+    coordinator.update_bundle(test_bundle(2)).unwrap();
+    // The reconcile window has ended; a peer that connects now and reports
+    // ahead is a late peer.
+    coordinator.end_hello_only();
+    let (tx, mut rx) = mpsc::channel::<HaMessage>(8);
+    coordinator.slaves.lock().unwrap().insert(
+        "late-coalesced".to_string(),
+        ActiveSlave {
+            instance: "late-coalesced".to_string(),
+            remote_addr: "127.0.0.1:2500".parse().unwrap(),
+            synced_version: 0,
+            last_ping: Instant::now(),
+            connected_at: Utc::now(),
+            last_stats: None,
+            sender: tx.clone(),
+            capabilities: vec![],
+            have_term: 0,
+            have_version: 3,
+            have_bundle_hash: Some("ef".repeat(32)),
+            connection_id: 1,
+        },
+    );
+    coordinator
+        .queued_bytes
+        .lock()
+        .unwrap()
+        .insert(("late-coalesced".to_string(), 1), 0);
+    let push = coordinator
+        .active_push
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("active push");
+    coordinator.schedule_coalesced_delivery("late-coalesced", 1, &tx, &push);
+    // Latch before the spawned task is first polled.
+    coordinator.latch_late_peer(
+        &PeerReport {
+            instance: "late-coalesced".to_string(),
+            have_term: 0,
+            have_version: 3,
+            have_bundle_hash: Some("ef".repeat(32)),
+        },
+        "late ahead of the master",
+    );
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        coordinator.pending_fallbacks.lock().unwrap().is_empty(),
+        "the coalesced task must finish without delivering"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a coalesced task scheduled before the latch must not deliver after it"
+    );
+}
+
+#[test]
+fn hello_only_suppresses_a_resync_hello_push() {
+    let coordinator = test_coordinator();
+    coordinator.update_bundle(test_bundle(2)).unwrap();
+    coordinator.set_serving(false);
+    coordinator.allow_sessions();
+    coordinator.begin_hello_only();
+    let hello = HelloFields {
+        instance: "resync".to_string(),
+        have_version: 2,
+        have_term: 0,
+        capabilities: vec![],
+        token: None,
+        role: Some("slave".to_string()),
+        protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+        have_bundle_hash: Some("ab".repeat(32)),
+    };
+    let session = SessionMachine::admit(&coordinator, "127.0.0.1:3000".parse().unwrap(), hello)
+        .expect("hello-only admits a peer");
+    let mut rx = session.register();
+    assert!(rx.try_recv().is_err(), "no initial push in hello-only");
+    // A repeated Hello during the window must not bypass the gate.
+    assert!(
+        session.on_text(
+            &HaMessage::Hello {
+                instance: "resync".to_string(),
+                have_version: 2,
+                have_term: 0,
+                capabilities: vec![],
+                token: None,
+                role: Some("slave".to_string()),
+                protocol_version: Some(crate::protocol::PROTOCOL_VERSION),
+                have_bundle_hash: Some("ab".repeat(32)),
+            }
+            .to_json()
+            .unwrap()
+        )
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a resync Hello must not enqueue a push during hello-only"
     );
 }

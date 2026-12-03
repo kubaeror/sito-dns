@@ -36,12 +36,15 @@ mod common;
 #[cfg(feature = "ha")]
 mod ha;
 mod listeners;
+#[cfg(feature = "ha")]
+mod promotion;
 mod runtime;
 mod shutdown;
 mod startup;
 mod tls;
 mod watcher;
 
+pub(crate) use common::ScopedUpstreams;
 #[allow(clippy::wildcard_imports)]
 pub use common::*;
 #[cfg(feature = "ha")]
@@ -49,6 +52,9 @@ pub use common::*;
 pub use ha::*;
 #[allow(clippy::wildcard_imports)]
 use listeners::*;
+#[cfg(feature = "ha")]
+#[allow(clippy::wildcard_imports)]
+use promotion::*;
 #[allow(clippy::wildcard_imports)]
 use runtime::*;
 #[allow(clippy::wildcard_imports)]

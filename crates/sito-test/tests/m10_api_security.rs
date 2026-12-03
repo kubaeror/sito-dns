@@ -1,20 +1,14 @@
 //! Acceptance integration tests for the Audit-4 API security hardening
 //! (WP-3 setup tokens, WP-4 CSRF/headers, WP-5 auth, WP-12 data integrity).
 
-use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use sito_api::auth::{AuthManager, Role};
 use sito_api::state::ServerContext;
-use sito_cache::DnsCache;
 use sito_core::config::Config;
-use sito_filter::HostsFilterEngine;
-use sito_stats::{MetricsRegistry, QueryLogWriter, StatsDb};
-use sito_upstream::UpstreamManager;
-use std::collections::HashMap;
+use sito_test::{TestAuthMode, TestContextBuilder};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 /// Router tests exercise a configured deployment; a non-default admin password
@@ -22,81 +16,16 @@ use tower::ServiceExt;
 const TEST_ADMIN_PASSWORD: &str = "TestAdminPassword123!";
 
 async fn create_test_context(temp_dir: &Path, setup_pending: bool) -> ServerContext {
-    let db_path = temp_dir.join("test_stats.db");
-    let stats_db = StatsDb::open(&db_path).await.unwrap();
-    let querylog_writer = QueryLogWriter::spawn(stats_db.clone(), 1000);
-    let querylog_sender = querylog_writer.sender();
-    let metrics = MetricsRegistry::new("0.1.0", "test-commit");
-
-    let config_path = temp_dir.join("config.toml");
     let mut config = Config::default();
     config.server.data_dir = temp_dir.to_path_buf();
-    let config_toml = toml::to_string_pretty(&config).unwrap();
-    tokio::fs::write(&config_path, &config_toml).await.unwrap();
-
-    let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-    let cache = Arc::new(DnsCache::new(config.dns.cache.clone()));
-    let filter =
-        Arc::new(HostsFilterEngine::init(config.filtering.clone(), temp_dir.to_path_buf()).await);
-    let bootstrap = sito_upstream::BootstrapResolver::new(
-        vec!["127.0.0.1".parse().unwrap()],
-        Duration::from_secs(1),
-    );
-    let upstream = Arc::new(
-        UpstreamManager::from_config(&config.upstream, &bootstrap)
-            .await
-            .unwrap(),
-    );
-    let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-        Default::default(),
-    ))));
-    let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-        Default::default(),
-    ))));
-
-    let auth_mgr = Arc::new(AuthManager::new());
-    auth_mgr
-        .update_user_password("admin", TEST_ADMIN_PASSWORD)
-        .await;
-
-    let runtime = Arc::new(sito_runtime::RuntimeState::new(
-        config_arc.clone(),
-        clients.clone(),
-        rewrites.clone(),
-    ));
-    let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-        Arc::new(
-            sito_clients::ParentalRegistry::try_bundled()
-                .expect("bundled parental lists must load"),
-        ),
-        Arc::new(sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load")),
-    ));
-    ServerContext {
-        config: config_arc,
-        runtime,
-        runtime_lists,
-        config_path: config_path.clone(),
-        auth_mgr,
-        stats_db,
-        querylog_sender,
-        metrics,
-        filter,
-        cache,
-        upstream,
-        clients,
-        rewrites,
-        start_time: Instant::now(),
-        restore_tokens: Arc::new(Mutex::new(HashMap::new())),
-        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-        master_coordinator: None,
-        slave_tracker: None,
-        resync_sender: None,
-        setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(setup_pending)),
-        readiness: Arc::new(sito_api::readiness::ReadinessState::default()),
-        cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-        acme_challenges: None,
-        dns_starter: None,
-    }
+    TestContextBuilder::new(temp_dir.to_path_buf())
+        .config(config)
+        .auth_mode(TestAuthMode::Password(TEST_ADMIN_PASSWORD.to_string()))
+        .setup_pending(setup_pending)
+        .stats_writer_capacity(1000)
+        .build()
+        .await
+        .ctx
 }
 
 fn cookie_from_response(res: &axum::http::Response<Body>, name: &str) -> Option<String> {
@@ -133,7 +62,7 @@ async fn test_acceptance_m10_csrf_and_origin_enforcement() {
     // Log in over the API to obtain a real session + CSRF cookie pair.
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/auth/login")
+        .uri("/api/v2/auth/login")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             serde_json::json!({"user": "admin", "pass": TEST_ADMIN_PASSWORD}).to_string(),
@@ -195,7 +124,7 @@ async fn test_acceptance_m10_csrf_and_origin_enforcement() {
     // feature (the `/ui/*` routes are feature-gated).
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/cache/flush")
+        .uri("/api/v2/cache/flush")
         .header(header::HOST, "localhost")
         .header(header::ORIGIN, "http://localhost")
         .header(
@@ -218,7 +147,7 @@ async fn test_acceptance_m10_csrf_and_origin_enforcement() {
         .token;
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/cache/flush")
+        .uri("/api/v2/cache/flush")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .body(Body::empty())
         .unwrap();
@@ -239,7 +168,7 @@ async fn test_acceptance_m10_security_headers_and_cookies() {
 
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/auth/login")
+        .uri("/api/v2/auth/login")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             serde_json::json!({"user": "admin", "pass": TEST_ADMIN_PASSWORD}).to_string(),
@@ -458,7 +387,7 @@ async fn test_acceptance_m10_concurrent_writes_preserve_both() {
         .unwrap();
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/filtering/lists")
+        .uri("/api/v2/filtering/lists")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
@@ -479,7 +408,7 @@ async fn test_acceptance_m10_concurrent_writes_preserve_both() {
     let toggle = tokio::spawn(async move {
         let req = Request::builder()
             .method("PUT")
-            .uri("/api/v1/filtering/lists/Local")
+            .uri("/api/v2/filtering/lists/Local")
             .header(header::AUTHORIZATION, format!("Bearer {toggle_token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"enabled":false}"#))
@@ -491,7 +420,7 @@ async fn test_acceptance_m10_concurrent_writes_preserve_both() {
     let add_client = tokio::spawn(async move {
         let req = Request::builder()
             .method("POST")
-            .uri("/api/v1/clients")
+            .uri("/api/v2/clients")
             .header(header::AUTHORIZATION, format!("Bearer {client_token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -574,7 +503,7 @@ phone = "table-secret-value"
     let archive = sito_api::handlers::config::create_backup_archive(&secret_toml).unwrap();
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/config/restore")
+        .uri("/api/v2/config/restore")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .header(header::CONTENT_TYPE, "application/gzip")
         .body(Body::from(archive))
@@ -628,7 +557,7 @@ async fn test_acceptance_m10_ui_users_csrf_and_rbac() {
         async move {
             let req = Request::builder()
                 .method("POST")
-                .uri("/api/v1/auth/login")
+                .uri("/api/v2/auth/login")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({"user": user, "pass": pass}).to_string(),

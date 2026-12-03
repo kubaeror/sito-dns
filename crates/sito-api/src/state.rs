@@ -38,6 +38,131 @@ pub type SlaveTrackerHandle = sito_ha::SlaveStatusTracker;
 #[cfg(not(feature = "ha"))]
 pub type SlaveTrackerHandle = ();
 
+/// Slot shared with the promotion supervisor for a coordinator created when a
+/// slave is promoted to master. `config.toml` keeps `role = "slave"`, so the
+/// normal `master_coordinator` field stays `None`; publish/resync paths must
+/// consult this slot as the effective master coordinator.
+pub type PromotedMasterCoordinator = Arc<Mutex<Option<MasterCoordinatorHandle>>>;
+
+/// Runtime write gate for ADR-0010 automatic promotion.
+///
+/// While blocked, every mutating API request returns `409 Conflict` with a
+/// stable `urn:sito:ha:promotion_read_only` type for witness/quiesce reasons or
+/// `urn:sito:ha:promotion_fenced` for a durable fence, plus the specific reason
+/// in `detail`. The gate is independent of the configured role: an enabled
+/// master is blocked from startup until it holds the lease and has published,
+/// and a fenced node stays blocked across restarts.
+#[derive(Debug, Default)]
+pub struct HaWriteGate {
+    blocked: AtomicBool,
+    fenced: AtomicBool,
+    effective_master: AtomicBool,
+    reason: Mutex<Option<String>>,
+}
+
+impl HaWriteGate {
+    /// Creates an open gate (the pre-promotion default).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Blocks mutating requests until [`Self::allow`] is called.
+    pub fn block(&self, reason: impl Into<String>) {
+        *self
+            .reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.into());
+        self.blocked.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocks and marks the node durably fenced.
+    pub fn fence(&self, reason: impl Into<String>) {
+        self.fenced.store(true, Ordering::SeqCst);
+        self.block(reason);
+    }
+
+    /// Marks the in-memory effective role as master after promotion.
+    ///
+    /// `config.toml` intentionally remains `role = "slave"`; the API must use
+    /// this effective-role flag instead of the configured role.
+    pub fn mark_effective_master(&self) {
+        self.effective_master.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this process has been promoted to the master role in memory.
+    #[must_use]
+    pub fn is_effective_master(&self) -> bool {
+        self.effective_master.load(Ordering::SeqCst)
+    }
+
+    /// Opens the gate after a successful first publish.
+    pub fn allow(&self) {
+        *self
+            .reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.blocked.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns `(reason, fenced)` when mutating requests are blocked.
+    #[must_use]
+    pub fn blocked(&self) -> Option<(String, bool)> {
+        if !self.blocked.load(Ordering::SeqCst) {
+            return None;
+        }
+        let reason = self
+            .reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "ha_promotion_read_only".to_string());
+        Some((reason, self.fenced.load(Ordering::SeqCst)))
+    }
+}
+
+/// Shared handle for the ADR-0010 promotion status snapshot.
+///
+/// The promotion supervisor publishes its internal engine snapshot here after
+/// every attempt/loop step; the API reads it without contacting the engine or
+/// the witness. Default is the stable disabled shape, so a no-HA build or a
+/// node with promotion off reports exactly that.
+#[derive(Debug, Clone)]
+pub struct PromotionStatusHandle {
+    inner: Arc<ArcSwap<crate::models::PromotionStatus>>,
+}
+
+impl Default for PromotionStatusHandle {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(ArcSwap::from_pointee(
+                crate::models::PromotionStatus::disabled(),
+            )),
+        }
+    }
+}
+
+impl PromotionStatusHandle {
+    /// Creates a handle with an explicit initial status.
+    #[must_use]
+    pub fn new(status: crate::models::PromotionStatus) -> Self {
+        Self {
+            inner: Arc::new(ArcSwap::from_pointee(status)),
+        }
+    }
+
+    /// Publishes a new status snapshot.
+    pub fn store(&self, status: crate::models::PromotionStatus) {
+        self.inner.store(Arc::new(status));
+    }
+
+    /// Returns the current status snapshot.
+    #[must_use]
+    pub fn load(&self) -> Arc<crate::models::PromotionStatus> {
+        self.inner.load_full()
+    }
+}
+
 /// Shared application state container across all REST API handlers.
 #[derive(Clone)]
 pub struct ServerContext {
@@ -49,6 +174,8 @@ pub struct ServerContext {
     pub config_path: PathBuf,
     pub auth_mgr: Arc<AuthManager>,
     pub stats_db: StatsDb,
+    /// Node-local API replay store (`idempotency.db`), separate from stats.
+    pub idempotency: crate::idempotency::IdempotencyStore,
     pub querylog_sender: QueryLogSender,
     pub metrics: MetricsRegistry,
     pub filter: Arc<HostsFilterEngine>,
@@ -60,6 +187,8 @@ pub struct ServerContext {
     /// Pending backup restorations awaiting confirmation token: token -> (toml_content, expires_at).
     pub restore_tokens: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     pub master_coordinator: Option<MasterCoordinatorHandle>,
+    /// Coordinator created by an in-memory slave→master promotion.
+    pub promoted_master_coordinator: PromotedMasterCoordinator,
     pub slave_tracker: Option<SlaveTrackerHandle>,
     pub resync_sender: Option<tokio::sync::mpsc::Sender<()>>,
     pub setup_pending: Arc<AtomicBool>,
@@ -77,6 +206,10 @@ pub struct ServerContext {
     /// watcher, REST/UI handlers) so a slower older document cannot overwrite
     /// a newer one after the newer push already reached the runtime.
     pub apply_lock: Arc<tokio::sync::Mutex<()>>,
+    /// ADR-0010 write gate for opt-in automatic promotion.
+    pub ha_write_gate: Arc<HaWriteGate>,
+    /// ADR-0010 promotion status snapshot shared with the promotion runtime.
+    pub promotion_status: PromotionStatusHandle,
 }
 
 impl ServerContext {
@@ -86,6 +219,31 @@ impl ServerContext {
     pub(crate) fn publish_cache_size(&self) {
         self.metrics
             .set_cache_size_bytes(cache_size_bytes(&self.cache));
+        self.metrics
+            .set_cache_ttl_reclamps(self.cache.ttl_reclamps());
+    }
+
+    /// The coordinator actually running the master role.
+    ///
+    /// A configured master has `master_coordinator`; a promoted slave has only
+    /// the shared promotion slot. Every publish/resync/status path must use this
+    /// accessor so an in-memory promotion is not silently dropped.
+    #[must_use]
+    #[cfg(feature = "ha")]
+    pub fn active_master_coordinator(&self) -> Option<MasterCoordinatorHandle> {
+        self.master_coordinator.clone().or_else(|| {
+            self.promoted_master_coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// No HA build has no coordinator.
+    #[must_use]
+    #[cfg(not(feature = "ha"))]
+    pub fn active_master_coordinator(&self) -> Option<MasterCoordinatorHandle> {
+        None
     }
 }
 
@@ -346,6 +504,22 @@ pub fn ha_readiness_required(_config: &Config) -> bool {
     false
 }
 
+/// Whether a write-gate reason is a witness/TLS/auth failure that makes the
+/// node not-ready even when it is still a slave (ADR-0010 §Observability).
+#[cfg(feature = "ha")]
+fn is_witness_failure_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "witness_unavailable"
+            | "witness_auth_failed"
+            | "witness_tls_failed"
+            | "witness_cluster_mismatch"
+            | "witness_protocol_mismatch"
+            | "promotion_config_invalid"
+    ) || reason.starts_with("witness_config_invalid")
+        || reason.starts_with("promotion_config_invalid")
+}
+
 impl ServerContext {
     /// Current HA readiness for the configured role.
     ///
@@ -355,39 +529,48 @@ impl ServerContext {
     #[must_use]
     #[cfg(feature = "ha")]
     pub fn ha_readiness(&self, config: &Config) -> HaReadiness {
+        if let Some((reason, fenced)) = self.ha_write_gate.blocked()
+            && (fenced
+                || config.server.role == "master"
+                || self.ha_write_gate.is_effective_master()
+                || is_witness_failure_reason(&reason))
+        {
+            // A waiting candidate is still a healthy replica; readiness follows
+            // its slave tracker until it actually becomes master. A witness
+            // failure or a fence, however, is not-ready even on the candidate:
+            // promotion cannot proceed and the ADR defines those conditions as
+            // not-ready.
+            return HaReadiness::not_ready(reason);
+        }
         // A role with no `[ha]` section is simply not an HA deployment. A
         // master that *did* configure `[ha]` but explicitly disabled the
         // listener (`replication_port = 0`) still has a meaningful state: the
         // coordinator carries the "replication disabled" explanation and must
         // be surfaced instead of being discarded as a generic ready.
+        let effective_master = self.ha_write_gate.is_effective_master();
         if !ha_readiness_required(config) {
             if config.ha.is_some()
-                && config.server.role == "master"
-                && let Some(coordinator) = self.master_coordinator.as_ref()
+                && (config.server.role == "master" || effective_master)
+                && let Some(coordinator) = self.active_master_coordinator()
             {
                 return coordinator.readiness();
             }
             return HaReadiness::ready();
         }
-        match config.server.role.as_str() {
-            "master" => self.master_coordinator.as_ref().map_or_else(
+        if config.server.role == "master" || effective_master {
+            return self.active_master_coordinator().map_or_else(
                 || {
                     HaReadiness::not_ready(
                         "master coordinator is not initialized; replication cannot run",
                     )
                 },
-                sito_ha::MasterCoordinator::readiness,
-            ),
-            "slave" => self.slave_tracker.as_ref().map_or_else(
-                || {
-                    HaReadiness::not_ready(
-                        "slave tracker is not initialized; replication cannot run",
-                    )
-                },
-                sito_ha::SlaveStatusTracker::readiness,
-            ),
-            _ => HaReadiness::ready(),
+                |coordinator| coordinator.readiness(),
+            );
         }
+        self.slave_tracker.as_ref().map_or_else(
+            || HaReadiness::not_ready("slave tracker is not initialized; replication cannot run"),
+            sito_ha::SlaveStatusTracker::readiness,
+        )
     }
 
     /// Without HA support there is no coordinator that could be unready.
@@ -603,7 +786,7 @@ impl ServerContext {
             // Some failures happen before the coordinator sees a bundle
             // (unreadable/empty/sanitize/secret/version errors). They must
             // still make HA readiness false, not only return an API error.
-            if let Some(ref coordinator) = self.master_coordinator {
+            if let Some(coordinator) = self.active_master_coordinator() {
                 coordinator.mark_publish_failed(e.to_string());
             }
             retry_delay = self.schedule_publish_retry();
@@ -624,7 +807,20 @@ impl ServerContext {
 
     #[cfg(feature = "ha")]
     async fn publish_bundle_inner(&self) -> Result<PublishOutcome, HaError> {
-        let Some(ref coordinator) = self.master_coordinator else {
+        if let Some((reason, fenced)) = self.ha_write_gate.blocked() {
+            return Err(HaError::Validation {
+                field: "ha_promotion".to_string(),
+                reason: format!(
+                    "{}: {reason}",
+                    if fenced {
+                        "ha_promotion_fenced"
+                    } else {
+                        "ha_promotion_read_only"
+                    }
+                ),
+            });
+        }
+        let Some(coordinator) = self.active_master_coordinator() else {
             return Ok(PublishOutcome::NoSlaves);
         };
 
@@ -649,13 +845,17 @@ impl ServerContext {
         };
         // Defense in depth: refuse to broadcast a bundle that embeds a known
         // secret in plaintext. Keep the parsed HA config alive so its token can
-        // be borrowed for the builder's final-bundle scan.
-        let ha_cfg = sito_ha::config_from_unvalidated(&config).ok();
-        let known_secrets: Vec<&str> = ha_cfg
-            .as_ref()
-            .and_then(|ha| ha.slave_token.as_deref())
-            .into_iter()
-            .collect();
+        // be borrowed for the builder's final-bundle scan. An unparseable
+        // `[ha]` section must fail the publish: silently skipping the scan
+        // would broadcast a bundle without the token redaction check.
+        let ha_cfg = sito_ha::config_from_unvalidated(&config).map_err(|e| match e {
+            HaError::Validation { field, reason } => HaError::Validation {
+                field,
+                reason: format!("{reason} (source: '{}')", self.config_path.display()),
+            },
+            other => other,
+        })?;
+        let known_secrets: Vec<&str> = ha_cfg.slave_token.as_deref().into_iter().collect();
 
         let new_version = coordinator
             .get_current_version()
@@ -704,28 +904,38 @@ impl ServerContext {
         }
     }
 
-    /// Schedules one bounded background retry loop with exponential backoff.
+    /// Publishes the current generation while holding the config apply lock.
     ///
-    /// The local configuration has already been persisted by the caller and
-    /// must not be rolled back because of an HA failure (D8). The coordinator
-    /// guard keeps a burst of failed API writes from spawning many loops.
-    ///
-    /// Returns the initial delay only when this call started a new loop;
-    /// `None` means an existing loop owns the schedule (or HA is not active).
+    /// The background retry loop runs outside an apply request, so without this
+    /// lock it could read `config.toml` and publish a snapshot behind a
+    /// concurrent apply, replacing a newer bundle with a stale one (R-25).
+    /// Taking the lock per attempt keeps each retry coherent with the writer
+    /// that currently owns the apply/persist transaction.
     #[cfg(feature = "ha")]
-    fn schedule_publish_retry(&self) -> Option<std::time::Duration> {
-        let coordinator = self.master_coordinator.as_ref()?;
-        if !coordinator.begin_publish_retry() {
-            return None;
-        }
-        let initial_delay = std::time::Duration::from_secs(1);
+    async fn publish_bundle_serialized(&self) -> Result<PublishOutcome, HaError> {
+        let _apply_guard = self.lock_config_apply().await;
+        self.publish_bundle().await
+    }
+
+    /// Spawns the bounded background retry loop for an already-claimed
+    /// coordinator retry guard.
+    ///
+    /// Kept separate from [`Self::schedule_publish_retry`] so tests can observe
+    /// the spawned loop itself: every attempt goes through
+    /// [`Self::publish_bundle_serialized`], and the loop releases the
+    /// coordinator retry guard when it finishes.
+    #[cfg(feature = "ha")]
+    fn spawn_publish_retry(
+        &self,
+        coordinator: MasterCoordinatorHandle,
+        initial_delay: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
         let retry_ctx = self.clone();
-        let retry_coordinator = coordinator.clone();
         tokio::spawn(async move {
             let mut delay = initial_delay;
             for attempt in 1..=5 {
                 tokio::time::sleep(delay).await;
-                match retry_ctx.publish_bundle().await {
+                match retry_ctx.publish_bundle_serialized().await {
                     Ok(outcome) => {
                         tracing::info!(
                             attempt,
@@ -744,8 +954,30 @@ impl ServerContext {
                     }
                 }
             }
-            retry_coordinator.end_publish_retry();
-        });
+            coordinator.end_publish_retry();
+        })
+    }
+
+    /// Schedules one bounded background retry loop with exponential backoff.
+    ///
+    /// The local configuration has already been persisted by the caller and
+    /// must not be rolled back because of an HA failure (D8). The coordinator
+    /// guard keeps a burst of failed API writes from spawning many loops.
+    ///
+    /// Returns the initial delay only when this call started a new loop;
+    /// `None` means an existing loop owns the schedule (or HA is not active).
+    #[cfg(feature = "ha")]
+    fn schedule_publish_retry(&self) -> Option<std::time::Duration> {
+        if self.ha_write_gate.blocked().is_some() {
+            return None;
+        }
+        let coordinator = self.active_master_coordinator()?;
+        if !coordinator.begin_publish_retry() {
+            return None;
+        }
+        let initial_delay = std::time::Duration::from_secs(1);
+        // Detached: the loop owns the retry guard and releases it on finish.
+        drop(self.spawn_publish_retry(coordinator, initial_delay));
         Some(initial_delay)
     }
 }
@@ -897,6 +1129,190 @@ mod tests {
             second_report.retry_at.is_none(),
             "REST retry_at must be omitted while the existing loop owns the schedule"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-25: the background publish retry must take the apply lock for each
+    /// attempt. While another writer holds the lock, the retry is parked; the
+    /// pre-fix retry read and published the stale document immediately.
+    #[cfg(feature = "ha")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_publish_retry_waits_for_apply_lock() {
+        let temp_dir = crate::test_support::temp_dir("sito_ha_retry_apply_lock");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "retry-apply-lock-test".to_string(),
+            0,
+            Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        let coordinator = ctx
+            .master_coordinator
+            .as_ref()
+            .expect("test coordinator")
+            .clone();
+
+        let apply_guard = ctx.lock_config_apply().await;
+        let retry_ctx = ctx.clone();
+        let mut retry_publish =
+            tokio::spawn(async move { retry_ctx.publish_bundle_serialized().await });
+
+        // The fixed retry path is parked on the lock. A pre-fix path ignores
+        // it and finishes this publish while the guard is still held.
+        let finished_while_apply_held =
+            tokio::time::timeout(Duration::from_millis(500), &mut retry_publish).await;
+        assert!(
+            finished_while_apply_held.is_err(),
+            "the retry publish must not finish while another writer holds the apply lock"
+        );
+        assert_eq!(
+            coordinator.get_current_version(),
+            0,
+            "no bundle may be published behind the held apply lock"
+        );
+
+        drop(apply_guard);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), retry_publish)
+            .await
+            .expect("the retry publish must complete after the apply lock is released")
+            .expect("the retry task must not panic")
+            .expect("the retry publish must succeed");
+        assert_eq!(outcome, PublishOutcome::NoSlaves);
+        assert_eq!(
+            coordinator.get_current_version(),
+            1,
+            "the retry must publish the coherent current generation once the lock is free"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-25 scheduler wiring: the spawned retry loop itself (not only the
+    /// serialization helper) must take the apply lock before its first publish.
+    /// Reverting the loop to a bare `publish_bundle()` advances the bundle
+    /// version while the test still holds the apply guard, so this test fails
+    /// even though the direct serialization test above would still pass.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_scheduled_publish_retry_waits_for_apply_lock() {
+        let temp_dir = crate::test_support::temp_dir("sito_ha_scheduled_retry_lock");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "scheduled-retry-apply-lock-test".to_string(),
+            0,
+            Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        let coordinator = ctx
+            .master_coordinator
+            .as_ref()
+            .expect("test coordinator")
+            .clone();
+
+        // The mock context opens SQLite pools, so pause only after it exists.
+        tokio::time::pause();
+        let apply_guard = ctx.lock_config_apply().await;
+        let initial_delay = ctx
+            .schedule_publish_retry()
+            .expect("an active coordinator must start a retry loop");
+        assert_eq!(initial_delay, Duration::from_secs(1));
+
+        // Run the spawned loop to its first sleep, fire that timer, then
+        // return to real time so the publish IO can make progress. The loop is
+        // now at its first publish attempt, parked on the held apply lock.
+        tokio::task::yield_now().await;
+        tokio::time::advance(initial_delay).await;
+        tokio::time::resume();
+
+        // Pre-fix the first attempt publishes immediately and advances the
+        // version; post-fix it cannot finish until the guard is released.
+        let published_while_blocked = tokio::time::timeout(Duration::from_millis(500), async {
+            while coordinator.get_current_version() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            published_while_blocked.is_err(),
+            "the scheduled retry must not publish while another writer holds the apply lock"
+        );
+        assert_eq!(
+            coordinator.get_current_version(),
+            0,
+            "no bundle may be published behind the held apply lock"
+        );
+        assert!(
+            !coordinator.begin_publish_retry(),
+            "the scheduled loop must still own the coordinator retry guard"
+        );
+
+        drop(apply_guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // Version 1 proves the publish ran; a successful begin proves
+                // the loop reached its `end_publish_retry()` after that publish.
+                if coordinator.get_current_version() == 1 && coordinator.begin_publish_retry() {
+                    coordinator.end_publish_retry();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the scheduled retry must publish and release its guard after the lock is free");
+        assert_eq!(
+            coordinator.get_current_version(),
+            1,
+            "the retry must publish exactly the coherent current generation"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// An unparseable `[ha]` section must fail the publish: skipping the
+    /// known-secret scan because the section could not be parsed would let the
+    /// slave token travel unredacted.
+    #[cfg(feature = "ha")]
+    #[tokio::test]
+    async fn test_publish_bundle_propagates_unparseable_ha_section() {
+        let temp_dir = crate::test_support::temp_dir("sito_ha_bad_section_publish");
+        let mut ctx = crate::test_support::mock_context(&temp_dir).await;
+        ctx.master_coordinator = Some(sito_ha::MasterCoordinator::new(
+            "bad-ha-section-test".to_string(),
+            0,
+            Arc::new(
+                sito_ha::Ed25519SigningKey::generate().expect("test signing key must generate"),
+            ),
+            ctx.metrics.clone(),
+        ));
+        let mut config = (*ctx.config.load_full()).clone();
+        config.server.role = "master".to_string();
+        // Syntactically valid TOML that fails the typed `[ha]` parse.
+        config.ha = Some(
+            toml::from_str("replication_port = \"not-a-port\"")
+                .expect("syntactically valid [ha] table"),
+        );
+        ctx.set_config(config);
+
+        let err = ctx
+            .publish_bundle()
+            .await
+            .expect_err("an unparseable [ha] section must fail the publish");
+        match err {
+            HaError::Validation { field, reason } => {
+                assert_eq!(field, "ha");
+                assert!(
+                    reason.contains("Failed to parse [ha]"),
+                    "the error must name the [ha] parse failure: {reason}"
+                );
+            }
+            other => panic!("expected an [ha] validation error, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1077,5 +1493,64 @@ mod acme_readiness_ladder_tests {
             ),
             (false, Some("acme_challenge_unavailable"))
         );
+    }
+}
+
+#[cfg(all(test, feature = "ha"))]
+mod ha_promotion_readiness_tests {
+    use super::*;
+
+    async fn slave_context() -> (std::path::PathBuf, ServerContext) {
+        let dir = crate::test_support::temp_dir("sito_ha_promotion_readiness");
+        let ctx = crate::test_support::mock_context(&dir).await;
+        let mut config = (*ctx.config.load_full()).clone();
+        config.server.role = "slave".to_string();
+        config.ha = Some(toml::from_str("replication_port = 0").expect("[ha] table"));
+        ctx.config.store(std::sync::Arc::new(config));
+        (dir, ctx)
+    }
+
+    #[tokio::test]
+    async fn witness_failure_is_not_ready_even_for_a_candidate_but_waiting_is_ready() {
+        let (dir, ctx) = slave_context().await;
+        let config = ctx.config.load();
+
+        // The candidate tracker is absent, so an unrelated readiness path is
+        // not ready; start from the witness failure we care about.
+        ctx.ha_write_gate.block("witness_unavailable");
+        let readiness = ctx.ha_readiness(&config);
+        assert!(!readiness.ready);
+        assert_eq!(readiness.reason.as_deref(), Some("witness_unavailable"));
+
+        for code in [
+            "witness_auth_failed",
+            "witness_tls_failed",
+            "witness_cluster_mismatch",
+            "witness_protocol_mismatch",
+        ] {
+            ctx.ha_write_gate.block(code);
+            assert!(
+                !ctx.ha_readiness(&config).ready,
+                "{code} must make the candidate not-ready"
+            );
+        }
+
+        // Waiting for master loss / confirmation is normal replica operation
+        // and must not flip readiness by itself.
+        ctx.ha_write_gate.block("master_alive");
+        let readiness = ctx.ha_readiness(&config);
+        assert_ne!(
+            readiness.reason.as_deref(),
+            Some("master_alive"),
+            "a waiting candidate must not become not-ready merely for waiting"
+        );
+
+        // A fence is always not-ready.
+        ctx.ha_write_gate.fence("ha_promotion_fenced");
+        let readiness = ctx.ha_readiness(&config);
+        assert!(!readiness.ready);
+        assert_eq!(readiness.reason.as_deref(), Some("ha_promotion_fenced"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

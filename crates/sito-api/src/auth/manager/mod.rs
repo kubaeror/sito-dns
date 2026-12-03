@@ -195,6 +195,14 @@ pub enum CreateTokenError {
         "API token capacity reached and this account has no revocable tokens; revoke a token and try again"
     )]
     CapacityReached,
+    #[error(
+        "token expiry of {requested_days} days exceeds auth.token_max_ttl_days ({max_days} days); choose a shorter lifetime or set auth.token_max_ttl_days = 0 to remove the cap"
+    )]
+    ExpiryExceedsMax { requested_days: u64, max_days: u64 },
+    #[error(
+        "a non-expiring API token (expires_in_days = 0) is not allowed while auth.token_max_ttl_days is {max_days} days; omit the field or set auth.token_max_ttl_days = 0 to allow tokens without expiry"
+    )]
+    NonExpiringTokenNotAllowed { max_days: u64 },
 }
 
 /// Failure to apply a user mutation that must never leave the deployment
@@ -352,6 +360,8 @@ pub enum AuthStorageError {
         #[source]
         source: std::io::Error,
     },
+    #[error("Failed to hash the bootstrap admin password: {reason}")]
+    PasswordHash { reason: String },
     #[error(
         "TOTP key file '{key_path}' is missing but '{users_path}' contains encrypted TOTP secrets. Restore '{key_path}' from the same backup as 'users.toml'; restoring only one is a lockout. Refusing to start to avoid silently disabling 2FA."
     )]
@@ -412,11 +422,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A fixed Argon2 hash used to keep the unknown-username login path as
 /// expensive as the wrong-password path (prevents user enumeration).
+///
+/// The lazily generated hash keeps the work factor current. If Argon2 cannot
+/// generate it (a broken OS RNG or an invalid parameter constant), the fixed
+/// production-parameter hash keeps the unknown-user path just as expensive
+/// instead of aborting the process. The fallback is not a credential: no
+/// account can authenticate against it.
 fn dummy_password_hash() -> &'static str {
+    const FALLBACK: &str = "$argon2id$v=19$m=65536,t=3,p=4$aNHTB22WO3lzKnsWrV3RBg$t5dUDXCuCR1+MYcidHGAcv9o9HPrtNw7qRyrEUZjIFU";
     static DUMMY: OnceLock<String> = OnceLock::new();
     DUMMY.get_or_init(|| {
         let secret = format!("sito-dummy-{}", rand::random::<u64>());
-        hash_password(&secret).expect("valid dummy password hash")
+        hash_password(&secret).unwrap_or_else(|error| {
+            tracing::error!(
+                error = %error,
+                "Failed to generate the dummy password hash; using the fixed Argon2id fallback"
+            );
+            FALLBACK.to_string()
+        })
     })
 }
 
@@ -514,6 +537,55 @@ pub(crate) static SECRET_WRITE_START_SIGNALS: Mutex<
 #[cfg(test)]
 pub(crate) static SECRET_WRITE_FAIL_AFTER: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
 
+/// Creates the temporary sibling used by [`write_secret_file`].
+///
+/// The `0600` mode is applied by the kernel at open (Unix), so the inode is
+/// never group/world-readable even in the window before the first write, and a
+/// permissive process umask cannot widen it. `create_new` refuses an existing
+/// path, so a stale or attacker-planted wider temp file is never written
+/// through or truncated. The mode is re-applied exactly after open because an
+/// owner-bit umask can strip owner read/write from the creation mode. The later
+/// post-rename `set_permissions` remains as a repair for an unexpectedly wider
+/// target.
+fn create_private_temp(tmp_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let file = options.open(tmp_path)?;
+        // Repair owner-bit umask narrowing (e.g. `0o277`) before any content
+        // is written; group/world bits were never set on the new inode.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        options.open(tmp_path)
+    }
+}
+
+/// Picks an unused temporary name next to `path` and creates it exclusively.
+///
+/// `create_new` can lose the (astronomically unlikely) random-name race or
+/// collide with a planted file; retrying with a fresh suffix keeps the
+/// fail-closed property without ever opening the existing inode.
+fn create_unique_private_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..16 {
+        let candidate = path.with_extension(format!("tmp.{}", rand::random::<u32>()));
+        match create_private_temp(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary users file",
+    ))
+}
+
 /// Atomically writes a secret file with owner-only permissions.
 fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
     #[cfg(test)]
@@ -568,17 +640,16 @@ fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = path.with_extension(format!("tmp.{}", rand::random::<u32>()));
+    let (tmp_path, file) = match create_unique_private_temp(path) {
+        Ok(created) => created,
+        Err(e) => {
+            tracing::error!("Failed to persist {}: {e}", path.display());
+            return Err(e);
+        }
+    };
     let write_res = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = file.metadata()?.permissions();
-            perms.set_mode(0o600);
-            file.set_permissions(perms)?;
-        }
+        let mut file = file;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -713,6 +784,22 @@ fn backup_corrupt_file(path: &Path, label: &str) {
     }
 }
 
+/// Persistence paths owned by an [`AuthManager`] instance.
+pub(crate) struct AuthManagerPaths {
+    pub(crate) users: Option<PathBuf>,
+    pub(crate) sessions: Option<PathBuf>,
+    pub(crate) tokens: Option<PathBuf>,
+}
+
+/// Policy values that the manager keeps in plain fields.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthManagerLimits {
+    pub(crate) session_ttl_secs: i64,
+    pub(crate) login_rate_limit: usize,
+    pub(crate) token_default_ttl_days: u64,
+    pub(crate) token_max_ttl_days: u64,
+}
+
 /// Central state manager for authentication and authorization.
 #[derive(Clone)]
 pub struct AuthManager {
@@ -772,6 +859,13 @@ pub struct AuthManager {
     /// Same contract as [`Self::tokens_revision`] for sessions.
     sessions_revision: Arc<AtomicU64>,
     token_default_ttl_days: u64,
+    /// Maximum lifetime accepted for a newly created API token in days
+    /// (`0` = no maximum). Read once at startup; existing tokens are not
+    /// rewritten when the policy is lowered.
+    token_max_ttl_days: u64,
+    /// Bounded per-account API rate limiter. Its limit is hot-applied from
+    /// `auth.api_rate_limit_per_minute`.
+    api_rate_limiter: Arc<crate::auth::rate_limit::ApiRateLimiter>,
     /// Global user-secret generation; sessions/tokens must match it to be valid.
     generation: u64,
     /// Monotonic source of per-user credential epochs. Seeded from the clock
@@ -790,6 +884,7 @@ pub struct AuthManager {
 mod construction;
 mod login;
 mod prune;
+mod rate_limit;
 mod sessions;
 mod storage;
 mod tokens;

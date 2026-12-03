@@ -329,6 +329,7 @@ impl AuthManager {
         let (config, resp) =
             tokio::task::spawn_blocking(move || TotpConfig::generate("sito", &username_owned))
                 .await
+                .ok()?
                 .ok()?;
 
         let now = Instant::now();

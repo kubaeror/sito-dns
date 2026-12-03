@@ -17,13 +17,29 @@ pub(super) fn should_gate_dns(
     requested_setup_pending || (setup_token_required && persisted_config)
 }
 
+/// Final gate immediately before binding DNS listeners.
+///
+/// Setup completion alone is not enough on a fresh HA slave: the first valid
+/// bundle must have been applied and watermarked. This is the same predicate
+/// used by the startup select, exposed for regression tests that exercise the
+/// gate around `DnsListenerManager::start`.
+#[cfg(feature = "ha")]
+pub(super) fn dns_start_ready(
+    setup_done: bool,
+    ha_acl_gate: bool,
+    tracker: Option<&sito_ha::SlaveStatusTracker>,
+) -> bool {
+    setup_done
+        && (!ha_acl_gate || tracker.is_some_and(sito_ha::SlaveStatusTracker::has_applied_bundle))
+}
+
 /// Runs the DNS server with an optional custom shutdown receiver (useful for testing).
 pub async fn run_server_with_shutdown(
     config: Config,
     custom_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<()> {
     let config_path = config.server.data_dir.join("config.toml");
-    run_server_full(config, config_path, custom_shutdown, false).await
+    Box::pin(run_server_full(config, config_path, custom_shutdown, false)).await
 }
 
 /// Runs the DNS server with custom config path, shutdown receiver, and setup-pending mode.
@@ -110,10 +126,12 @@ pub async fn run_server_with_lease(
     filter_engine.set_group_rules(sito_runtime::group_rule_sets(&clients_config));
 
     // Build per-client upstream managers for entries that opt out of the globals.
+    let scoped =
+        build_scoped_upstreams(&config, &clients_config, &ScopedUpstreams::default()).await?;
     let scoped_upstreams: Arc<ArcSwap<HashMap<String, Arc<UpstreamManager>>>> =
-        Arc::new(ArcSwap::from(Arc::new(
-            build_scoped_upstreams(&config, &clients_config, &HashMap::new()).await?,
-        )));
+        Arc::new(ArcSwap::from_pointee(scoped.managers));
+    let scoped_upstream_clients: Arc<ArcSwap<HashMap<String, String>>> =
+        Arc::new(ArcSwap::from_pointee(scoped.client_keys));
 
     let client_registry = Arc::new(sito_clients::ClientRegistry::new(clients_config));
 
@@ -233,6 +251,32 @@ pub async fn run_server_with_lease(
     #[cfg(feature = "ha")]
     let mut ha_runtime = init_ha(&config, &config_path_buf, &metrics, &shutdown_rx)?;
     #[cfg(feature = "ha")]
+    let ha_acl_unprovisioned =
+        slave_acl_unprovisioned(&config.server.role, ha_runtime.tracker.as_ref());
+    #[cfg(feature = "ha")]
+    if ha_acl_unprovisioned {
+        if let Some(tracker) = ha_runtime.tracker.as_ref() {
+            tracker.mark_acl_unprovisioned();
+        }
+        warn!(
+            "HA slave has no applied configuration bundle/watermark: reporting acl_unprovisioned and holding DNS listeners until the master pushes the first valid bundle"
+        );
+    }
+    #[cfg(not(feature = "ha"))]
+    let ha_acl_unprovisioned = false;
+    #[cfg(feature = "ha")]
+    let ha_write_gate = ha_runtime.write_gate.clone();
+    #[cfg(feature = "ha")]
+    let promotion_status = ha_runtime.promotion_status_handle();
+    #[cfg(not(feature = "ha"))]
+    let promotion_status = sito_api::PromotionStatusHandle::default();
+    #[cfg(feature = "ha")]
+    let promoted_master_coordinator = ha_runtime.promoted_master.clone();
+    #[cfg(not(feature = "ha"))]
+    let promoted_master_coordinator = Arc::new(Mutex::new(None));
+    #[cfg(not(feature = "ha"))]
+    let ha_write_gate = Arc::new(sito_api::state::HaWriteGate::new());
+    #[cfg(feature = "ha")]
     let _ha_config = ha_runtime.config.clone();
     #[cfg(feature = "ha")]
     let (master_coordinator, slave_tracker, resync_sender) = (
@@ -261,7 +305,9 @@ pub async fn run_server_with_lease(
         bootstrap_allowed,
         auth_cfg.session_persist,
         auth_cfg.token_default_ttl_days,
+        auth_cfg.token_max_ttl_days,
     )?);
+    auth_mgr.set_api_rate_limit(auth_cfg.api_rate_limit_per_minute);
     auth_mgr.spawn_pruner(shutdown_rx.clone());
 
     // A failed first-boot refresh can leave config.toml persisted while setup
@@ -273,12 +319,17 @@ pub async fn run_server_with_lease(
         config_path_buf.exists(),
     );
 
+    let dns_start_pending = setup_pending || ha_acl_unprovisioned;
     let (dns_start_tx, mut dns_start_rx) = tokio::sync::mpsc::unbounded_channel();
-    let dns_starter = if setup_pending {
+    let dns_starter = if dns_start_pending {
         Some(dns_start_tx)
     } else {
         None
     };
+    #[cfg(feature = "ha")]
+    if let (Some(tracker), Some(starter)) = (ha_runtime.tracker.as_ref(), dns_starter.as_ref()) {
+        tracker.set_dns_starter(starter.clone());
+    }
 
     // Rate limiters created by listeners; shared so hot reloads can update them.
     let rate_limiters: Arc<std::sync::Mutex<Vec<Arc<sito_transport::RateLimiter>>>> =
@@ -300,6 +351,7 @@ pub async fn run_server_with_lease(
         dnssec: dnssec_swap.clone(),
         dnssec_chain_cache: dnssec_chain_cache.clone(),
         scoped_upstreams: scoped_upstreams.clone(),
+        scoped_upstream_clients: scoped_upstream_clients.clone(),
         rate_limiters: rate_limiters.clone(),
         listener_manager: listener_manager.clone(),
         listener_acceptors: listener_acceptors.clone(),
@@ -313,6 +365,58 @@ pub async fn run_server_with_lease(
     // manager.
     let acme_challenges = AcmeChallengeAvailability::new(false, false);
 
+    // Node-local API replay store. A store that cannot be opened does not
+    // prevent startup: unkeyed requests keep working, keyed requests fail
+    // closed with 503 until the store is repaired or the kill switch is off.
+    let idempotency = match sito_api::idempotency::IdempotencyStore::open(
+        config.server.data_dir.join("idempotency.db"),
+    )
+    .await
+    {
+        Ok(store) => {
+            let web = config.get_web_config();
+            if let Err(error) = store.cleanup(web.idempotency_max_entries).await {
+                tracing::warn!(error = %error, "Idempotency store startup cleanup failed");
+            }
+            store
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "Idempotency store could not be opened");
+            sito_api::idempotency::IdempotencyStore::disabled()
+        }
+    };
+
+    // Periodic bounded idempotency cleanup (startup already ran one sweep):
+    // promote stale pending rows to unknown, delete expired rows and evict the
+    // oldest completed rows without ever evicting pending/unknown markers.
+    let idempotency_cleanup_store = idempotency.clone();
+    let idempotency_cleanup_config = config_arc.clone();
+    let mut idempotency_cleanup_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(sito_api::idempotency::CLEANUP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick; startup cleanup ran synchronously.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                res = idempotency_cleanup_shutdown.changed() => {
+                    if res.is_err() || *idempotency_cleanup_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let max_entries = idempotency_cleanup_config
+                        .load()
+                        .get_web_config()
+                        .idempotency_max_entries;
+                    if let Err(error) = idempotency_cleanup_store.cleanup(max_entries).await {
+                        tracing::warn!(error = %error, "Idempotency periodic cleanup failed");
+                    }
+                }
+            }
+        }
+    });
+
     let server_ctx = sito_api::ServerContext {
         config: config_arc.clone(),
         runtime: runtime.clone(),
@@ -320,6 +424,7 @@ pub async fn run_server_with_lease(
         config_path: config_path_buf.clone(),
         auth_mgr,
         stats_db: stats_db.clone(),
+        idempotency,
         querylog_sender: querylog_sender.clone(),
         metrics: metrics.clone(),
         filter: filter_engine.clone(),
@@ -330,7 +435,10 @@ pub async fn run_server_with_lease(
         start_time: Instant::now(),
         restore_tokens: Arc::new(Mutex::new(HashMap::new())),
         apply_lock: Arc::new(tokio::sync::Mutex::new(())),
+        ha_write_gate: ha_write_gate.clone(),
+        promotion_status,
         master_coordinator,
+        promoted_master_coordinator: promoted_master_coordinator.clone(),
         slave_tracker,
         resync_sender,
         setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(setup_pending)),
@@ -339,6 +447,9 @@ pub async fn run_server_with_lease(
         acme_challenges: Some(acme_challenges.clone()),
         dns_starter,
     };
+
+    #[cfg(feature = "ha")]
+    ha_runtime.start_master_promotion(config_arc.clone(), &shutdown_rx);
 
     let api_router = sito_api::create_router_with_hooks(
         server_ctx.clone(),
@@ -482,17 +593,101 @@ pub async fn run_server_with_lease(
         );
     }
 
-    if setup_pending {
-        info!(
-            "Server running in setup-pending mode: DNS listeners (ports 53/853/443) are not bound until setup completes via web panel"
-        );
-        tokio::select! {
-            res = wait_for_shutdown_signal(custom_shutdown) => {
-                res?;
-            }
-            Some(()) = dns_start_rx.recv() => {
-                info!("Setup wizard completed: binding and starting DNS listeners in-process...");
-                let current_cfg = config_arc.load();
+    if dns_start_pending {
+        if setup_pending {
+            info!(
+                "Server running in setup-pending mode: DNS listeners (ports 53/853/443) are not bound until setup completes via web panel"
+            );
+        } else {
+            info!(
+                "HA slave is acl_unprovisioned: admin/HA client is running, DNS listeners stay unbound until the first valid bundle applies"
+            );
+        }
+
+        // A fresh slave must run its replication worker before the listeners
+        // exist so the first bundle can arrive. The worker's apply hook sees no
+        // listener manager yet, so it applies the non-listener components and
+        // persists the document; the gate below then starts listeners from the
+        // applied configuration. A setup-pending slave keeps the historical
+        // ordering (worker starts only after the wizard completes) so a bundle
+        // cannot bypass setup gating.
+        #[cfg(feature = "ha")]
+        let mut slave_worker_started = false;
+        #[cfg(feature = "ha")]
+        if ha_acl_unprovisioned && !setup_pending {
+            spawn_slave_worker_after_listeners(
+                &mut ha_runtime,
+                &server_ctx,
+                &apply_hooks,
+                &runtime,
+                &filter_engine,
+                &metrics,
+                &config_path_buf,
+                &shutdown_rx,
+            );
+            slave_worker_started = true;
+        }
+
+        let shutdown = wait_for_shutdown_signal(custom_shutdown);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                res = &mut shutdown => {
+                    res?;
+                    break;
+                }
+                Some(()) = dns_start_rx.recv() => {
+                    let setup_done = !server_ctx.is_setup_pending();
+                    #[cfg(feature = "ha")]
+                    let bundle_ready = !ha_acl_unprovisioned
+                        || ha_runtime
+                            .tracker
+                            .as_ref()
+                            .is_some_and(sito_ha::SlaveStatusTracker::has_applied_bundle);
+                    #[cfg(not(feature = "ha"))]
+                    let bundle_ready = true;
+                    #[cfg(feature = "ha")]
+                    let start_ready = dns_start_ready(
+                        setup_done,
+                        ha_acl_unprovisioned,
+                        ha_runtime.tracker.as_ref(),
+                    );
+                    #[cfg(not(feature = "ha"))]
+                    let start_ready = setup_done;
+
+                    if !start_ready {
+                        info!(
+                            setup_done,
+                            bundle_ready,
+                            "DNS start gate not satisfied yet; keeping listeners unbound"
+                        );
+                        // A setup-pending slave starts its worker only after the
+                        // wizard completes, so a bundle cannot bypass setup
+                        // gating. It still must wait for the first bundle before
+                        // serving DNS.
+                        #[cfg(feature = "ha")]
+                        if setup_done && !bundle_ready && !slave_worker_started {
+                            spawn_slave_worker_after_listeners(
+                                &mut ha_runtime,
+                                &server_ctx,
+                                &apply_hooks,
+                                &runtime,
+                                &filter_engine,
+                                &metrics,
+                                &config_path_buf,
+                                &shutdown_rx,
+                            );
+                            slave_worker_started = true;
+                        }
+                        continue;
+                    }
+
+                    if setup_pending {
+                        info!("Setup wizard completed and HA provisioning satisfied: binding and starting DNS listeners in-process...");
+                    } else {
+                        info!("HA provisioning satisfied: binding and starting DNS listeners in-process...");
+                    }
+                    let current_cfg = config_arc.load();
                 // The wizard may have configured TLS/ACME after startup, when
                 // the initial acceptors were built from the empty config.
                 // Re-initialize so DoT/DoH/DoQ listen immediately instead of
@@ -554,16 +749,18 @@ pub async fn run_server_with_lease(
                 *listener_manager.lock().await = Some(manager);
                 readiness.set_listeners_ready();
                 #[cfg(feature = "ha")]
-                spawn_slave_worker_after_listeners(
-                    &mut ha_runtime,
-                    &server_ctx,
-                    &apply_hooks,
-                    &runtime,
-                    &filter_engine,
-                    &metrics,
-                    &config_path_buf,
-                    &shutdown_rx,
-                );
+                if !slave_worker_started {
+                    spawn_slave_worker_after_listeners(
+                        &mut ha_runtime,
+                        &server_ctx,
+                        &apply_hooks,
+                        &runtime,
+                        &filter_engine,
+                        &metrics,
+                        &config_path_buf,
+                        &shutdown_rx,
+                    );
+                }
 
                 info!(
                     port = current_cfg.dns.port,
@@ -572,6 +769,8 @@ pub async fn run_server_with_lease(
                 );
 
                 wait_for_shutdown_signal(None).await?;
+                    break;
+                }
             }
         }
     } else {

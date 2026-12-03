@@ -19,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Cached metadata for a downloaded blocklist to support conditional HTTP updates.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -165,8 +165,7 @@ fn build_client(
     if let Some((host, addrs)) = pinned {
         builder = builder.resolve_to_addrs(host, addrs);
     }
-    builder.build().map_err(|e| FilterError::InvalidUrl {
-        url: String::new(),
+    builder.build().map_err(|e| FilterError::ClientUnavailable {
         reason: format!("failed to build HTTP client: {e}"),
     })
 }
@@ -300,6 +299,9 @@ async fn load_cache_or(
 pub struct SubscriptionFetcher {
     /// Base HTTP client; `None` when the TLS backend failed to initialize.
     client: Option<reqwest::Client>,
+    /// The stored reason the base client is missing, so `fetch_or_cached`
+    /// reports a `ClientUnavailable` error instead of blaming the list URL.
+    client_error: Option<String>,
     max_bytes: usize,
     timeout: Duration,
     max_retries: usize,
@@ -336,13 +338,49 @@ impl SubscriptionFetcher {
         max_retries: usize,
         initial_backoff: Duration,
     ) -> Self {
-        let client = build_client(timeout, None).ok();
+        Self::from_client_result(
+            timeout,
+            max_bytes,
+            max_retries,
+            initial_backoff,
+            build_client(timeout, None),
+        )
+    }
+
+    /// Stores the client (or the exact reason it could not be built) so the
+    /// failure is reported once at construction and reused by every fetch.
+    fn from_client_result(
+        timeout: Duration,
+        max_bytes: usize,
+        max_retries: usize,
+        initial_backoff: Duration,
+        client: Result<reqwest::Client, FilterError>,
+    ) -> Self {
+        let (client, client_error) = match client {
+            Ok(client) => (Some(client), None),
+            Err(FilterError::ClientUnavailable { reason }) => {
+                error!(
+                    reason = %reason,
+                    "Failed to build the blocklist HTTP client; network list downloads will fail until the backend is available"
+                );
+                (None, Some(reason))
+            }
+            Err(other) => {
+                let reason = other.to_string();
+                error!(
+                    error = %other,
+                    "Failed to build the blocklist HTTP client; network list downloads will fail until the backend is available"
+                );
+                (None, Some(reason))
+            }
+        };
 
         Self {
             client,
+            client_error,
             max_bytes,
-            timeout,
             max_retries,
+            timeout,
             initial_backoff,
             file_allowlist: Vec::new(),
             allow_empty: false,
@@ -648,10 +686,14 @@ impl SubscriptionFetcher {
         };
         let client = match pinned.as_ref() {
             Some((host, addrs)) => build_client(self.timeout, Some((host.as_str(), addrs)))?,
-            None => self.client.clone().ok_or_else(|| FilterError::InvalidUrl {
-                url: url.to_string(),
-                reason: "HTTP client is unavailable on this build".to_string(),
-            })?,
+            None => self
+                .client
+                .clone()
+                .ok_or_else(|| FilterError::ClientUnavailable {
+                    reason: self.client_error.clone().unwrap_or_else(|| {
+                        "HTTP client was not initialized on this build".to_string()
+                    }),
+                })?,
         };
 
         let mut conditional = read_metadata(&meta_path).await;
@@ -1801,6 +1843,40 @@ mod tests {
             !meta_path.exists(),
             "the mismatched cache metadata must be quarantined"
         );
+
+        let _ = tokio::fs::remove_dir_all(&data_dir).await;
+    }
+
+    /// A failed HTTP client build must surface as `client_unavailable`, not as
+    /// a misleading `invalid_url` for the list URL. The stored build error is
+    /// what the operator needs to fix (usually the TLS backend).
+    #[tokio::test]
+    async fn test_subscription_fetcher_surfaces_client_build_failure() {
+        let data_dir = temp_dir("sito_client_build_failure");
+        let mut fetcher = SubscriptionFetcher::from_client_result(
+            Duration::from_secs(5),
+            1024 * 1024,
+            0,
+            Duration::from_millis(10),
+            Err(FilterError::ClientUnavailable {
+                reason: "TLS backend unavailable in test".to_string(),
+            }),
+        );
+        // An IP literal target skips DNS resolution, so the test reaches the
+        // stored-client check without any network I/O.
+        fetcher.allow_private_targets = true;
+
+        let err = fetcher
+            .fetch_or_cached("client-failure", "http://127.0.0.1:9/list.txt", &data_dir)
+            .await
+            .expect_err("a build without an HTTP client must not report a URL error");
+        match err {
+            FilterError::ClientUnavailable { reason } => assert!(
+                reason.contains("TLS backend unavailable in test"),
+                "the original client build error must survive: {reason}"
+            ),
+            other => panic!("expected ClientUnavailable, got: {other}"),
+        }
 
         let _ = tokio::fs::remove_dir_all(&data_dir).await;
     }

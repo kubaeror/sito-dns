@@ -44,18 +44,21 @@ use std::sync::{Arc, Mutex};
 /// `[upstream]` setting that affects manager construction, not just the server
 /// list: a reload that only changes the bootstrap, timeout, strategy, pool size
 /// or `allow_private_targets` must not keep the stale manager (and its old SSRF
-/// policy) alive.
+/// policy) alive. The resolved weight list is part of the key too: two clients
+/// may share a server list but configure different weights, and inherited
+/// weights change when the global list changes.
 ///
 /// Keeping this in one place is deliberate. The builder and the query path
 /// previously formatted keys independently, so the production map was keyed by
 /// a fingerprint while lookups used a plain `servers.join(",")`; every scoped
 /// client silently fell back to the global upstreams.
 #[must_use]
-pub fn scoped_upstream_key(config: &Config, servers: &[String]) -> String {
+pub fn scoped_upstream_key(config: &Config, servers: &[String], weights: &[u32]) -> String {
     let up = &config.upstream;
     format!(
-        "{}|bootstrap={:?}|timeout_ms={}|strategy={:?}|pool_size={}|allow_private_targets={}",
+        "{}|weights={:?}|bootstrap={:?}|timeout_ms={}|strategy={:?}|pool_size={}|allow_private_targets={}",
         servers.join(","),
+        weights,
         up.bootstrap,
         up.timeout_ms,
         up.strategy,
@@ -160,6 +163,22 @@ impl From<&Config> for TransportPolicy {
     }
 }
 
+/// Whether a cache-policy change is a TTL-only (warm-entry) change.
+///
+/// `true` only when at least one TTL/resize field changed and the fields that
+/// alter cache semantics rather than clamping (`enabled`, `prefetch`) did not.
+/// The caller must additionally require that the filter and DNSSEC policy are
+/// unchanged before taking the warm path; those changes still invalidate every
+/// old entry through the policy/filter epochs.
+fn cache_apply_is_warm(current: &CacheConfig, next: &CacheConfig) -> bool {
+    let ttl_or_size_changed = current.min_ttl != next.min_ttl
+        || current.max_ttl != next.max_ttl
+        || current.negative_ttl_max != next.negative_ttl_max
+        || current.serve_stale_hours != next.serve_stale_hours
+        || current.size_mb != next.size_mb;
+    ttl_or_size_changed && current.enabled == next.enabled && current.prefetch == next.prefetch
+}
+
 /// Everything a successful apply publishes together.
 #[derive(Clone)]
 pub struct ApplyPlan {
@@ -245,9 +264,11 @@ pub struct RuntimeSnapshot {
 /// Shared holder publishing [`RuntimeSnapshot`] values atomically.
 pub struct RuntimeState {
     snapshot: ArcSwap<RuntimeSnapshot>,
-    /// The single generation counter. Every config apply advances it and the
-    /// cache filters entries and in-flight inserts by it. Filter-only
-    /// refreshes flush entries but leave the generation/epoch unchanged.
+    /// The single generation counter. Every apply that can change a validation
+    /// or filtering decision — filter/DNSSEC changes and non-TTL cache-policy
+    /// changes — advances it, and the cache filters entries and in-flight
+    /// inserts by it. A TTL-only cache apply and a filter-only refresh leave it
+    /// unchanged; their entries stay warm (the TTL apply re-clamps them lazily).
     cache: Arc<DnsCache>,
     /// Monotonic filter generation, independent of the config/DNSSEC
     /// generation so a filter-only refresh cannot invalidate a staged apply's
@@ -426,8 +447,11 @@ impl RuntimeState {
     /// Nothing visible changes until every check passed: config validation,
     /// cache-policy validation, filter presence (when filtering is enabled),
     /// and the generation check (when the caller supplied one through
-    /// [`Self::apply_expecting`]). The cache generation is then advanced and a
-    /// single `ArcSwap::store` publishes the new snapshot.
+    /// [`Self::apply_expecting`]). A TTL-only cache-policy change publishes the
+    /// new policy without advancing the generation and keeps warm entries
+    /// (lazily re-clamped); any filter, DNSSEC or other cache-policy change
+    /// advances the generation and invalidates old entries. A single
+    /// `ArcSwap::store` publishes the new snapshot.
     pub async fn apply(&self, plan: ApplyPlan) -> Result<RuntimeGeneration, ApplyError> {
         self.apply_expecting(plan, None).await
     }
@@ -535,12 +559,35 @@ impl RuntimeState {
         // 4. Re-key the cache after every fallible stage succeeded. Holding the
         //    apply mutex means no other apply can interleave and leave the live
         //    cache config different from the published snapshot.
-        self.cache
-            .update_config_for_generation(plan.cache_policy.clone())
-            .await;
-        let generation = self.cache.advance_policy_epoch();
-        let filter_changed = !filter_ptr_eq(current.filter.as_ref(), plan.filter.as_ref())
-            || !Arc::ptr_eq(&current.group_filters, &plan.group_filters);
+        //
+        //    A TTL-only change keeps warm entries: the cache publishes the new
+        //    policy and TTL epoch atomically, entries stay servable, and each
+        //    one is re-clamped lazily on its next access. Any filter, DNSSEC or
+        //    non-TTL cache-policy change keeps the existing epoch-invalidation
+        //    behaviour, so old validation/filter decisions cannot be served.
+        // Compare compiled content, not `Arc` identity: a `Sync` apply always
+        // rebuilds the snapshot even when `[filtering]` and the client groups
+        // are unchanged, and that must not invalidate warm cache entries.
+        let filter_changed = !filter_content_eq(current.filter.as_ref(), plan.filter.as_ref())
+            || !group_filters_eq(&current.group_filters, &plan.group_filters);
+        let dnssec_changed = current.dnssec_policy.config != plan.dnssec_policy.config;
+        let warm_cache_apply = !filter_changed
+            && !dnssec_changed
+            && cache_apply_is_warm(&current.cache_policy, &plan.cache_policy);
+        if warm_cache_apply {
+            self.cache
+                .update_config_for_ttl_apply(plan.cache_policy.clone())
+                .await;
+        } else {
+            self.cache
+                .update_config_for_generation(plan.cache_policy.clone())
+                .await;
+        }
+        let generation = if warm_cache_apply {
+            current.generation
+        } else {
+            self.cache.advance_policy_epoch()
+        };
         let filter_epoch = if filter_changed {
             self.filter_epoch.fetch_add(1, Ordering::AcqRel) + 1
         } else {
@@ -576,9 +623,8 @@ impl RuntimeState {
 
         // Every previous entry belongs to an older generation and is already
         // unservable; reclaim it when the rule set or DNSSEC policy changed.
-        if !filter_ptr_eq(current.filter.as_ref(), next.filter.as_ref())
-            || current.dnssec_policy.config != next.dnssec_policy.config
-        {
+        // A warm TTL-only apply leaves both unchanged, so warm entries survive.
+        if filter_changed || dnssec_changed {
             self.cache.flush();
         }
 
@@ -718,6 +764,37 @@ fn filter_ptr_eq(a: Option<&Arc<FilterSnapshot>>, b: Option<&Arc<FilterSnapshot>
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         _ => false,
     }
+}
+
+/// Two compiled snapshots are semantically equal when they contain the same
+/// rules and the same compile outcome.
+///
+/// A `Sync` apply recompiles even an unchanged `[filtering]` section into a new
+/// `Arc`, so pointer identity alone would classify every config apply as a
+/// filter change and needlessly invalidate the cache. Comparing the rules also
+/// catches a list body that changed between refreshes: those produce different
+/// rules and must still flush old-filter answers.
+fn filter_snapshot_eq(a: &FilterSnapshot, b: &FilterSnapshot) -> bool {
+    a.unavailable == b.unavailable
+        && a.dropped_regex_patterns == b.dropped_regex_patterns
+        && a.rule_count == b.rule_count
+        && a.rules == b.rules
+}
+
+fn filter_content_eq(a: Option<&Arc<FilterSnapshot>>, b: Option<&Arc<FilterSnapshot>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || filter_snapshot_eq(a, b),
+        _ => false,
+    }
+}
+
+fn group_filters_eq(a: &GroupSnapshots, b: &GroupSnapshots) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(name, left)| {
+            b.get(name)
+                .is_some_and(|right| Arc::ptr_eq(left, right) || filter_snapshot_eq(left, right))
+        })
 }
 
 /// Maps client-group policy onto the filter engine's per-group rule sets.

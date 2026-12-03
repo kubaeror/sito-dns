@@ -8,12 +8,24 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub async fn settings_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
 
-    let cfg = ctx.config.load();
+    let (cache_size_mb, min_ttl, dnssec_enabled, rate_limit) = {
+        let cfg = ctx.config.load();
+        (
+            cfg.dns.cache.size_mb,
+            cfg.dns.cache.min_ttl,
+            cfg.dns.dnssec.validate,
+            cfg.dns.rate_limit_per_ip,
+        )
+    };
+    // On a replica slave every field on this page is shared, master-managed
+    // policy. Render the form read-only instead of letting the POST bounce off
+    // the slave middleware with a JSON 409.
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     HtmlTemplate(SettingsTemplate {
         csrf_token: &csrf,
@@ -22,10 +34,12 @@ pub async fn settings_page(State(ctx): State<ServerContext>, headers: HeaderMap)
         user_role: &user.role.to_string(),
         active_tab: "settings",
         version: env!("CARGO_PKG_VERSION"),
-        cache_size_mb: cfg.dns.cache.size_mb,
-        min_ttl: cfg.dns.cache.min_ttl,
-        dnssec_enabled: cfg.dns.dnssec.validate,
-        rate_limit: cfg.dns.rate_limit_per_ip,
+        cache_size_mb,
+        min_ttl,
+        dnssec_enabled,
+        rate_limit,
+        ha_replica,
+        ha_master_url,
     })
     .into_response()
 }
@@ -44,11 +58,8 @@ pub async fn settings_save_handler(
     headers: HeaderMap,
     Form(form): Form<SaveSettingsForm>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Admin {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Admin) {
+        return response;
     }
 
     // Read the current config only after taking the apply lock so a concurrent
@@ -65,14 +76,12 @@ pub async fn settings_save_handler(
     // write rolls the in-memory apply back. `[filtering]` is untouched, so
     // the already-loaded rules are reused instead of refetching blocklists.
     let filter_apply = filter_apply_for(&ctx.config.load(), &new_cfg);
-    if let Err(e) =
-        apply_and_persist_config_locked(&ctx, &new_cfg, filter_apply, hooks.as_dyn()).await
-    {
-        tracing::error!("Failed to apply settings: {e:?}");
-        return StatusCode::from_u16(e.status)
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-            .into_response();
-    }
-
-    Redirect::to("/settings").into_response()
+    apply_or_error_page(
+        &ctx,
+        &new_cfg,
+        filter_apply,
+        hooks.as_dyn(),
+        ApplyPageAction::status_only("Failed to apply settings", "/settings"),
+    )
+    .await
 }

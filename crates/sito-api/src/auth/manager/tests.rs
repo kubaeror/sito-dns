@@ -27,6 +27,63 @@ async fn enable_totp(mgr: &AuthManager, username: &str) -> TotpSetupResponse {
     setup
 }
 
+/// The two 50-field literals were replaced by one constructor. It must carry
+/// the same paths and policy the public constructors derive, so persistence,
+/// session lifetime and token expiry stay identical.
+#[test]
+fn test_auth_manager_empty_with_matches_constructors() {
+    let direct = AuthManager::empty_with(
+        AuthManagerPaths {
+            users: None,
+            sessions: None,
+            tokens: None,
+        },
+        AuthManagerLimits {
+            session_ttl_secs: 7 * 3600,
+            login_rate_limit: 3,
+            token_default_ttl_days: 0,
+            token_max_ttl_days: 0,
+        },
+    );
+    let via_config = AuthManager::with_config(7, 3);
+    assert_eq!(direct.session_ttl_secs, via_config.session_ttl_secs);
+    assert_eq!(direct.login_rate_limit, via_config.login_rate_limit);
+    assert_eq!(direct.users_path, via_config.users_path);
+    assert_eq!(direct.sessions_path, via_config.sessions_path);
+    assert_eq!(direct.tokens_path, via_config.tokens_path);
+    assert_eq!(
+        direct.api_rate_limiter.limit(),
+        via_config.api_rate_limiter.limit()
+    );
+
+    let dir = auth_temp_dir("empty_with");
+    let via_storage = AuthManager::with_storage_full(&dir, 7, 3, true, true, 10, 20).unwrap();
+    let rebuilt = AuthManager::empty_with(
+        AuthManagerPaths {
+            users: via_storage.users_path.clone(),
+            sessions: via_storage.sessions_path.clone(),
+            tokens: via_storage.tokens_path.clone(),
+        },
+        AuthManagerLimits {
+            session_ttl_secs: via_storage.session_ttl_secs,
+            login_rate_limit: via_storage.login_rate_limit,
+            token_default_ttl_days: via_storage.token_default_ttl_days,
+            token_max_ttl_days: via_storage.token_max_ttl_days,
+        },
+    );
+    assert_eq!(rebuilt.users_path, via_storage.users_path);
+    assert_eq!(rebuilt.sessions_path, via_storage.sessions_path);
+    assert_eq!(rebuilt.tokens_path, via_storage.tokens_path);
+    assert_eq!(rebuilt.session_ttl_secs, via_storage.session_ttl_secs);
+    assert_eq!(rebuilt.login_rate_limit, via_storage.login_rate_limit);
+    assert_eq!(
+        rebuilt.token_default_ttl_days,
+        via_storage.token_default_ttl_days
+    );
+    assert_eq!(rebuilt.token_max_ttl_days, via_storage.token_max_ttl_days);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn test_auth_manager_login_and_session() {
     let mgr = AuthManager::new();
@@ -127,6 +184,30 @@ async fn test_reauth_lockout_triggers_on_the_fifth_failure() {
             Err(ReauthError::LockedOut { .. })
         ),
         "the fifth failure must be the 429 lockout, like login"
+    );
+}
+
+/// D2: an expired re-authentication ticket is never accepted, and validation
+/// prunes it from the store instead of leaving stale grants behind.
+#[test]
+fn test_expired_reauth_ticket_is_rejected_and_pruned() {
+    let mgr = AuthManager::new();
+    let token = "expired-ticket".to_string();
+    lock(&mgr.reauth_tokens).insert(
+        token.clone(),
+        ReauthGrant {
+            username: "admin".to_string(),
+            session_id: "session".to_string(),
+            credential_epoch: 0,
+            expires_at: Instant::now(),
+        },
+    );
+
+    assert!(!mgr.take_reauth_token(&token, "admin", "session"));
+    assert_eq!(
+        mgr.reauth_tokens_len(),
+        0,
+        "an expired ticket must be pruned on validation"
     );
 }
 
@@ -1408,6 +1489,7 @@ async fn test_token_persistence_and_expiry() {
             true,
             true,
             30, // 30-day token TTL
+            365,
         )
         .unwrap();
         let (meta, resp) = mgr
@@ -1437,6 +1519,157 @@ async fn test_token_persistence_and_expiry() {
     assert!(mgr.delete_token(&meta.id).await);
     let mgr2 = AuthManager::with_storage(&temp_dir, 24, 5).unwrap();
     assert!(mgr2.validate_token(&plaintext).is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+fn expiry_days_from_now(meta: &ApiTokenMeta) -> i64 {
+    let expires_at = meta.expires_at.expect("token must carry an expiry");
+    (expires_at - chrono::Utc::now().timestamp()) / 86_400
+}
+
+#[tokio::test]
+async fn test_token_expiry_policy_default_explicit_and_zero() {
+    let mgr = AuthManager::with_config_and_storage_full(
+        None, 24, 5, true, false, 30, // default lifetime
+        90, // maximum lifetime
+    )
+    .unwrap();
+
+    // Omitted uses the configured default.
+    let (meta, _) = mgr
+        .create_token("default", Role::Viewer, Some("admin"))
+        .await
+        .expect("default token");
+    assert_eq!(meta.owner.as_deref(), Some("admin"));
+    assert_eq!(expiry_days_from_now(&meta), 30);
+
+    // An explicit shorter lifetime is honoured.
+    let (meta, _) = mgr
+        .create_token_with_expiry("short", Role::Viewer, Some("admin"), Some(7))
+        .await
+        .expect("short token");
+    assert_eq!(expiry_days_from_now(&meta), 7);
+
+    // Exactly the maximum is accepted.
+    let (meta, _) = mgr
+        .create_token_with_expiry("max", Role::Viewer, Some("admin"), Some(90))
+        .await
+        .expect("max token");
+    assert_eq!(expiry_days_from_now(&meta), 90);
+
+    // Above the maximum is rejected explicitly (400 at the API layer) and no
+    // token is stored.
+    let before = mgr.list_tokens().len();
+    let err = mgr
+        .create_token_with_expiry("too-long", Role::Viewer, Some("admin"), Some(91))
+        .await
+        .expect_err("above the maximum must be rejected");
+    assert_eq!(
+        err,
+        CreateTokenError::ExpiryExceedsMax {
+            requested_days: 91,
+            max_days: 90
+        }
+    );
+    assert_eq!(mgr.list_tokens().len(), before, "no token may be stored");
+
+    // `0` requests no expiry and is rejected while a maximum exists.
+    let err = mgr
+        .create_token_with_expiry("forever", Role::Viewer, Some("admin"), Some(0))
+        .await
+        .expect_err("no-expiry token must be rejected under a maximum");
+    assert_eq!(
+        err,
+        CreateTokenError::NonExpiringTokenNotAllowed { max_days: 90 }
+    );
+    assert_eq!(mgr.list_tokens().len(), before);
+}
+
+#[tokio::test]
+async fn test_token_expiry_policy_without_maximum_allows_zero() {
+    let mgr = AuthManager::with_config_and_storage_full(
+        None, 24, 5, true, false, 30, 0, // no maximum
+    )
+    .unwrap();
+
+    let (meta, _) = mgr
+        .create_token_with_expiry("forever", Role::Viewer, None, Some(0))
+        .await
+        .expect("max = 0 permits non-expiring tokens");
+    assert!(meta.expires_at.is_none());
+
+    // A large explicit lifetime is also accepted when no cap is configured.
+    let (meta, _) = mgr
+        .create_token_with_expiry("long", Role::Viewer, None, Some(10_000))
+        .await
+        .expect("max = 0 removes the cap");
+    assert_eq!(expiry_days_from_now(&meta), 10_000);
+}
+
+#[tokio::test]
+async fn test_lowering_token_max_ttl_preserves_existing_tokens() {
+    let temp_dir = std::env::temp_dir().join(format!("sito_tokpolicy_{}", rand::random::<u64>()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    let (long_plaintext, no_expiry_plaintext) = {
+        let mgr = AuthManager::with_config_and_storage_full(
+            Some(temp_dir.join("users.toml")),
+            24,
+            5,
+            true,
+            true,
+            30,
+            365,
+        )
+        .unwrap();
+        let (meta, resp) = mgr
+            .create_token_with_expiry("long-lived", Role::Viewer, None, Some(365))
+            .await
+            .expect("token");
+        assert_eq!(expiry_days_from_now(&meta), 365);
+
+        // Simulate a token persisted by an older release with no expiry.
+        let (mut legacy_meta, legacy_resp) = mgr
+            .create_token("legacy-no-expiry", Role::Viewer, None)
+            .await
+            .expect("legacy token");
+        legacy_meta.expires_at = None;
+        lock(&mgr.tokens).insert(legacy_meta.hash.clone(), legacy_meta);
+        mgr.save_tokens_async().await;
+        (resp.token, legacy_resp.token)
+    };
+
+    // An upgrade that lowers the maximum must not rewrite, shorten, evict, or
+    // expire the already-persisted tokens.
+    let mgr = AuthManager::with_config_and_storage_full(
+        Some(temp_dir.join("users.toml")),
+        24,
+        5,
+        true,
+        true,
+        30,
+        30,
+    )
+    .unwrap();
+    let meta = mgr
+        .validate_token(&long_plaintext)
+        .expect("existing token must remain valid after the policy change");
+    assert!(
+        expiry_days_from_now(&meta) > 30,
+        "the existing expiry must not be shortened"
+    );
+    assert!(
+        mgr.validate_token(&no_expiry_plaintext).is_some(),
+        "an existing no-expiry token must remain valid after the upgrade"
+    );
+
+    // New tokens follow the new policy.
+    let (new_meta, _) = mgr
+        .create_token("new", Role::Viewer, None)
+        .await
+        .expect("new token");
+    assert_eq!(expiry_days_from_now(&new_meta), 30);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -1497,6 +1730,7 @@ fn test_session_persistence_can_be_disabled() {
         5,
         true,
         false, // session_persist disabled
+        0,
         0,
     )
     .unwrap();
@@ -2914,6 +3148,82 @@ async fn test_reset_admin_reports_users_write_failure() {
         "reset-admin must not report success when users.toml was not written"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R-14: the users/sessions/tokens temporary sibling is `0600` from the first
+/// open, so no local reader can catch the inode while content is written.
+///
+/// The process umask is `0o000`, which would make an ordinary create `0o666`;
+/// observing `0o600` before any content is written proves the creation-time
+/// mode rather than a later `set_permissions`.
+#[cfg(unix)]
+#[test]
+fn test_users_temp_file_is_0600_from_creation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = auth_temp_dir("users_temp_mode");
+    let tmp = dir.join("users.tmp.1");
+
+    let mode = crate::test_umask::with_permissive_umask(|| {
+        let file = super::create_private_temp(&tmp).expect("create users temp");
+        drop(file);
+        std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777
+    });
+
+    assert_eq!(mode, 0o600, "users.toml temp must be 0600 at creation");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R-14: the production users writer commits exactly `0600` even when the
+/// process umask would make an ordinary create world-writable.
+#[cfg(unix)]
+#[test]
+fn test_secret_file_write_path_is_0600_under_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = auth_temp_dir("secret_write_mode");
+    let path = dir.join("users.toml");
+    crate::test_umask::with_permissive_umask(|| {
+        super::write_secret_file(&path, "secret = true\n").expect("write secret file");
+    });
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "committed users file must be 0600");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret = true\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R-14: a pre-existing (possibly attacker-planted) wider temp file is never
+/// opened, truncated or written through; the writer picks a fresh name.
+#[cfg(unix)]
+#[test]
+fn test_existing_wider_temp_file_is_never_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = auth_temp_dir("planted_temp");
+    let planted = dir.join("users.tmp.4242");
+    std::fs::write(&planted, "sentinel\n").unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = super::create_private_temp(&planted).expect_err("existing temp must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&planted).unwrap(), "sentinel\n");
+
+    let path = dir.join("users.toml");
+    super::write_secret_file(&path, "new = true\n").expect("write secret file");
+
+    assert_eq!(
+        std::fs::read_to_string(&planted).unwrap(),
+        "sentinel\n",
+        "the planted inode must not be written"
+    );
+    assert_eq!(
+        std::fs::metadata(&planted).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "the planted inode mode must be untouched"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new = true\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

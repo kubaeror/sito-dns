@@ -8,13 +8,14 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub async fn system_page(State(ctx): State<ServerContext>, headers: HeaderMap) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
-    let csrf = get_csrf_token(&ctx, &headers);
 
-    let status = get_status_response(&ctx).await;
+    let status = common::status_response(&ctx).await;
     let uptime_str = format_duration(status.uptime_seconds);
+    let (ha_replica, ha_master_url) = ha_read_only_context(&ctx);
 
     HtmlTemplate(SystemTemplate {
         csrf_token: &csrf,
@@ -25,6 +26,8 @@ pub async fn system_page(State(ctx): State<ServerContext>, headers: HeaderMap) -
         version: env!("CARGO_PKG_VERSION"),
         status: &status,
         uptime_str,
+        ha_replica,
+        ha_master_url,
     })
     .into_response()
 }
@@ -34,11 +37,8 @@ pub async fn system_reload_handler(
     Extension(hooks): Extension<ApplyHooks>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
-    if user.role < Role::Admin {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(response) = PageSession::require(&ctx, &headers, Role::Admin) {
+        return response;
     }
 
     let toml_str = match tokio::fs::read_to_string(&ctx.config_path).await {
@@ -50,9 +50,12 @@ pub async fn system_reload_handler(
             );
         }
     };
-    // One shared apply/publish path with the REST reload and file watcher:
-    // deep validation, rollback on failure, D8 HA semantics, and oversized
-    // bundle rollback all behave identically here.
+    // Reuses the watcher/file-apply path (deep validation, rollback on
+    // failure, D8 HA semantics, oversized-bundle handling), but it is not
+    // identical to the REST reload: both reject restart-only, fenced and
+    // slave-shared documents with 409 here, while `POST /api/v2/config/reload`
+    // returns 200 with `restart_required` and applies nothing live when a
+    // restart-only field changed.
     match apply_config_document_event(&ctx, &toml_str, FilterApply::Sync, hooks.as_dyn()).await {
         ConfigFileApplyOutcome::SelfWriteIgnored | ConfigFileApplyOutcome::Applied(_) => {
             Redirect::to("/system").into_response()
@@ -172,12 +175,13 @@ pub async fn system_update_check_handler(
     State(ctx): State<ServerContext>,
     headers: HeaderMap,
 ) -> Response {
-    if get_session_user(&ctx, &headers).is_none() {
-        return Redirect::to("/login").into_response();
-    }
-    let csrf = get_csrf_token(&ctx, &headers);
+    let PageSession { csrf, .. } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
 
-    match crate::updater::check_for_update(None).await {
+    let data_dir = ctx.config.load().server.data_dir.clone();
+    match crate::updater::check_for_update(None, &data_dir).await {
         Ok(info) => axum::response::Html(update_check_html(&info, &csrf)).into_response(),
         Err(e) => {
             axum::response::Html(format!(
@@ -199,11 +203,12 @@ pub async fn system_update_apply_handler(
     State(ctx): State<ServerContext>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, .. } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
-    if user.role != crate::auth::token::Role::Admin {
+    if user.role != Role::Admin {
         return axum::response::Html(
             r#"<div style="padding: 12px; background: rgba(239, 68, 68, 0.1); border: 1px solid var(--danger); border-radius: 6px; color: var(--danger); font-size: 0.875rem;">
                 Permission denied: Only administrators can install updates.
@@ -212,7 +217,8 @@ pub async fn system_update_apply_handler(
     }
 
     let require_signature = ctx.config.load().server.update_require_signature;
-    match crate::updater::apply_update(None, false, require_signature).await {
+    let data_dir = ctx.config.load().server.data_dir.clone();
+    match crate::updater::apply_update(None, false, require_signature, &data_dir).await {
         Ok(msg) => axum::response::Html(format!(
             r#"<div style="padding: 14px; background: rgba(34, 197, 94, 0.1); border: 1px solid var(--success); border-radius: 6px;">
                 <div style="font-weight: 600; color: var(--success); margin-bottom: 4px;">Update Successful!</div>

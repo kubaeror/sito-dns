@@ -60,7 +60,7 @@
         Refresh
       </button>
 
-      <form action="/api/v1/querylog/clear" method="POST" hx-post="/api/v1/querylog/clear" hx-confirm="Are you sure you want to clear all query logs?" hx-target="#query-table-body" hx-swap="innerHTML" style="margin:0;">
+      <form action="/api/v2/querylog/clear" method="POST" hx-post="/api/v2/querylog/clear" hx-confirm="Are you sure you want to clear all query logs?" hx-target="#query-table-body" hx-swap="innerHTML" style="margin:0;">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn btn-outline btn-sm" style="color: var(--accent-danger);" title="Clear query history">
           Clear Logs
@@ -73,9 +73,6 @@
 <div class="card">
   <div class="card-header">
     <div class="card-title">Queries Log Stream</div>
-    <div style="display: flex; align-items: center; gap: 8px;">
-      <span class="badge badge-success">Live Polling (3s)</span>
-    </div>
   </div>
 
   <div class="table-container">
@@ -100,5 +97,7 @@
       </tbody>
     </table>
   </div>
+
+  {% include "partials/querylog_history_controls.html" %}
 </div>
 {% endblock %}

@@ -31,6 +31,12 @@ pub enum FilterError {
     #[error("Invalid URL '{url}': {reason}")]
     InvalidUrl { url: String, reason: String },
 
+    /// The HTTP client needed for list downloads could not be built (most
+    /// often the TLS backend failed to initialize). This is not a property of
+    /// the list URL, so it gets its own variant instead of `InvalidUrl`.
+    #[error("HTTP client is unavailable: {reason}")]
+    ClientUnavailable { reason: String },
+
     #[error("Cached blocklist '{path}' failed its integrity check: {reason}")]
     CacheCorrupted { path: PathBuf, reason: String },
 

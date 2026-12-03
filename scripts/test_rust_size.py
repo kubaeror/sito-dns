@@ -38,6 +38,17 @@ def write_lib(root: Path, source: str) -> Path:
     return path
 
 
+def write_module(root: Path, relative: str, source: str) -> Path:
+    path = root / "crates" / "fixture" / "src" / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    return path
+
+
+def write_oversized_sibling(root: Path, relative: str) -> Path:
+    return write_module(root, relative, "// test-only filler\n" * 2101)
+
+
 def run_checker(mode: str, root: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(RUST_SIZE), mode, "--root", str(root)],
@@ -81,6 +92,87 @@ class CfgTestForms(unittest.TestCase):
             self.assertIn("after_block", functions, name)
             self.assertLessEqual(functions["production"].line_count, 10, name)
             self.assertLessEqual(functions["after_block"].line_count, 4, name)
+
+
+class SignatureTerminators(unittest.TestCase):
+    """Semicolons inside signature type syntax are not item terminators."""
+
+    def test_array_semicolon_in_signature_is_measured(self) -> None:
+        source = fixture("array_semicolon_signature.rs")
+        production, _ = size.production_source(source)
+        functions = {function.name: function for function in size.find_functions(production)}
+        self.assertIn("handle_array", functions)
+        self.assertGreater(functions["handle_array"].line_count, 200)
+        # The #[cfg(test)] module after the function must stay excluded; a
+        # terminator scan that skipped the signature would also swallow it.
+        self.assertEqual(functions["handle_array"].line_end, 212)
+        self.assertEqual(
+            sorted(functions), ["handle_array"]
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_lib(root, source)
+            self.assertEqual(len(size.function_violations(200, root)), 1)
+            self.assertEqual(run_checker("functions", root).returncode, 1)
+
+    def test_short_array_signature_is_measured_as_small(self) -> None:
+        source = fixture("short_array_signature.rs")
+        production, _ = size.production_source(source)
+        functions = {function.name: function for function in size.find_functions(production)}
+        self.assertIn("short", functions)
+        self.assertEqual(functions["short"].line_count, 3)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_lib(root, source)
+            self.assertEqual(size.function_violations(200, root), [])
+            self.assertEqual(run_checker("functions", root).returncode, 0)
+
+
+class SiblingTestModules(unittest.TestCase):
+    """A sibling file gated by ``#[cfg(test)] mod <name>;`` is test code."""
+
+    def test_gated_tests_sibling_is_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_lib(root, fixture("gated_tests_module.rs"))
+            write_oversized_sibling(root, "tests.rs")
+            self.assertEqual(size.file_size_violations(2000, root), [])
+            self.assertEqual(run_checker("files", root).returncode, 0)
+
+    def test_gated_arbitrarily_named_sibling_is_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_module(root, "promotion/mod.rs", fixture("gated_engine_tests_module.rs"))
+            write_oversized_sibling(root, "promotion/engine_tests.rs")
+            self.assertEqual(size.file_size_violations(2000, root), [])
+            self.assertEqual(run_checker("files", root).returncode, 0)
+
+    def test_ungated_tests_sibling_is_not_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_lib(root, fixture("ungated_tests_module.rs"))
+            write_oversized_sibling(root, "tests.rs")
+            self.assertEqual(len(size.file_size_violations(2000, root)), 1)
+            self.assertEqual(run_checker("files", root).returncode, 1)
+
+    def test_gated_declaration_in_comment_or_string_does_not_exclude(self) -> None:
+        for name in ("gated_tests_in_comment.rs", "gated_tests_in_string.rs"):
+            with self.subTest(fixture=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                write_lib(root, fixture(name))
+                write_oversized_sibling(root, "tests.rs")
+                self.assertEqual(len(size.file_size_violations(2000, root)), 1)
+                self.assertEqual(run_checker("files", root).returncode, 1)
+
+    def test_file_nested_below_gated_tests_module_is_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_lib(root, "#[cfg(test)]\nmod tests;\n")
+            write_module(root, "tests/mod.rs", "mod helpers;\n")
+            write_oversized_sibling(root, "tests/helpers.rs")
+            self.assertEqual(size.file_size_violations(2000, root), [])
+            self.assertEqual(run_checker("files", root).returncode, 0)
 
 
 class Thresholds(unittest.TestCase):

@@ -15,7 +15,9 @@ sito-upstream.workspace = true
 sito-cache.workspace = true
 sito-runtime.workspace = true
 sito-filter.workspace = true
-sito-dnssec.workspace = true
+# The DNSSEC fixtures build real signed responses, so this test-only crate
+# turns on the helpers that are otherwise absent from production builds.
+sito-dnssec = { workspace = true, features = ["test-util"] }
 sito-clients.workspace = true
 sito-rewrites.workspace = true
 sito-ha = { workspace = true, optional = true }

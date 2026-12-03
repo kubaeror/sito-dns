@@ -13,6 +13,7 @@ pub mod config_validation;
 pub mod config_writer;
 pub mod error;
 pub mod handlers;
+pub mod idempotency;
 pub mod models;
 pub mod openapi;
 pub mod probe;
@@ -22,8 +23,51 @@ pub mod security;
 pub mod state;
 pub mod updater;
 
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
+/// Test-only helper for asserting creation-time file modes.
+///
+/// The umask is process-global, so the lock serialises the few tests that make
+/// it permissive; the guard restores the previous value even on panic.
+#[cfg(all(test, unix))]
+pub(crate) mod test_umask {
+    use std::sync::{Mutex, MutexGuard};
+
+    static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+    struct UmaskGuard(libc::mode_t);
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the process-global umask saved on entry.
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+
+    /// Runs `f` with the process umask set to `0o000`.
+    ///
+    /// Under this umask an ordinary create yields `0o666`, so a file that is
+    /// still `0o600` was opened with an explicit creation mode rather than
+    /// narrowed afterwards.
+    pub(crate) fn with_permissive_umask<T>(f: impl FnOnce() -> T) -> T {
+        with_umask(0o000, f)
+    }
+
+    /// Runs `f` with an arbitrary process umask, restoring the previous value
+    /// on return or panic. Serialised with the other umask-mutating tests.
+    pub(crate) fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+        let _lock: MutexGuard<'_, ()> = UMASK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: umask is process-global; the lock serialises these tests.
+        let previous = unsafe { libc::umask(mask) };
+        let _guard = UmaskGuard(previous);
+        f()
+    }
+}
 
 #[cfg(feature = "embed-ui")]
 pub mod ui;
@@ -36,7 +80,8 @@ pub use readiness::{
 };
 pub use router::{create_router, create_router_with_hooks};
 pub use state::{
-    ServerContext, publish_bundle, refresh_tls_certificate_readiness, tls_certificate_readiness,
+    PromotionStatusHandle, ServerContext, publish_bundle, refresh_tls_certificate_readiness,
+    tls_certificate_readiness,
 };
 
 #[cfg(test)]
@@ -108,9 +153,9 @@ mod tests {
     fn test_openapi_omits_ha_paths_without_feature() {
         let openapi = serde_json::to_value(ApiDoc::openapi()).expect("valid OpenAPI JSON");
         for path in [
-            "/api/v1/ha/status",
-            "/api/v1/ha/slaves",
-            "/api/v1/ha/resync",
+            "/api/v2/ha/status",
+            "/api/v2/ha/slaves",
+            "/api/v2/ha/resync",
         ] {
             assert!(
                 openapi["paths"].get(path).is_none(),
@@ -118,15 +163,46 @@ mod tests {
             );
         }
         assert!(
-            openapi["paths"].get("/api/v1/status").is_some(),
+            openapi["paths"].get("/api/v2/status").is_some(),
             "non-HA paths must remain documented"
+        );
+    }
+
+    #[test]
+    fn test_openapi_querylog_cursor_contract() {
+        let openapi = serde_json::to_value(ApiDoc::openapi()).expect("valid OpenAPI JSON");
+        let params = openapi["paths"]["/api/v2/querylog"]["get"]["parameters"]
+            .as_array()
+            .expect("querylog parameters");
+        let names: Vec<&str> = params
+            .iter()
+            .filter_map(|param| param["name"].as_str())
+            .collect();
+        assert!(names.contains(&"cursor"), "cursor must stay documented");
+        assert!(names.contains(&"limit"), "limit must stay documented");
+        assert!(
+            !names.contains(&"include_total"),
+            "include_total must be removed from the query-log API: {names:?}"
+        );
+
+        assert!(
+            openapi["paths"]["/api/v2/querylog"]["get"]["responses"]["400"].is_object(),
+            "a rejected cursor must be documented as a 400"
+        );
+
+        let properties = &openapi["components"]["schemas"]["QueryLogPage"]["properties"];
+        assert!(properties.get("items").is_some());
+        assert!(properties.get("next_cursor").is_some());
+        assert!(
+            properties.get("entries").is_none() && properties.get("total_count").is_none(),
+            "the old page shape must not be documented"
         );
     }
 
     #[test]
     fn test_openapi_documents_total_count_header() {
         let openapi = serde_json::to_value(ApiDoc::openapi()).expect("valid OpenAPI JSON");
-        for path in ["/api/v1/stats/clients", "/api/v1/stats/upstreams"] {
+        for path in ["/api/v2/stats/clients", "/api/v2/stats/upstreams"] {
             let headers = &openapi["paths"][path]["get"]["responses"]["200"]["headers"];
             assert_eq!(
                 headers["X-Total-Count"]["description"],

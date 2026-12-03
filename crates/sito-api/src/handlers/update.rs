@@ -31,18 +31,20 @@ pub struct ApplyUpdateResponse {
 /// Check for software updates via GitHub Releases.
 #[utoipa::path(
     get,
-    path = "/api/v1/system/update/check",
+    path = "/api/v2/system/update/check",
     tag = "System",
     params(CheckUpdateQuery),
     responses(
         (status = 200, description = "Update information retrieved successfully", body = UpdateInfo),
         (status = 400, description = "Invalid repository parameter", body = ProblemDetails),
+        (status = 409, description = "Another update is already in progress", body = ProblemDetails),
         (status = 500, description = "Failed to query release info", body = ProblemDetails)
     ),
     security(("bearer_auth" = []), ("cookie_auth" = [])),
 )]
 pub async fn check_update(
     _viewer: RequireViewer,
+    State(ctx): State<ServerContext>,
     Query(params): Query<CheckUpdateQuery>,
 ) -> Result<Json<UpdateInfo>, ProblemDetails> {
     if let Some(ref repo) = params.repo
@@ -53,8 +55,14 @@ pub async fn check_update(
         )));
     }
 
-    match updater::check_for_update(params.repo.as_deref()).await {
+    let data_dir = ctx.config.load().server.data_dir.clone();
+    match updater::check_for_update(params.repo.as_deref(), &data_dir).await {
         Ok(info) => Ok(Json(info)),
+        Err(updater::UpdateError::UpdateInProgress) => Err(ProblemDetails::new(
+            StatusCode::CONFLICT,
+            "Update Already In Progress",
+            "Another in-app update is already running. Wait for it to finish and retry.",
+        )),
         Err(e) => Err(ProblemDetails::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Update Check Failed",
@@ -66,7 +74,7 @@ pub async fn check_update(
 /// Download and apply software update.
 #[utoipa::path(
     post,
-    path = "/api/v1/system/update/apply",
+    path = "/api/v2/system/update/apply",
     tag = "System",
     request_body(content = Option<ApplyUpdatePayload>, description = "Optional update configuration"),
     responses(
@@ -97,7 +105,8 @@ pub async fn apply_update(
     }
 
     let require_signature = ctx.config.load().server.update_require_signature;
-    match updater::apply_update(repo.as_deref(), force, require_signature).await {
+    let data_dir = ctx.config.load().server.data_dir.clone();
+    match updater::apply_update(repo.as_deref(), force, require_signature, &data_dir).await {
         Ok(message) => Ok(Json(ApplyUpdateResponse {
             message,
             status: "success".to_string(),

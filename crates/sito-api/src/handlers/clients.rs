@@ -185,6 +185,8 @@ fn client_to_dto(entry: &ClientEntryConfig, secret: Option<&String>, reveal: boo
         ignore_stats: entry.ignore_stats,
         use_global_upstreams: Some(entry.use_global_upstreams),
         upstreams: entry.upstreams.clone(),
+        upstream_weights: (!entry.upstream_weights.is_empty())
+            .then(|| entry.upstream_weights.clone()),
         trusted: Some(entry.trusted),
         has_secret,
         secret_hint,
@@ -201,6 +203,29 @@ fn ensure_secret_available(
         if name != entry_name && existing == secret {
             return Err(ProblemDetails::conflict(format!(
                 "Client ID secret is already used by client '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the per-client weight map before persisting an API write.
+///
+/// The shared config validator checks the same rules on the serialized TOML;
+/// doing it here returns a 400 that names the offending target instead of a
+/// generic apply failure.
+fn validate_upstream_weights(entry: &ClientEntryConfig) -> Result<(), ProblemDetails> {
+    let scope = entry.upstreams.as_deref().unwrap_or(&[]);
+    for (target, weight) in &entry.upstream_weights {
+        if !(1..=sito_core::config::MAX_UPSTREAM_WEIGHT).contains(weight) {
+            return Err(ProblemDetails::bad_request(format!(
+                "weight for upstream target '{target}' must be between 1 and {}",
+                sito_core::config::MAX_UPSTREAM_WEIGHT
+            )));
+        }
+        if !scope.iter().any(|server| server == target) {
+            return Err(ProblemDetails::bad_request(format!(
+                "upstream_weights target '{target}' is not in this client's upstreams list"
             )));
         }
     }
@@ -235,11 +260,11 @@ fn group_to_dto(name: &str, group: &ClientGroupConfig) -> ClientGroupDto {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/clients",
+    path = "/api/v2/clients",
     responses(
         (status = 200, description = "Clients list retrieved", body = Vec<ClientDto>),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -259,12 +284,12 @@ pub async fn get_clients(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/clients/unidentified",
+    path = "/api/v2/clients/unidentified",
     params(UnidentifiedClientsQuery),
     responses(
         (status = 200, description = "Discovered but unconfigured clients, newest first", body = UnidentifiedClientsResponse),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -302,13 +327,15 @@ pub async fn get_unidentified_clients(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/clients",
+    path = "/api/v2/clients",
     request_body = ClientDto,
     responses(
         (status = 201, description = "Client created", body = ClientDto),
-        (status = 400, description = "Bad Request"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "Bad Request", body = ProblemDetails),
+        (status = 409, description = "Client name or shared secret already exists", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -339,8 +366,10 @@ pub async fn create_client(
         ignore_stats: payload.ignore_stats,
         use_global_upstreams: payload.use_global_upstreams.unwrap_or(true),
         upstreams: payload.upstreams.clone(),
+        upstream_weights: payload.upstream_weights.clone().unwrap_or_default(),
         trusted: payload.trusted.unwrap_or(false),
     };
+    validate_upstream_weights(&entry)?;
 
     if let Some(ref secret) = secret {
         ensure_secret_available(&cfg, &entry.name, secret)?;
@@ -362,14 +391,14 @@ pub async fn create_client(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/clients/{name}",
+    path = "/api/v2/clients/{name}",
     params(("name" = String, Path, description = "Client name"), ClientRevealQuery),
     responses(
         (status = 200, description = "Client details retrieved (shared secret replaced by a marker unless ?reveal=1)", body = ClientDto),
-        (status = 403, description = "Revealing a secret requires the Admin role"),
-        (status = 404, description = "Not Found"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 403, description = "Revealing a secret requires the Admin role", body = ProblemDetails),
+        (status = 404, description = "Not Found", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -411,15 +440,17 @@ pub async fn get_client_by_name(
 
 #[utoipa::path(
     put,
-    path = "/api/v1/clients/{name}",
+    path = "/api/v2/clients/{name}",
     request_body = UpdateClientRequest,
     params(("name" = String, Path, description = "Client name")),
     responses(
         (status = 200, description = "Client updated (partial merge)", body = ClientDto),
-        (status = 404, description = "Not Found"),
-        (status = 409, description = "Renaming onto an existing client name"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "Invalid configuration", body = ProblemDetails),
+        (status = 404, description = "Not Found", body = ProblemDetails),
+        (status = 409, description = "Renaming onto an existing client name", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -482,8 +513,13 @@ pub async fn update_client(
             .use_global_upstreams
             .unwrap_or(existing.use_global_upstreams),
         upstreams: payload.upstreams.clone().or(existing.upstreams.clone()),
+        upstream_weights: payload
+            .upstream_weights
+            .clone()
+            .unwrap_or_else(|| existing.upstream_weights.clone()),
         trusted: payload.trusted.unwrap_or(existing.trusted),
     };
+    validate_upstream_weights(&entry)?;
 
     // Keep the shared secret in sync: renames carry it over, replacing the
     // identifier lists sets or clears it, partial updates leave it untouched.
@@ -507,13 +543,14 @@ pub async fn update_client(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/clients/{name}",
+    path = "/api/v2/clients/{name}",
     params(("name" = String, Path, description = "Client name")),
     responses(
         (status = 200, description = "Client deleted", body = GenericMessageResponse),
-        (status = 404, description = "Not Found"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 404, description = "Not Found", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -542,11 +579,11 @@ pub async fn delete_client(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/clients/groups",
+    path = "/api/v2/clients/groups",
     responses(
         (status = 200, description = "Client groups retrieved", body = Vec<ClientGroupDto>),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -580,13 +617,13 @@ pub async fn get_client_groups(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/clients/groups/{name}",
+    path = "/api/v2/clients/groups/{name}",
     params(("name" = String, Path, description = "Group name")),
     responses(
         (status = 200, description = "Client group retrieved", body = ClientGroupDto),
-        (status = 404, description = "Not Found"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 404, description = "Not Found", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -621,13 +658,15 @@ pub async fn get_client_group_by_name(
 
 #[utoipa::path(
     put,
-    path = "/api/v1/clients/groups/{name}",
+    path = "/api/v2/clients/groups/{name}",
     request_body = UpdateClientGroupRequest,
     params(("name" = String, Path, description = "Group name")),
     responses(
         (status = 200, description = "Client group updated (partial merge; fields absent keep current values)", body = ClientGroupDto),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "Invalid configuration", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -692,13 +731,15 @@ pub async fn update_client_group(
 
 #[utoipa::path(
     post,
-    path = "/api/v1/clients/groups",
+    path = "/api/v2/clients/groups",
     request_body = ClientGroupDto,
     responses(
         (status = 201, description = "Client group added", body = ClientGroupDto),
+        (status = 400, description = "Invalid configuration", body = ProblemDetails),
         (status = 409, description = "Group already exists", body = ProblemDetails),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -747,13 +788,16 @@ pub async fn add_client_group(
 
 #[utoipa::path(
     delete,
-    path = "/api/v1/clients/groups/{name}",
+    path = "/api/v2/clients/groups/{name}",
     params(("name" = String, Path, description = "Group name")),
     responses(
         (status = 200, description = "Client group deleted", body = crate::models::GenericMessageResponse),
-        (status = 404, description = "Group not found"),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden")
+        (status = 400, description = "The default group cannot be deleted", body = ProblemDetails),
+        (status = 404, description = "Group not found", body = ProblemDetails),
+        (status = 409, description = "Group is still referenced by clients", body = ProblemDetails),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
+        (status = 500, description = "Configuration could not be applied or persisted", body = ProblemDetails)
     ),
     tag = "Clients",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -800,88 +844,15 @@ mod tests {
     use super::*;
     use crate::auth::AuthUser;
     use crate::auth::token::Role;
-    use arc_swap::ArcSwap;
+    use crate::test_support::mock_handler_context as mock_context;
     use axum::extract::State;
-    use sito_core::config::Config;
-    use std::sync::{Arc, Mutex};
-
-    async fn mock_context(temp_dir: &std::path::Path) -> ServerContext {
-        let db_path = temp_dir.join("test.db");
-        let stats_db = sito_stats::StatsDb::open(&db_path).await.unwrap();
-        let querylog_writer = sito_stats::QueryLogWriter::spawn(stats_db.clone(), 100);
-        let querylog_sender = querylog_writer.sender();
-        let metrics = sito_stats::MetricsRegistry::new("1.2.1", "test");
-        let auth_mgr = Arc::new(crate::auth::AuthManager::new());
-        let mut config = Config::default();
-        config.filtering.enabled = false;
-        let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-        let filter = Arc::new(
-            sito_filter::HostsFilterEngine::init(config.filtering, temp_dir.to_path_buf()).await,
-        );
-        let cache = Arc::new(sito_cache::DnsCache::new(Default::default()));
-        let bootstrap = sito_upstream::BootstrapResolver::new(
-            vec!["127.0.0.1".parse().unwrap()],
-            std::time::Duration::from_secs(1),
-        );
-        let upstream = Arc::new(
-            sito_upstream::UpstreamManager::from_config(&Default::default(), &bootstrap)
-                .await
-                .unwrap(),
-        );
-        let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-            Default::default(),
-        ))));
-        let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-            Default::default(),
-        ))));
-        let runtime = Arc::new(sito_runtime::RuntimeState::new(
-            config_arc.clone(),
-            clients.clone(),
-            rewrites.clone(),
-        ));
-        let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-            Arc::new(
-                sito_clients::ParentalRegistry::try_bundled()
-                    .expect("bundled parental lists must load"),
-            ),
-            Arc::new(
-                sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load"),
-            ),
-        ));
-
-        ServerContext {
-            config: config_arc,
-            runtime,
-            runtime_lists,
-            config_path: temp_dir.join("config.toml"),
-            auth_mgr,
-            stats_db,
-            querylog_sender,
-            metrics,
-            filter,
-            cache,
-            upstream,
-            clients,
-            rewrites,
-            start_time: std::time::Instant::now(),
-            restore_tokens: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-            master_coordinator: None,
-            slave_tracker: None,
-            resync_sender: None,
-            setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            readiness: Arc::new(crate::readiness::ReadinessState::default()),
-            cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-            acme_challenges: None,
-            dns_starter: None,
-        }
-    }
 
     fn operator() -> RequireOperator {
         RequireOperator(AuthUser {
             username: "operator".to_string(),
             role: Role::Operator,
             token_id: None,
+            owner: None,
         })
     }
 
@@ -892,6 +863,7 @@ mod tests {
             username: "admin".to_string(),
             role: Role::Admin,
             token_id: None,
+            owner: None,
         })
     }
 
@@ -1013,7 +985,7 @@ mod tests {
             .expect("token");
 
         let request = axum::http::Request::builder()
-            .uri("/api/v1/clients/unidentified")
+            .uri("/api/v2/clients/unidentified")
             .header(
                 axum::http::header::AUTHORIZATION,
                 format!("Bearer {}", token.token),
@@ -1035,7 +1007,7 @@ mod tests {
             .await
             .expect("token");
         let request = axum::http::Request::builder()
-            .uri("/api/v1/clients/unidentified")
+            .uri("/api/v2/clients/unidentified")
             .header(
                 axum::http::header::AUTHORIZATION,
                 format!("Bearer {}", token.token),
@@ -1077,6 +1049,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_client_api_save_does_not_materialize_acl_defaults() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito_clients_acl_{}", rand::random::<u64>()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let ctx = mock_context(&temp_dir).await;
+
+        // Saving the typed default must not add `default_policy` or
+        // `[clients.acl]` to the in-memory config or the persisted document.
+        save_clients_config(&ctx, &ClientsConfig::default())
+            .await
+            .unwrap();
+        let cfg = ctx.config.load();
+        let clients = cfg
+            .clients
+            .as_ref()
+            .and_then(toml::Value::as_table)
+            .expect("clients table");
+        assert!(!clients.contains_key("default_policy"), "{clients:?}");
+        assert!(!clients.contains_key("acl"), "{clients:?}");
+
+        let persisted: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&ctx.config_path).expect("persisted config"))
+                .unwrap();
+        let persisted_clients = persisted
+            .get("clients")
+            .and_then(toml::Value::as_table)
+            .expect("persisted clients table");
+        assert!(
+            !persisted_clients.contains_key("default_policy"),
+            "{persisted_clients:?}"
+        );
+        assert!(
+            !persisted_clients.contains_key("acl"),
+            "{persisted_clients:?}"
+        );
+
+        // An explicitly configured ACL is preserved verbatim.
+        let explicit = ClientsConfig {
+            default_policy: sito_clients::AclDefaultPolicy::Deny,
+            acl: sito_clients::ClientAclConfig {
+                allow: vec!["192.0.2.0/24".to_string()],
+                deny_response: sito_clients::AclDenyResponse::Drop,
+                ..Default::default()
+            },
+            ..ClientsConfig::default()
+        };
+        save_clients_config(&ctx, &explicit).await.unwrap();
+        let persisted: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&ctx.config_path).expect("persisted config"))
+                .unwrap();
+        let persisted_clients = persisted
+            .get("clients")
+            .and_then(toml::Value::as_table)
+            .expect("persisted clients table");
+        assert_eq!(
+            persisted_clients
+                .get("default_policy")
+                .and_then(toml::Value::as_str),
+            Some("deny")
+        );
+        let acl = persisted_clients
+            .get("acl")
+            .and_then(toml::Value::as_table)
+            .expect("acl table");
+        assert_eq!(
+            acl.get("deny_response").and_then(toml::Value::as_str),
+            Some("drop")
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
     async fn test_partial_update_preserves_fields_and_rejects_duplicate_rename() {
         let temp_dir =
             std::env::temp_dir().join(format!("sito_clients_partial_{}", rand::random::<u64>()));
@@ -1096,6 +1141,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: false,
             upstreams: Some(vec!["9.9.9.9".to_string()]),
+            upstream_weights: Default::default(),
             trusted: true,
         });
         cfg.entries.push(ClientEntryConfig {
@@ -1106,6 +1152,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         });
         save_clients_config(&ctx, &cfg).await.unwrap();
@@ -1174,6 +1221,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: None,
             upstreams: None,
+            upstream_weights: None,
             trusted: None,
             has_secret: false,
             secret_hint: None,
@@ -1325,6 +1373,165 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// WR-1: per-client upstream weights round-trip through the REST client
+    /// DTO, are preserved by partial updates, and reject targets outside the
+    /// entry's scope.
+    #[tokio::test]
+    async fn test_client_upstream_weights_api_round_trip_and_validation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito_clients_weights_{}", rand::random::<u64>()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let ctx = mock_context(&temp_dir).await;
+
+        let dto = ClientDto {
+            name: "phone".to_string(),
+            ip: vec!["10.0.0.20".to_string()],
+            mac: Vec::new(),
+            subnet: Vec::new(),
+            group: "default".to_string(),
+            doh_path: None,
+            dot_sni: None,
+            ignore_query_log: false,
+            ignore_stats: false,
+            use_global_upstreams: Some(false),
+            upstreams: Some(vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()]),
+            upstream_weights: Some(std::collections::BTreeMap::from([(
+                "9.9.9.9".to_string(),
+                25,
+            )])),
+            trusted: None,
+            has_secret: false,
+            secret_hint: None,
+        };
+        let (status, Json(created)) = create_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Json(dto),
+        )
+        .await
+        .expect("weighted client must be created");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            created
+                .upstream_weights
+                .as_ref()
+                .and_then(|weights| weights.get("9.9.9.9")),
+            Some(&25)
+        );
+
+        // The typed writer must keep the field in the persisted TOML.
+        let persisted: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&ctx.config_path).expect("persisted config"))
+                .unwrap();
+        let entries = persisted
+            .get("clients")
+            .and_then(toml::Value::as_table)
+            .and_then(|clients| clients.get("entries"))
+            .and_then(toml::Value::as_array)
+            .expect("persisted client entries");
+        assert_eq!(
+            entries[0]
+                .get("upstream_weights")
+                .and_then(toml::Value::as_table)
+                .and_then(|weights| weights.get("9.9.9.9"))
+                .and_then(toml::Value::as_integer),
+            Some(25)
+        );
+
+        // A partial update that does not mention weights preserves them.
+        let updated = update_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Path("phone".to_string()),
+            Json(UpdateClientRequest {
+                ignore_stats: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("partial update must keep weights")
+        .0;
+        assert_eq!(
+            updated
+                .upstream_weights
+                .as_ref()
+                .and_then(|weights| weights.get("9.9.9.9")),
+            Some(&25)
+        );
+
+        // A weight for a target outside the scope is a 400 and is not saved.
+        let err = update_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Path("phone".to_string()),
+            Json(UpdateClientRequest {
+                upstream_weights: Some(std::collections::BTreeMap::from([(
+                    "8.8.8.8".to_string(),
+                    10,
+                )])),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("unknown weighted target must be rejected");
+        assert_eq!(err.status, 400);
+        assert!(err.detail.contains("8.8.8.8"), "got: {}", err.detail);
+        assert_eq!(
+            load_clients_config(&ctx).entries[0]
+                .upstream_weights
+                .get("9.9.9.9"),
+            Some(&25),
+            "a rejected update must not alter the stored weights"
+        );
+
+        // An explicitly empty map clears the weights.
+        let cleared = update_client(
+            operator(),
+            State(ctx.clone()),
+            Extension(ApplyHooks::default()),
+            Path("phone".to_string()),
+            Json(UpdateClientRequest {
+                upstream_weights: Some(std::collections::BTreeMap::new()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("empty map clears weights")
+        .0;
+        assert!(cleared.upstream_weights.is_none());
+
+        // Out-of-range map values are rejected with 400 even though the JSON
+        // type is accepted and only core validation knows the bound.
+        for bad in [0_u32, 101_u32] {
+            let err = update_client(
+                operator(),
+                State(ctx.clone()),
+                Extension(ApplyHooks::default()),
+                Path("phone".to_string()),
+                Json(UpdateClientRequest {
+                    upstream_weights: Some(std::collections::BTreeMap::from([(
+                        "9.9.9.9".to_string(),
+                        bad,
+                    )])),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect_err("out-of-range weight must be rejected");
+            assert_eq!(err.status, 400, "weight {bad}: {}", err.detail);
+            assert!(
+                err.detail.contains("between 1 and 100"),
+                "weight {bad}: got {}",
+                err.detail
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[tokio::test]
     async fn test_group_update_preserves_unset_fields() {
         let temp_dir =
@@ -1472,6 +1679,7 @@ mod tests {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         });
         save_clients_config(&ctx, &cfg).await.expect("seed group");

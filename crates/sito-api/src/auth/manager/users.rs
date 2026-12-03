@@ -4,8 +4,14 @@
 use super::*;
 
 impl AuthManager {
-    pub(super) fn create_user_internal(&self, username: &str, password: &str, role: Role) {
-        let hash = hash_password(password).expect("valid password hash");
+    pub(super) fn create_user_internal(
+        &self,
+        username: &str,
+        password: &str,
+        role: Role,
+    ) -> Result<(), String> {
+        let hash = hash_password(password)
+            .map_err(|e| format!("failed to hash password for '{username}': {e}"))?;
         let is_default = username == "admin" && verify_password("adminadmin", &hash);
         if username == "admin" {
             self.default_admin_active
@@ -19,6 +25,7 @@ impl AuthManager {
             totp: None,
         };
         lock(&self.users).insert(username.to_string(), user);
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -140,6 +147,20 @@ impl AuthManager {
     pub fn is_first_run(&self) -> bool {
         !self.setup_complete.load(Ordering::SeqCst)
             && self.default_admin_active.load(Ordering::SeqCst)
+    }
+
+    /// Returns true when any Admin account has a non-bootstrap credential.
+    ///
+    /// A first-run install may still have the bootstrap `admin/adminadmin`
+    /// account active *and* an additional usable Admin (for example a template
+    /// or an operator-created account). That install is provisioned, not a
+    /// fresh wizard install: the ADR-0011 ACL step must not rewrite its
+    /// existing `[clients.acl]`.
+    pub fn has_usable_admin(&self) -> bool {
+        let admin_default_active = self.default_admin_active.load(Ordering::SeqCst);
+        lock(&self.users).values().any(|user| {
+            user.role == Role::Admin && !(user.username == "admin" && admin_default_active)
+        })
     }
 
     /// Checks whether a user with the given username exists.

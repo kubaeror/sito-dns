@@ -13,12 +13,27 @@ pub struct QueryLogParams {
     pub client: Option<String>,
     pub status: Option<String>,
     pub qtype: Option<String>,
+    /// Opaque keyset cursor for the next/older page.
+    ///
+    /// The live refresh and filter controls deliberately never send this, so a
+    /// filter change or refresh starts again at the newest page.
+    pub cursor: Option<String>,
+}
+
+/// One rendered query-log page plus the cursor for the page below it.
+///
+/// The UI keeps the cursor out of the filter form: it is attached to the
+/// explicit "Load older" control only, so filters/refresh reset pagination.
+pub(crate) struct QueryLogRowsPage {
+    pub entries: Vec<QueryLogRowItem>,
+    pub next_cursor: Option<String>,
 }
 
 /// Builds the query-log filter used by the live UI refresh.
 ///
-/// Exposed to the tests so a regression cannot silently re-enable the
-/// `COUNT(*)` on every poll; the 3 s HTMX refresh must not run it.
+/// Exposed to the tests so a regression cannot silently bring back a total
+/// count on every poll. The page read path never counts; `next_cursor` is
+/// ignored here because the live 3 s refresh always shows the newest page.
 pub(crate) fn live_query_log_filter(p: &QueryLogParams) -> QueryLogFilter {
     let qtype_num = p.qtype.as_deref().and_then(|s| {
         if s == "all" || s.is_empty() {
@@ -45,24 +60,28 @@ pub(crate) fn live_query_log_filter(p: &QueryLogParams) -> QueryLogFilter {
         to: None,
         cursor: None,
         limit: Some(50),
-        // Live 3 s polling must not run a filtered COUNT(*) over query_log.
-        include_total: Some(false),
     }
 }
 
-pub(crate) async fn fetch_query_rows(
-    ctx: &ServerContext,
-    p: &QueryLogParams,
-) -> Vec<QueryLogRowItem> {
-    let filter = live_query_log_filter(p);
+/// Builds the page filter, carrying the explicit history cursor when one was
+/// supplied. An empty cursor is treated as absent so the live page stays the
+/// default for filter and refresh requests.
+pub(crate) fn query_log_filter(p: &QueryLogParams) -> QueryLogFilter {
+    let mut filter = live_query_log_filter(p);
+    filter.cursor = p.cursor.clone().filter(|cursor| !cursor.is_empty());
+    filter
+}
+
+pub(crate) async fn fetch_query_rows(ctx: &ServerContext, p: &QueryLogParams) -> QueryLogRowsPage {
+    let filter = query_log_filter(p);
 
     let page_res = ctx.stats_db.query_logs(&filter).await;
-    let entries = match page_res {
-        Ok(p) => p.entries,
-        Err(_) => Vec::new(),
+    let (entries, next_cursor) = match page_res {
+        Ok(page) => (page.items, page.next_cursor),
+        Err(_) => (Vec::new(), None),
     };
 
-    entries
+    let entries = entries
         .into_iter()
         .map(|e| {
             let dt = DateTime::<Utc>::from_timestamp_millis(e.ts).unwrap_or_default();
@@ -73,6 +92,12 @@ pub(crate) async fn fetch_query_rows(
                 "<1 ms".to_string()
             };
             QueryLogRowItem {
+                // Stable client-side key for de-duplicating rows appended by
+                // "Load older"; the DB row id is unique even when two queries
+                // share a millisecond timestamp.
+                row_key: e
+                    .id
+                    .map_or_else(|| format!("ts-{}", e.ts), |id| format!("id-{id}")),
                 ts: e.ts,
                 time_str,
                 client_ip: e.client_ip,
@@ -85,7 +110,12 @@ pub(crate) async fn fetch_query_rows(
                 upstream: e.upstream,
             }
         })
-        .collect()
+        .collect();
+
+    QueryLogRowsPage {
+        entries,
+        next_cursor,
+    }
 }
 
 pub async fn querylog_page(
@@ -93,12 +123,22 @@ pub async fn querylog_page(
     headers: HeaderMap,
     Query(params): Query<QueryLogParams>,
 ) -> Response {
-    let Some(user) = get_session_user(&ctx, &headers) else {
-        return Redirect::to("/login").into_response();
+    let PageSession { user, csrf } = match PageSession::require(&ctx, &headers, Role::Viewer) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
 
-    let entries = fetch_query_rows(&ctx, &params).await;
-    let csrf = get_csrf_token(&ctx, &headers);
+    // A full page load always starts in live mode at the newest page, even if a
+    // stale `?cursor=` is present in the URL. History is only entered through
+    // the explicit HTMX Load older control.
+    let page = fetch_query_rows(
+        &ctx,
+        &QueryLogParams {
+            cursor: None,
+            ..params
+        },
+    )
+    .await;
 
     HtmlTemplate(QueryLogTemplate {
         csrf_token: &csrf,
@@ -107,7 +147,11 @@ pub async fn querylog_page(
         user_role: &user.role.to_string(),
         active_tab: "querylog",
         version: env!("CARGO_PKG_VERSION"),
-        entries: &entries,
+        entries: &page.entries,
+        next_cursor: page.next_cursor.as_deref(),
+        // A full page load always starts in live mode at the newest page.
+        history_mode: false,
+        controls_oob: false,
     })
     .into_response()
 }
@@ -120,6 +164,15 @@ pub async fn querylog_rows_partial(
     if get_session_user(&ctx, &headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let entries = fetch_query_rows(&ctx, &params).await;
-    HtmlTemplate(QueryLogRowsPartialTemplate { entries: &entries }).into_response()
+    let page = fetch_query_rows(&ctx, &params).await;
+    HtmlTemplate(QueryLogRowsPartialTemplate {
+        entries: &page.entries,
+        next_cursor: page.next_cursor.as_deref(),
+        // A request that carried a cursor is an explicit history page; the
+        // response must keep polling paused. Requests without a cursor are
+        // live refresh/filter/back-to-live responses.
+        history_mode: params.cursor.as_deref().is_some_and(|c| !c.is_empty()),
+        controls_oob: true,
+    })
+    .into_response()
 }

@@ -9,6 +9,7 @@
 //! matching rows in the `X-Total-Count` response header.
 
 use crate::auth::RequireViewer;
+use crate::auth::rate_limit::{BoundedKeyRateLimiter, RetryAfterError};
 use crate::error::ProblemDetails;
 use crate::models::StatsQuery;
 use crate::state::ServerContext;
@@ -17,9 +18,8 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use sito_stats::{ClientStats, GlobalStats, UpstreamStats};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// Longest accepted statistics window (5 years) — prevents absurd inputs from
 /// overflowing the millisecond conversion.
@@ -30,31 +30,16 @@ const STATS_RATE_LIMIT: u32 = 240;
 const STATS_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_STATS_RATE_BUCKETS: usize = 8_192;
 
-fn stats_rate_limiter() -> &'static Mutex<HashMap<String, (Instant, u32)>> {
-    static LIMITER: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
-    LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
+fn stats_rate_limiter() -> &'static BoundedKeyRateLimiter<String> {
+    static LIMITER: OnceLock<BoundedKeyRateLimiter<String>> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        BoundedKeyRateLimiter::new(STATS_RATE_LIMIT, STATS_RATE_WINDOW, MAX_STATS_RATE_BUCKETS)
+    })
 }
 
 /// Bounds repeated expensive aggregate scans even for an authenticated user.
 fn stats_rate_limited(username: &str, endpoint: &str) -> bool {
-    let key = format!("{username}\u{0}{endpoint}");
-    let mut buckets = stats_rate_limiter()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
-    buckets.retain(|_, (start, _)| now.duration_since(*start) <= STATS_RATE_WINDOW);
-    if buckets.len() >= MAX_STATS_RATE_BUCKETS
-        && !buckets.contains_key(&key)
-        && let Some(victim) = buckets.keys().next().cloned()
-    {
-        buckets.remove(&victim);
-    }
-    let entry = buckets.entry(key).or_insert((now, 0));
-    if now.duration_since(entry.0) > STATS_RATE_WINDOW {
-        *entry = (now, 0);
-    }
-    entry.1 = entry.1.saturating_add(1);
-    entry.1 > STATS_RATE_LIMIT
+    stats_rate_limiter().check(format!("{username}\u{0}{endpoint}"))
 }
 
 /// Builds the `X-Total-Count` header describing how many distinct rows match
@@ -75,14 +60,14 @@ fn total_count_header(total: i64) -> HeaderMap {
 #[derive(Debug)]
 pub enum StatsHandlerError {
     Problem(ProblemDetails),
-    RateLimited(ProblemDetails),
+    RateLimited(RetryAfterError),
 }
 
 impl StatsHandlerError {
     fn rate_limited() -> Self {
-        Self::RateLimited(ProblemDetails::too_many_requests(
+        Self::RateLimited(RetryAfterError::new(ProblemDetails::too_many_requests(
             "Too many statistics requests. Please slow down.",
-        ))
+        )))
     }
 }
 
@@ -96,7 +81,7 @@ impl IntoResponse for StatsHandlerError {
     fn into_response(self) -> Response {
         match self {
             Self::Problem(problem) => problem.into_response(),
-            Self::RateLimited(problem) => problem.into_response_with_retry_after(),
+            Self::RateLimited(problem) => problem.into_response(),
         }
     }
 }
@@ -141,15 +126,16 @@ pub fn parse_window_ms(window: Option<&str>) -> Result<i64, ProblemDetails> {
 
 #[utoipa::path(
     get,
-    path = "/api/v1/stats",
+    path = "/api/v2/stats",
     params(StatsQuery),
     responses(
         (status = 200, description = "Global statistics retrieved", body = GlobalStats),
         (status = 400, description = "Invalid window", body = ProblemDetails),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
         (status = 429, description = "Rate limited", body = ProblemDetails,
-            headers(("Retry-After", description = "Seconds to wait before retrying")))
+            headers(("Retry-After", description = "Seconds to wait before retrying"))),
+        (status = 500, description = "Statistics could not be read", body = ProblemDetails)
     ),
     tag = "Stats",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -173,16 +159,17 @@ pub async fn get_stats(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/stats/clients",
+    path = "/api/v2/stats/clients",
     params(StatsQuery),
     responses(
         (status = 200, description = "Per-client statistics retrieved", body = Vec<ClientStats>,
             headers(("X-Total-Count", description = "Number of distinct matching rows before the response limit"))),
         (status = 400, description = "Invalid window", body = ProblemDetails),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
         (status = 429, description = "Rate limited", body = ProblemDetails,
-            headers(("Retry-After", description = "Seconds to wait before retrying")))
+            headers(("Retry-After", description = "Seconds to wait before retrying"))),
+        (status = 500, description = "Statistics could not be read", body = ProblemDetails)
     ),
     tag = "Stats",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -211,16 +198,17 @@ pub async fn get_client_stats(
 
 #[utoipa::path(
     get,
-    path = "/api/v1/stats/upstreams",
+    path = "/api/v2/stats/upstreams",
     params(StatsQuery),
     responses(
         (status = 200, description = "Per-upstream statistics retrieved", body = Vec<UpstreamStats>,
             headers(("X-Total-Count", description = "Number of distinct matching rows before the response limit"))),
         (status = 400, description = "Invalid window", body = ProblemDetails),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 401, description = "Unauthorized", body = ProblemDetails),
+        (status = 403, description = "Forbidden", body = ProblemDetails),
         (status = 429, description = "Rate limited", body = ProblemDetails,
-            headers(("Retry-After", description = "Seconds to wait before retrying")))
+            headers(("Retry-After", description = "Seconds to wait before retrying"))),
+        (status = 500, description = "Statistics could not be read", body = ProblemDetails)
     ),
     tag = "Stats",
     security(("bearer_auth" = []), ("cookie_auth" = [])),
@@ -250,6 +238,7 @@ pub async fn get_upstream_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mock_stats_context as mock_context;
 
     #[test]
     fn test_window_parsing_and_clamping() {
@@ -298,6 +287,7 @@ mod tests {
             username,
             role: Role::Viewer,
             token_id: None,
+            owner: None,
         });
         let Err(error) = get_stats(
             viewer,
@@ -326,90 +316,14 @@ mod tests {
 
     use crate::auth::AuthUser;
     use crate::auth::token::Role;
-    use arc_swap::ArcSwap;
-    use sito_core::config::Config;
     use sito_stats::QueryLogEntry;
-    use std::sync::{Arc, Mutex};
-
-    async fn mock_context(temp_dir: &std::path::Path) -> ServerContext {
-        let db_path = temp_dir.join("test.db");
-        let stats_db = sito_stats::StatsDb::open_with_rollup_client_names(&db_path, true)
-            .await
-            .unwrap();
-        let querylog_writer = sito_stats::QueryLogWriter::spawn(stats_db.clone(), 100);
-        let querylog_sender = querylog_writer.sender();
-        let metrics = sito_stats::MetricsRegistry::new("1.2.1", "test");
-        let auth_mgr = Arc::new(crate::auth::AuthManager::new());
-        let mut config = Config::default();
-        config.filtering.enabled = false;
-        let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-        let filter = Arc::new(
-            sito_filter::HostsFilterEngine::init(config.filtering, temp_dir.to_path_buf()).await,
-        );
-        let cache = Arc::new(sito_cache::DnsCache::new(Default::default()));
-        let bootstrap = sito_upstream::BootstrapResolver::new(
-            vec!["127.0.0.1".parse().unwrap()],
-            std::time::Duration::from_secs(1),
-        );
-        let upstream = Arc::new(
-            sito_upstream::UpstreamManager::from_config(&Default::default(), &bootstrap)
-                .await
-                .unwrap(),
-        );
-        let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-            Default::default(),
-        ))));
-        let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-            Default::default(),
-        ))));
-        let runtime = Arc::new(sito_runtime::RuntimeState::new(
-            config_arc.clone(),
-            clients.clone(),
-            rewrites.clone(),
-        ));
-        let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-            Arc::new(
-                sito_clients::ParentalRegistry::try_bundled()
-                    .expect("bundled parental lists must load"),
-            ),
-            Arc::new(
-                sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load"),
-            ),
-        ));
-
-        ServerContext {
-            config: config_arc,
-            runtime,
-            runtime_lists,
-            config_path: temp_dir.join("config.toml"),
-            auth_mgr,
-            stats_db,
-            querylog_sender,
-            metrics,
-            filter,
-            cache,
-            upstream,
-            clients,
-            rewrites,
-            start_time: std::time::Instant::now(),
-            restore_tokens: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-            master_coordinator: None,
-            slave_tracker: None,
-            resync_sender: None,
-            setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            readiness: Arc::new(crate::readiness::ReadinessState::default()),
-            cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-            acme_challenges: None,
-            dns_starter: None,
-        }
-    }
 
     fn viewer() -> RequireViewer {
         RequireViewer(AuthUser {
             username: "viewer".to_string(),
             role: Role::Viewer,
             token_id: None,
+            owner: None,
         })
     }
 

@@ -124,7 +124,7 @@ impl MasterCoordinator {
     /// Rejects a signed envelope that cannot fit the WebSocket message limit
     /// before it is persisted or broadcast. An oversized bundle must be an
     /// apply error, not a config that every slave rejects forever.
-    pub(super) fn ensure_push_fits(push: &HaMessage) -> Result<(), HaError> {
+    pub(crate) fn ensure_push_fits(push: &HaMessage) -> Result<(), HaError> {
         // `wire_size` reports 0 for a message it cannot serialize; use the
         // fallible length here so an impossible serialization failure cannot
         // silently bypass the size guard.
@@ -177,6 +177,37 @@ impl MasterCoordinator {
         version: u64,
         push_msg: &HaMessage,
     ) {
+        // Track whether the published shared configuration enforces a deny ACL,
+        // so readiness can require every connected slave to advertise
+        // `client_acl` after a hot reload as well as at startup.
+        let acl_enforced = bundle
+            .clients
+            .as_ref()
+            .and_then(|value| value.clone().try_into::<sito_clients::ClientsConfig>().ok())
+            .is_some_and(|clients| clients.default_policy == sito_clients::AclDefaultPolicy::Deny);
+        let was_enforced = self
+            .acl_enforcement
+            .swap(acl_enforced, std::sync::atomic::Ordering::SeqCst);
+        if acl_enforced
+            && !was_enforced
+            && let Some(reason) = self.acl_capability_violation()
+        {
+            warn!("{reason}");
+        }
+        if !self.is_serving() {
+            warn!(
+                version,
+                "Refusing to install an active bundle while the master is not serving"
+            );
+            return;
+        }
+        if self.is_hello_only() {
+            warn!(
+                version,
+                "Refusing to install an active bundle during hello-only reconciliation"
+            );
+            return;
+        }
         self.current_version.store(version, Ordering::SeqCst);
         *sito_core::sync::lock_or_recover(&self.active_bundle) = Some(bundle);
         *sito_core::sync::lock_or_recover(&self.active_push) = Some(push_msg.clone());
@@ -193,6 +224,129 @@ impl MasterCoordinator {
         }
     }
 
+    /// Advances the in-memory/durable promotion baseline from a prepared push.
+    fn record_published_from_push(&self, push: &HaMessage) {
+        if let HaMessage::ConfigPush {
+            version,
+            payload_hash_blake3,
+            ..
+        } = push
+        {
+            self.record_published_baseline(*version, payload_hash_blake3);
+        }
+    }
+
+    /// Publishes a bundle already validated by the ADR-0010 promotion engine.
+    ///
+    /// Unlike [`Self::update_bundle`], this accepts an equal version when the
+    /// engine is publishing a pending bundle at the term it re-acquired. The
+    /// engine has already confirmed the version is above the published
+    /// baseline; this method must not be used by normal API publishes.
+    pub fn publish_promoted_bundle(&self, bundle: ConfigBundle) -> Result<String, HaError> {
+        self.publish_promoted_bundle_checked(bundle, &|| true)
+    }
+
+    /// Like [`Self::publish_promoted_bundle`], with a deadline guard.
+    ///
+    /// `safe_to_push` is consulted after the pre-publish state write (which may
+    /// include a slow fsync) and immediately before the bundle is installed and
+    /// enqueued. A `false` result aborts with no push: the durable state is the
+    /// recoverable `publishing` marker written by the engine.
+    pub fn publish_promoted_bundle_checked(
+        &self,
+        bundle: ConfigBundle,
+        safe_to_push: &dyn Fn() -> bool,
+    ) -> Result<String, HaError> {
+        let mut bundle = bundle;
+        bundle.strip_structured_secrets();
+        seal_bundle_identity(&mut bundle, &self.signing_key.public_key());
+        let current = self.get_current_version();
+        if bundle.version < current {
+            return Err(HaError::Validation {
+                field: "version".to_string(),
+                reason: format!(
+                    "promotion publish version {} is below the active version {current}",
+                    bundle.version
+                ),
+            });
+        }
+        if bundle.term != self.get_current_term() {
+            return Err(HaError::Validation {
+                field: "term".to_string(),
+                reason: format!(
+                    "promotion publish term {} does not match the coordinator term {}",
+                    bundle.term,
+                    self.get_current_term()
+                ),
+            });
+        }
+        let push = build_and_sign_push(&bundle, &self.signing_key)?;
+        Self::ensure_push_fits(&push)?;
+        let hash = crate::bundle::push_payload_hash(&push)?;
+        let version = bundle.version;
+        let publishing_bookkeeping = self.promotion_bookkeeping();
+        {
+            let _publish_guard = sito_core::sync::lock_or_recover(&self.publish_lock);
+            // Narrow the fence/persist race: a serving transition must be
+            // observed before the bundle is persisted. If it closes after this
+            // check, recovery is explicit via reconciliation on restart.
+            if !self.is_serving() {
+                return Err(HaError::Validation {
+                    field: "ha_promotion".to_string(),
+                    reason: "master stopped serving before the promoted publish".to_string(),
+                });
+            }
+            self.persist_bundle(&bundle)?;
+            // The durable `publishing` write above may have taken a slow
+            // fsync. Re-check the lease budget immediately before the push; a
+            // publish after the local deadline is never allowed.
+            if !safe_to_push() {
+                return Err(HaError::Validation {
+                    field: "ha_promotion".to_string(),
+                    reason: "self-fence deadline passed before the first push".to_string(),
+                });
+            }
+            self.publish_prepared(bundle.clone(), version, &push);
+        }
+        #[cfg(test)]
+        self.run_before_broadcast_hook();
+        // Enqueue before advancing the durable published baseline: the witness
+        // baseline must never lead the actual enqueue (ADR-0010).
+        self.broadcast(&push);
+        self.record_published_from_push(&push);
+        if let Err(error) = self.persist_bundle(&bundle) {
+            // The active bundle was enqueued but the durable baseline did not
+            // advance. Keep the `publishing` bookkeeping that matches the first
+            // write; reconciliation can prove the publish from a peer.
+            self.restore_promotion_bookkeeping(publishing_bookkeeping);
+            return Err(HaError::Io(error));
+        }
+        self.record_published_version(version);
+        Ok(hash)
+    }
+
+    /// Returns the signed-payload hash of the current active bundle.
+    #[must_use]
+    pub fn active_payload_hash(&self) -> Option<String> {
+        sito_core::sync::lock_or_recover(&self.active_push)
+            .as_ref()
+            .and_then(|push| crate::bundle::push_payload_hash(push).ok())
+    }
+
+    /// Stops serving and drops every tracked replication session (fence path).
+    pub fn close_all_sessions(&self) {
+        self.set_serving(false);
+        if self.is_accepting_sessions() {
+            self.deny_sessions("read_only");
+        } else {
+            // Preserve a more specific (for example `fenced`) reason.
+            self.accepting_sessions.store(false, Ordering::SeqCst);
+        }
+        let mut slaves = sito_core::sync::lock_or_recover(&self.slaves);
+        slaves.clear();
+        self.metrics.set_ha_slaves_connected(0);
+    }
+
     /// Sets and signs a new configuration bundle, immediately broadcasting it to all connected slaves.
     ///
     /// This synchronous variant is startup/test-only: `init_ha` publishes the
@@ -207,20 +361,71 @@ impl MasterCoordinator {
     }
 
     pub(super) fn update_bundle_inner(&self, bundle: ConfigBundle) -> Result<u64, HaError> {
+        if !self.is_serving() {
+            return Err(HaError::Validation {
+                field: "ha_promotion".to_string(),
+                reason: "configuration publishes are disabled while the master is not serving"
+                    .to_string(),
+            });
+        }
+        if self.is_hello_only() {
+            return Err(HaError::Validation {
+                field: "ha_promotion".to_string(),
+                reason: "configuration publishes are disabled during hello-only reconciliation"
+                    .to_string(),
+            });
+        }
         // Serialize the check-then-store: two concurrent publishers could
         // otherwise both pass the monotonicity check and store out of order,
         // regressing the active version and broadcasting a stale bundle.
         let _publish_guard = sito_core::sync::lock_or_recover(&self.publish_lock);
+        if !self.is_serving() {
+            return Err(HaError::Validation {
+                field: "ha_promotion".to_string(),
+                reason: "master stopped serving before the publish persisted".to_string(),
+            });
+        }
 
         let (bundle, version, push_msg, _previous) = self.prepare_bundle(bundle)?;
         // Persist before publishing: a failed write must leave both the
         // in-memory active bundle/push and the version sequence untouched.
-        self.persist_bundle(&bundle)?;
+        let bundle_for_state = bundle.clone();
+        let promotion_baseline = self.promotion_bookkeeping().is_some();
+        let previous_bookkeeping = self.promotion_bookkeeping();
+        let publishing_bookkeeping = if promotion_baseline {
+            self.begin_promotion_publish(&push_msg)
+        } else {
+            None
+        };
+        if let Err(error) = self.persist_bundle(&bundle) {
+            if promotion_baseline {
+                // The file was not touched; put the in-memory copy back.
+                self.restore_promotion_bookkeeping(previous_bookkeeping);
+            }
+            return Err(HaError::Io(error));
+        }
         self.publish_prepared(bundle, version, &push_msg);
-        self.record_published_version(version);
-
-        // Broadcast to all active slaves
+        #[cfg(test)]
+        self.run_before_broadcast_hook();
+        // Broadcast before advancing the durable published baseline: the
+        // witness baseline must never lead the enqueue (ADR-0010).
         self.broadcast(&push_msg);
+        if promotion_baseline {
+            // ADR-0010: after the publish is enqueued the durable published
+            // baseline advances with the active bundle. The witness is renewed
+            // by the promotion engine only after this second write, so an
+            // unenqueued version is never advertised.
+            self.record_published_from_push(&push_msg);
+            if let Err(error) = self.persist_bundle(&bundle_for_state) {
+                // The active bundle was enqueued, but the durable baseline did
+                // not advance. Keep the in-memory bookkeeping that matches the
+                // first write (`publishing` with the pending hash), which
+                // reconciliation can prove or safely reuse.
+                self.restore_promotion_bookkeeping(publishing_bookkeeping);
+                return Err(HaError::Io(error));
+            }
+        }
+        self.record_published_version(version);
 
         info!(
             version,
@@ -297,10 +502,30 @@ impl MasterCoordinator {
         &self,
         bundle: ConfigBundle,
     ) -> Result<(u64, BroadcastOutcome), HaError> {
+        if !self.is_serving() {
+            return Err(HaError::Validation {
+                field: "ha_promotion".to_string(),
+                reason: "configuration publishes are disabled while the master is not serving"
+                    .to_string(),
+            });
+        }
+        if self.is_hello_only() {
+            return Err(HaError::Validation {
+                field: "ha_promotion".to_string(),
+                reason: "configuration publishes are disabled during hello-only reconciliation"
+                    .to_string(),
+            });
+        }
         let _persist_guard = self.persist_lock.lock().await;
 
         let (bundle, version, push_msg, previous_version) = {
             let _publish_guard = sito_core::sync::lock_or_recover(&self.publish_lock);
+            if !self.is_serving() {
+                return Err(HaError::Validation {
+                    field: "ha_promotion".to_string(),
+                    reason: "master stopped serving before the publish persisted".to_string(),
+                });
+            }
             self.prepare_bundle(bundle)?
         };
 
@@ -308,7 +533,18 @@ impl MasterCoordinator {
         // visible through `active_push`/`current_version`, so a newly
         // connecting slave can never receive a bundle the master did not
         // durably publish.
+        let bundle_for_state = bundle.clone();
+        let promotion_baseline = self.promotion_bookkeeping().is_some();
+        let previous_bookkeeping = self.promotion_bookkeeping();
+        let publishing_bookkeeping = if promotion_baseline {
+            self.begin_promotion_publish(&push_msg)
+        } else {
+            None
+        };
         if let Err(e) = self.persist_bundle_async(&bundle).await {
+            if promotion_baseline {
+                self.restore_promotion_bookkeeping(previous_bookkeeping);
+            }
             error!(error = %e, "Failed to persist HA master state");
             return Err(HaError::Io(e));
         }
@@ -329,6 +565,13 @@ impl MasterCoordinator {
         };
 
         if let Some(active) = conflict {
+            // The prepared version lost the race to a newer active bundle.
+            // Restore both the active bundle and the pre-publish bookkeeping so
+            // the durable file is not left with our `publishing` marker beside
+            // the newer bundle.
+            if promotion_baseline {
+                self.restore_promotion_bookkeeping(previous_bookkeeping);
+            }
             // `persist_lock` is still held, so no async publisher can interleave
             // with this restore. The write runs on the blocking pool: a
             // synchronous `std::fs` write here would stall a tokio worker.
@@ -345,12 +588,25 @@ impl MasterCoordinator {
             });
         }
 
-        self.record_published_version(version);
-
-        // Broadcast to all active slaves. Keep connected/queued/coalesced
-        // counts distinct: a connected slave with a closed channel must not
-        // turn the outcome into NoSlaves.
+        #[cfg(test)]
+        self.run_before_broadcast_hook();
+        // Broadcast before advancing the durable published baseline: the
+        // witness baseline must never lead the enqueue (ADR-0010).
         let broadcast = self.broadcast_with_counts(&push_msg);
+
+        if promotion_baseline {
+            // ADR-0010: persist the advanced published baseline only after the
+            // bundle is enqueued to every connected slave. A failure here is a
+            // publish failure; the state file keeps the `publishing` marker so
+            // reconciliation can prove the publish.
+            self.record_published_from_push(&push_msg);
+            if let Err(e) = self.persist_bundle_async(&bundle_for_state).await {
+                self.restore_promotion_bookkeeping(publishing_bookkeeping);
+                error!(error = %e, "Failed to persist the published promotion baseline");
+                return Err(HaError::Io(e));
+            }
+        }
+        self.record_published_version(version);
 
         info!(
             version,
@@ -379,13 +635,39 @@ impl MasterCoordinator {
     /// `connected` only: it must not disappear from the publish outcome (that
     /// would turn "all channels closed" into a misleading `NoSlaves`).
     pub(super) fn broadcast_with_counts(&self, msg: &HaMessage) -> BroadcastOutcome {
+        if !self.is_serving() {
+            return BroadcastOutcome {
+                connected: sito_core::sync::lock_or_recover(&self.slaves).len(),
+                queued: 0,
+                coalesced: 0,
+            };
+        }
+        if self.is_hello_only() {
+            // The reconcile window is silent: no ConfigPush may reach a peer
+            // before the ahead/fork/hash checks complete.
+            let connected = sito_core::sync::lock_or_recover(&self.slaves).len();
+            debug!(
+                connected,
+                "Suppressing HA broadcast during hello-only reconciliation"
+            );
+            return BroadcastOutcome {
+                connected,
+                queued: 0,
+                coalesced: 0,
+            };
+        }
         let message_bytes = wire_size(msg);
         let mut queued = 0;
         let mut coalesced = 0;
         let slaves = sito_core::sync::lock_or_recover(&self.slaves);
+        let latched = sito_core::sync::lock_or_recover(&self.latched_slaves);
         let connected = slaves.len();
         let mut queued_bytes = sito_core::sync::lock_or_recover(&self.queued_bytes);
         for slave in slaves.values() {
+            if latched.contains(&slave.instance) {
+                // A late ahead peer is never overwritten: skip it entirely.
+                continue;
+            }
             let instance = &slave.instance;
             let session = (instance.clone(), slave.connection_id);
             let current = queued_bytes.get(&session).copied().unwrap_or(0);
@@ -457,6 +739,12 @@ impl MasterCoordinator {
         wire_size: usize,
         msg: HaMessage,
     ) -> Result<(), String> {
+        // A latched late-ahead peer must never be overwritten. This is the
+        // single queueing entry point for initial/catch-up/resync pushes, so
+        // the check also covers a push prepared before the latch was set.
+        if self.is_late_peer_latched(instance) {
+            return Err("slave is latched as a late ahead peer".to_string());
+        }
         let session = (instance.to_string(), connection_id);
         // Hold the accounting lock across the budget check, `try_send` and the
         // increment: the session loop subtracts under the same lock, and
@@ -526,6 +814,19 @@ impl MasterCoordinator {
         let sender = sender.clone();
         let fallback = fallback_msg.clone();
         tokio::spawn(async move {
+            let remove_pending = |session: &SessionKey| {
+                sito_core::sync::lock_or_recover(&coordinator.pending_fallbacks).remove(session);
+            };
+            // The peer may have been latched between scheduling and this task's
+            // first poll. A latched late-ahead peer must never be overwritten.
+            if coordinator.is_late_peer_latched(&instance) {
+                debug!(
+                    instance = %instance,
+                    "Coalesced delivery skipped: slave is latched as a late ahead peer"
+                );
+                remove_pending(&session);
+                return;
+            }
             // Prefer the latest active bundle; fall back to the message that
             // could not be enqueued.
             let latest = sito_core::sync::lock_or_recover(&coordinator.active_push)
@@ -543,6 +844,9 @@ impl MasterCoordinator {
                 // leave phantom bytes.
                 let mut reserved = false;
                 loop {
+                    if coordinator.is_late_peer_latched(&instance) {
+                        break;
+                    }
                     let (owns, has_room) = {
                         let slaves = sito_core::sync::lock_or_recover(&coordinator.slaves);
                         let owns = slaves
@@ -573,6 +877,18 @@ impl MasterCoordinator {
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                if reserved && coordinator.is_late_peer_latched(&instance) {
+                    // Latched after the reservation but before the send:
+                    // release the bytes and drop the push.
+                    if size > 0 {
+                        let mut queued =
+                            sito_core::sync::lock_or_recover(&coordinator.queued_bytes);
+                        if let Some(current) = queued.get_mut(&session) {
+                            *current = current.saturating_sub(size);
+                        }
+                    }
+                    reserved = false;
+                }
                 if reserved && let Err(e) = sender.send(latest).await {
                     // The send failed, so release the reservation. The key may
                     // already be gone if a reconnect superseded this session.
@@ -586,13 +902,16 @@ impl MasterCoordinator {
                     warn!(instance = %instance, "Failed to deliver queued HA push: {e}");
                 }
             }
-            sito_core::sync::lock_or_recover(&coordinator.pending_fallbacks).remove(&session);
+            remove_pending(&session);
         });
     }
 
     /// Re-pushes the active bundle to one slave that acknowledged a stale
     /// version, at most once per acknowledged version to avoid retry loops.
     pub(super) fn maybe_repush(&self, instance: &str, stale_version: u64) {
+        if self.is_late_peer_latched(instance) {
+            return;
+        }
         let mut repushed = sito_core::sync::lock_or_recover(&self.stale_repushes);
         if repushed.get(instance) == Some(&stale_version) {
             return;
@@ -651,9 +970,17 @@ impl MasterCoordinator {
         let cur_v = self.get_current_version();
         let slaves = sito_core::sync::lock_or_recover(&self.slaves);
         let diverged = sito_core::sync::lock_or_recover(&self.diverged);
+        let history = sito_core::sync::lock_or_recover(&self.ack_history);
         slaves
             .values()
-            .map(|s| s.to_summary(cur_v, diverged.contains_key(&s.instance)))
+            .map(|s| {
+                let mut summary = s.to_summary(cur_v, diverged.contains_key(&s.instance));
+                summary.recent_acks = history
+                    .get(&s.instance)
+                    .map(|entries| entries.iter().cloned().collect())
+                    .unwrap_or_default();
+                summary
+            })
             .collect()
     }
 

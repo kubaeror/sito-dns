@@ -70,6 +70,7 @@ where
             token,
             role,
             protocol_version,
+            have_bundle_hash,
         }) => Some(HelloFields {
             instance,
             have_version,
@@ -78,6 +79,7 @@ where
             token,
             role,
             protocol_version,
+            have_bundle_hash,
         }),
         Ok(other) => {
             warn!(peer = %peer_addr, "Unexpected message instead of Hello: {other:?}");
@@ -97,8 +99,23 @@ impl MasterCoordinator {
     /// [`SessionMachine`]; this loop only moves frames.
     pub async fn handle_connection<S>(
         &self,
+        ws_stream: tokio_tungstenite::WebSocketStream<S>,
+        peer_addr: SocketAddr,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        self.handle_connection_with_peer_certificate(ws_stream, peer_addr, None)
+            .await;
+    }
+
+    /// Handles a connection that already authenticated a TLS client
+    /// certificate. The fingerprint is the BLAKE3 DER digest computed by the
+    /// listener and is bound to this session's distribution authorization.
+    pub async fn handle_connection_with_peer_certificate<S>(
+        &self,
         mut ws_stream: tokio_tungstenite::WebSocketStream<S>,
         peer_addr: SocketAddr,
+        peer_certificate_fingerprint: Option<String>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -107,7 +124,12 @@ impl MasterCoordinator {
         let Some(hello) = read_hello(&mut ws_stream, peer_addr).await else {
             return;
         };
-        let session = match SessionMachine::admit(self, peer_addr, hello) {
+        let session = match SessionMachine::admit_with_peer_certificate(
+            self,
+            peer_addr,
+            hello,
+            peer_certificate_fingerprint,
+        ) {
             Ok(session) => session,
             Err(reason) => {
                 // A bad peer must never fail the listener or the coordinator's
@@ -133,6 +155,27 @@ impl MasterCoordinator {
             tokio::select! {
                 // Outgoing messages queued for this slave
                 Some(msg) = rx.recv() => {
+                    if !self.is_serving() {
+                        debug!(
+                            instance = %session.state.slave_instance,
+                            "Master stopped serving; dropping queued HA push"
+                        );
+                        session.account_drained(wire_size(&msg));
+                        // Close so the slave reconnects and receives normal
+                        // push-on-Hello once the master is serving again.
+                        break;
+                    }
+                    if self.is_late_peer_latched(&session.state.slave_instance) {
+                        // A push queued before the peer was latched must not be
+                        // delivered. Close the session: a latched late-ahead
+                        // peer is never overwritten.
+                        session.account_drained(wire_size(&msg));
+                        debug!(
+                            instance = %session.state.slave_instance,
+                            "Dropping queued HA push: slave is latched as a late ahead peer"
+                        );
+                        break;
+                    }
                     session.account_drained(wire_size(&msg));
                     if send_ha_message(&mut ws_stream, &msg, "master", "configuration push").await.is_err() {
                         break;
@@ -141,6 +184,9 @@ impl MasterCoordinator {
 
                 // Periodic ping + liveness watchdog
                 _ = ping_interval.tick() => {
+                    if !self.is_accepting_sessions() {
+                        break;
+                    }
                     match session.heartbeat() {
                         HeartbeatAction::Superseded => {
                             debug!(
@@ -218,6 +264,10 @@ impl MasterCoordinator {
             sito_core::sync::lock_or_recover(&self.stale_repushes).remove(instance);
             sito_core::sync::lock_or_recover(&self.diverged).remove(instance);
             sito_core::sync::lock_or_recover(&self.queued_bytes)
+                .remove(&(instance.to_string(), connection_id));
+            sito_core::sync::lock_or_recover(&self.distribution_last_sent)
+                .remove(&(instance.to_string(), connection_id));
+            sito_core::sync::lock_or_recover(&self.peer_certificate_fingerprints)
                 .remove(&(instance.to_string(), connection_id));
             self.metrics.remove_ha_diverged(instance);
         }

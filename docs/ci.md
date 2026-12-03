@@ -10,15 +10,17 @@ benchmarks, the action pin policy, and the monthly runner-minute budget.
 
 | Workflow | File | Triggers | Purpose |
 |---|---|---|---|
-| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `fmt`, `clippy`, `test`, the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps), `coverage`, and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
-| **Docs** | `docs.yml` | `workflow_call` from CI, `push` to `main` on docs/workflow paths, `workflow_dispatch` | Runs the configuration-reference nested/default/type/map check, the migration-guide breaking-change check, the internal Markdown link checker, and the pinned `actionlint` container for `.github/workflows/**`. |
+| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test`, the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps), `coverage`, and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
+| **Docs** | `docs.yml` | `workflow_call` from CI, `push` to `main` on docs/workflow paths, `workflow_dispatch` | Runs the configuration-reference nested/default/type/map check, the migration-guide breaking-change check, the internal Markdown link checker, the P0/P1 test-matrix name check, and the pinned `actionlint` container for `.github/workflows/**`. |
 | **Container** | `container.yml` | `workflow_call` from CI and Weekly, `push` to `main` on container paths, `workflow_dispatch` | Validates both Compose files, builds/smoke-tests the development `Dockerfile`, and builds `Dockerfile.release` with stub binaries. |
 | **Security** | `security.yml` | `workflow_call` from CI and Weekly, `push` to `main`, `workflow_dispatch` | Runs `cargo-deny check`. |
 | **Weekly Quality** | `weekly.yml` | Sunday at 03:00 UTC (`schedule`), `workflow_dispatch` | Release-mode tests plus the reusable Container and Security workflows. Benchmarks moved to `bench.yml`. |
 | **Fuzz** | `fuzz.yml` | Nightly at 04:17 UTC (`schedule`), `workflow_dispatch` (`fuzz_seconds`, `shards`) | Builds and runs the five cargo-fuzz targets with their checked-in corpus and dictionary on GitHub-hosted `ubuntu-24.04`. Default smoke is 600 s per target; the 24-hour release checklist is `fuzz_seconds=17280` with `shards=5` (five 4.8-hour shards per target, ≈24 target-hours aggregate). Uploads corpus/artifacts on failure. |
-| **Bench** | `bench.yml` | Nightly at 05:42 UTC (`schedule`), `workflow_dispatch` (`update_baseline`) | Runs the workspace Criterion suite and fails when a benchmark is more than 10% slower than `benches/baseline.json`. `update_baseline=true` writes and uploads a replacement baseline. |
-| **Release** | `release.yml` | Push of a `v*` tag only | Verifies the tag, builds and signs the three release archives, stages a draft GitHub release, verifies the artifacts, publishes the multi-arch container image, and finally publishes the release. |
+| **Bench** | `bench.yml` | Nightly at 05:42 UTC (`schedule`), `workflow_dispatch` (`update_baseline`) | Runs the workspace Criterion suite and fails when a benchmark is slower than the committed tolerance (`benches/baseline.json`; the 2.0.0 baseline stores 50% because shared GitHub-hosted hosts vary by 20–35%, with retry-once). `update_baseline=true` writes and uploads a replacement baseline. |
+| **HA Ownership (root)** | `ha-ownership.yml` | `workflow_dispatch`, Sunday at 06:00 UTC (`schedule`) | Runs the root-only `scripts/test-ha-ownership-root.sh` under `sudo -E` with `PATH`, `CARGO_HOME`, `RUSTUP_HOME` and a workspace target dir preserved. Manual/weekly 2.0 release evidence for the HA key-ownership handoff; never part of `ci-gate` or a pull-request lane. |
+| **Release** | `release.yml` | Push of a `v*` tag only | Verifies the tag and the release branch/checks, builds and signs the three release archives, stages a draft GitHub release, verifies the artifacts, publishes the multi-arch container image and scans every promised platform, and finally publishes the release. |
 | **Artifact E2E** | `artifact-e2e.yml` | `workflow_call` from Release, `workflow_dispatch` with a tag | Re-downloads a staged draft or published release and verifies checksums, signatures, and execution of every architecture in the release runtime image. |
+| **Archived installer E2E** | `archive-installer-e2e.yml` | `workflow_dispatch`, Monday at 04:00 UTC (`schedule`) | Downloads the real published v1.9.5 archive, verifies SHA-256 and cosign, installs it with the archive's own installer behind a fake systemctl, and runs the current installer upgrade plus rollback. Network-gated and manual/weekly; never part of `ci-gate` or a pull-request lane. |
 
 `release.yml` deliberately has no `workflow_dispatch`: GitHub mints the OIDC
 identity from the ref that started the run, and both the installer and the
@@ -37,15 +39,19 @@ part of the required `ci-gate` check, not separate advisory workflows.
 
 | Change | Lanes that run |
 |---|---|
-| Docs only (`docs/**`, `**/*.md`, `LICENSE`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates) | `ci.yml`: `changes`, `docs-check`, `security-check`, `ci-gate`. `docs-check` calls `docs.yml`, which runs `meta` (config-reference nested/default/type/map checks when the reference or checker changes; the migration-guide breaking-change check; and the internal link check over the repository's tracked Markdown). `security-check` calls `security.yml` (`cargo-deny`) on every PR/merge group, including docs-only changes. No Rust or Docker lanes. The `docs/openapi.json` exception below runs `openapi`. |
-| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `fmt`, `clippy`, `test`, `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `coverage`, `security-check`, `ci-gate`. |
+| Docs only (`docs/**`, `**/*.md`, `LICENSE`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates) | `ci.yml`: `changes`, `docs-check`, `security-check`, `ci-gate`. `docs-check` calls `docs.yml`, which runs `meta` (config-reference nested/default/type/map checks when the reference or checker changes; the migration-guide breaking-change check; the internal link check over the repository's tracked Markdown; and the P0/P1 test-matrix name check). `security-check` calls `security.yml` (`cargo-deny`) on every PR/merge group, including docs-only changes. No Rust or Docker lanes. The `docs/openapi.json` exception below runs `openapi`. |
+| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `clippy` (including `cargo fmt --all --check`), `test`, `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `coverage`, `docs-check` (the config-reference and test-matrix checkers run once here), `security-check`, `ci-gate`. |
 | OpenAPI spec only (`docs/openapi.json` without crate changes) | `ci.yml`: `changes`, `openapi`, `ci-gate`; `docs-check` also runs because the path is under `docs/`. |
 | API crate (`crates/sito-api/**`) | Full code lane. `openapi` is skipped because `test` already regenerates and diffs the spec. |
-| Contrib/scripts (`contrib/**`, `scripts/**`) | `ci.yml`: `changes`, `contrib`, `ci-gate`. `contrib` runs `shellcheck` on the installer and release helpers, the AdGuard converter fixture test, and the release-helper tests. The `test` lane runs the fuzz-manifest and benchmark-regression script tests when `scripts/**` changes. |
-| Container (`Dockerfile`, `Dockerfile.*`, `.dockerignore`, `docker-compose*.yml`, `config.example.toml`, `contrib/systemd/**`) | `ci.yml`: `changes`, `container-check`, `ci-gate`. `container-check` calls `container.yml` (`compose`, `smoke`, and `release-image`). |
+| Contrib/scripts (`contrib/**`, `scripts/**`) | `ci.yml`: `changes`, `contrib`, `ci-gate`. `contrib` runs `shellcheck` on the installer and release helpers, the AdGuard converter fixture test, the offline archived-installer wiring test (`scripts/test-installer-archive-e2e.sh`), and the release-helper tests. The network archive E2E is not run here. The `test` lane runs the fuzz-manifest and benchmark-regression script tests when `scripts/**` changes. |
+| Container (`Dockerfile`, `Dockerfile.*`, `.dockerignore`, `docker-compose*.yml`, `config.example.toml`, `contrib/systemd/**`) | `ci.yml`: `changes`, `container-check`, `defaults`, `ci-gate`. `container-check` calls `container.yml` (`compose` syntax validation, `smoke`, and `release-image`); the static compose/systemd defaults regressions are owned once by `defaults`, which also runs for `contrib/install.sh`, `docs/installation.md`, and the two check scripts. |
 | Dependencies (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `rust-toolchain.toml`) | `ci.yml`: the code lane plus `security-check`, `hygiene`, `ci-gate`; `security-check` calls `security.yml` (`cargo-deny`). `security-check` also runs on every pull request and merge group, independent of this filter, because a new advisory can affect an unchanged dependency set. `Cargo.*` and the toolchain also match the code classifier, so the full code lane runs as well. |
 | Workflow files (`.github/workflows/**`) | `ci.yml`: `changes`, `docs-check`, `ci-gate`; `docs-check` calls `docs.yml` (`meta` with the Markdown link check and `actionlint`). |
 | Mixed changes | Union of the matching lanes. |
+
+No automatic lane runs the root-gated HA certificate ownership test; it lives
+in the separate `ha-ownership.yml` manual/weekly workflow and is never a
+required PR check. See [Root-gated HA certificate ownership lane](#root-gated-ha-certificate-ownership-lane).
 
 The normal `test` lane also runs the bounded `proptest` suites in
 `crates/sito-core/tests/domain_properties.rs` and
@@ -79,18 +85,19 @@ than relying on `actionlint`.
 
 ### Documentation checkers
 
-Three dependency-free Python checks protect the docs contract:
+Four dependency-free Python checks protect the docs contract:
 
 | Checker | What it proves | Fast regression fixtures |
 |---|---|---|
 | `scripts/check_config_reference.py --github` | Every top-level and nested (`[[tls.sni_certs]]`, `[[upstream.per_domain]]`, `[[filtering.lists]]`, `[[clients.entries]]`, `[clients.groups.<name>]`, `[[clients.groups.<name>.blocked_services]]`, `[[rewrites.entries]]`, `[integrations.lists.categories.<name>]`) config field is documented with the right type, default and required/optional status. It also checks the legacy raw-section key allowlists (`[clients]`, `[rewrites]`, `[ha]`, `[integrations]`) against `crates/sito-core/config-v1-to-v2-map.toml` and verifies every kept map path / deprecated alias target is documented. A missing doc file or malformed map **fails closed** with exit 1. `--github` prints one `::error::` line per failure. | `python3 scripts/test_check_config_reference.py` (nested key/default/type/required drift, unknown map path, alias target, corrupt map, missing doc, concise annotations). |
 | `scripts/check_migration_guide.py --github` | Every stable `BC-<n>` breaking-change ID declared in `docs/2.0-public-api-diff.md` has one row in the `docs/2.0-migration.md` breaking-change index with a concrete migration step and an affected doc/test. Duplicate IDs, placeholder steps and a missing index fail closed. | `python3 scripts/test_check_migration_guide.py` (missing ID, empty step, duplicate, missing table/diff, concise annotations). |
 | `scripts/check_markdown_links.py --github` | Every repository-local Markdown link and heading anchor resolves. External URLs are never fetched, so the check is deterministic. | — |
+| `scripts/check_test_matrix.py --github` | Every backticked named test, script and workflow in the "Named test / check" column of `docs/audit6-test-matrix.md` still resolves. A renamed test or deleted script cannot silently turn a P0/P1 security claim into prose. | `python3 scripts/test_check_test_matrix.py` (missing test, missing path, ignored identifier, annotation shape). |
 
 The `test` lane runs the configuration-reference checker and its fixtures on
 code changes; the `docs` lane runs it when the reference or checker changes and
-runs the migration and link checks on every docs change. All three are cheap
-enough to also run locally before pushing.
+runs the migration, link and test-matrix checks on every docs change. All four
+are cheap enough to also run locally before pushing.
 
 The migration checker only validates IDs that already exist in the public API
 diff. It cannot infer that a new change is breaking: when adding one, assign a
@@ -106,9 +113,9 @@ A docs-only pull request therefore costs roughly the two small `ci.yml` jobs
 ### Behavior on `push` to `main`
 
 The heavy `ci.yml` jobs run on a push to `main` when their path filter matches,
-so `main` itself is continuously verified: `fmt`, `clippy`, `test`, `build`
-(three targets), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `coverage`,
-and `ci-gate`. This satisfies the WP-1.9 requirement that tests/clippy/fmt/deny run
+so `main` itself is continuously verified: `clippy` (formatting and lints), `test`,
+`build` (three targets), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`,
+`coverage`, and `ci-gate`. This satisfies the WP-1.9 requirement that tests/clippy/fmt/deny run
 on `main` and on pull requests. The path-filtered `docs.yml`, `container.yml`,
 and `security.yml` workflows also run on `main` pushes when their paths match.
 
@@ -143,8 +150,8 @@ overrides force the heavy `ci.yml` jobs even when the classifier says `code` or
   (`workflow_dispatch` input `full=true`). This is a branch-level run of the
   selected ref, not a run of the pull request payload.
 
-The override applies to the code jobs (`fmt`, `clippy`, `test`, `build`,
-`ha-matrix`, `openapi`, `contrib`, `bench-build`, `fuzz-build`, `hygiene`,
+The override applies to the code jobs (`clippy`, `test`, `build`, `ha-matrix`,
+`openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene`,
 `coverage`) and to the reusable gate jobs `docs-check`, `container-check`, and
 `security-check`.
 It only matters for pull-request and `workflow_dispatch` runs. A push to `main`
@@ -207,8 +214,8 @@ default no-HA graph and the enabled surface on every code change:
 acceptance suites themselves run in the workspace `test` lane, which builds
 with `--all-features`.
 
-Coverage is deliberately split. `fmt` checks every target; the workspace `test`
-and `clippy` lanes use `--all-features`, and `bench-build`, `coverage` and the
+Coverage is deliberately split. `clippy` checks formatting and every target; the
+workspace `test` and `clippy` lanes use `--all-features`, and `bench-build`, `coverage` and the
 release image use `--all-features` (or the explicit `embed-ui,ha,mimalloc` set),
 so feature-gated HA code is linted and exercised there. The `ha-matrix` job is
 the only lane that proves the default graph has no `sito-ha` edge while also
@@ -217,6 +224,53 @@ container image build `embed-ui,ha,mimalloc`; the `Dockerfile` comments record
 that this preserves feature parity with those archives. The internal
 `sito-api/ha` feature is an implementation detail of `sito/ha`; enabling it
 directly without `sito/ha` is unsupported.
+
+## Root-gated HA certificate ownership lane
+
+`scripts/test-ha-ownership-root.sh` runs
+`test_m8_root_owned_key_chown_activates_ha` from `sito-test`'s m8 acceptance
+suite. The test creates root-owned 0600 certificates, proves uid/gid 65532
+(the runtime identity) cannot read the key, performs the documented `chown`,
+and then starts the real mTLS listener as that identity and waits for `/health`
+and `/api/v2/ha/status` to report ready. It needs root for the ownership
+changes, so it cannot run in the ordinary workspace `test` lane.
+
+`ha-ownership.yml` is the only lane that runs it:
+
+- `workflow_dispatch` is the release-gate trigger; a Sunday 06:00 UTC
+  `schedule` run catches environment or wrapper drift between releases.
+- `runs-on: ubuntu-24.04`, `timeout-minutes: 30`, `permissions: contents: read`.
+- Checkout and the Rust toolchain use the same pinned action SHAs and 1.99.1
+  toolchain as `ci.yml`.
+- The lane resolves a non-empty `CARGO_HOME`/`RUSTUP_HOME`, then invokes the
+  wrapper as
+  `sudo -E env PATH=... CARGO_HOME=... RUSTUP_HOME=... CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" bash scripts/test-ha-ownership-root.sh`.
+  Without that environment root would look in `/root/.cargo` and
+  `/root/.rustup` and miss the installed toolchain.
+- There is no `continue-on-error`, no job condition, and no `|| true`.
+
+The wrapper also fails closed. It refuses any effective uid other than 0,
+enables the `ha` feature (the `m8_acceptance` target is
+`#![cfg(feature = "ha")]` and would otherwise be an empty binary), uses
+`--locked`, and requires exactly one `test result: ok. 1 passed` line. A
+zero-test filter, a non-root runner, or a skipped test therefore fails the job
+instead of producing a green run.
+
+This lane is intentionally **not** part of `ci-gate`, a pull-request trigger,
+or the merge queue. A manual or scheduled run is the evidence:
+
+```bash
+gh workflow run ha-ownership.yml --ref <release-commit-or-branch>
+gh run list --workflow ha-ownership.yml --limit 1
+gh run watch <run-id> --exit-status
+```
+
+Locally, run `sudo bash scripts/test-ha-ownership-root.sh` from the repository
+root. Record the run URL, commit SHA, the non-root runner uid, and the
+`running 1 test` / `1 passed` lines in the release checklist. The static policy
+test `bash scripts/test-ha-ownership-workflow.sh` runs in the `contrib` job and
+asserts the trigger shape, `sudo -E` environment, pinned actions, absence of
+`continue-on-error`, and that the lane never enters `ci.yml`.
 
 ## Error-swallowing allowlist
 
@@ -269,8 +323,11 @@ on every code change. See `crates/sito-stats/tests/prometheus_exposition.rs`.
 Before Phase 3 the scheduled `fuzz.yml` matrix was invalid and scheduled runs
 did not execute. The workflow now builds a target × shard matrix in a
 `prepare` job; the nightly smoke uses one shard, and the 24-hour checklist uses
-`shards=5` with `fuzz_seconds=17280`. The 24-hour campaign remains deferred for
-rc.1 and is not a PR gate.
+`shards=5` with `fuzz_seconds=17280`. The final H1 campaign on `c4833dc`
+([run 46508137849](https://github.com/kubaeror/sito-dns/actions/runs/46508137849))
+completed green: 1 matrix-prepare + 25/25 fuzz shards, 17,280 s each, zero
+crash artifacts. The historical `39ba6da` run is background only. H1 remains a
+final-tag checklist item, not a PR gate.
 
 ### PR vs nightly/release split
 
@@ -279,7 +336,7 @@ rc.1 and is not a PR gate.
 | Fuzz targets compile | `fuzz-build` | Builds again before running | Required |
 | Fuzz execution | Not run | 600 s per target, 1 shard (`fuzz.yml`, 04:17 UTC) | 5 shards × 17,280 s per target (≈24 target-hours) on GitHub-hosted runners |
 | Benchmark compile | `bench-build` | Runs the full suite | Required |
-| Benchmark threshold | Not run | `bench.yml` compares to `benches/baseline.json`; >10% fails | Required |
+| Benchmark threshold | Not run | `bench.yml` compares to `benches/baseline.json`; above the committed tolerance fails (2.0.0: 50%, retry-once) | Required |
 | Coverage | `coverage`, 85% line floor | Same lane on code changes | Required through green `ci-gate` ancestry |
 | machete/udeps | `hygiene` | Same lane on code changes | Required through green `ci-gate` ancestry |
 
@@ -296,15 +353,27 @@ every benchmark, generated by `scripts/save-bench-baseline.sh`. The gate
 `scripts/check-bench-regression.py` reads
 `target/criterion/**/new/estimates.json`, compares each median, and exits 1
 above the tolerance. The tolerance comes from the baseline's `tolerance` field
-unless `--tolerance` / `BENCH_TOLERANCE` overrides it (default 10%). A missing
-estimate fails closed unless `--allow-missing` is passed for a deliberate
-benchmark rename.
+unless `--tolerance` / `BENCH_TOLERANCE` overrides it (default 10%; the 2.0.0
+release baseline stores 50% because shared GitHub-hosted hosts varied by
+20–35% between identical runs). A missing estimate fails closed unless
+`--allow-missing` is passed for a deliberate benchmark rename.
 
 The absolute medians are environment specific, so the checker fails closed on
 an environment mismatch: the baseline's `environment.description` must equal
 `--environment`, `BENCH_ENVIRONMENT`, or the automatic host description. The
 only escape hatch is the explicit, documented `--reference-only` flag, which
 prints a warning and must never be used by the nightly gate.
+
+`bench.yml` retries a failed comparison once (G5): a shared GitHub-hosted
+runner can make a contended benchmark swing by more than 2x between identical
+runs, while a real regression fails both attempts. The baseline's optional
+top-level `noise` map grants a larger allowed slowdown to a named benchmark
+whose measurement is dominated by scheduler noise; the global tolerance stays
+the floor for every other benchmark. The only current entry is
+`metrics_contended::observe_query_duration_4_threads`, a diagnostic
+same-label contention benchmark whose correctness is covered by the
+concurrent-update test. Do not add a noise entry to hide a real regression;
+each entry needs a measured variance rationale and a reviewed commit.
 
 `bench.yml` runs on GitHub-hosted `ubuntu-24.04` only — no self-hosted runner
 label is required. It passes `--environment "github-ubuntu-24.04"`, so a
@@ -318,13 +387,79 @@ thresholded gate is **active**. To regenerate it, dispatch `bench.yml` with
 to make a real regression pass; a re-baseline needs a reviewed reason and the
 GitHub-hosted artifact.
 
+The exact nightly and manual commands are:
+
+```bash
+# Nightly (bench.yml, cron 42 5 * * *) / manual comparison against the baseline
+gh workflow run bench.yml
+# Equivalent local steps on the GitHub-hosted runner class:
+cargo bench --workspace --all-features --locked
+python3 scripts/check-bench-regression.py \
+  --github --environment github-ubuntu-24.04
+
+# Regenerate the baseline on the same runner class (uploads bench-<run_id>)
+gh workflow run bench.yml -f update_baseline=true
+gh run download <run_id> -n bench-<run_id>   # then commit benches/baseline.json
+```
+
+The committed baseline was regenerated on 2026-11-27 from GitHub-hosted run
+45992573047 (34 benchmarks, including
+`filter_compile::wildcard_set_3_batches`) and committed in `ec66274`; no local
+measurement was used to edit it. Retry-once and the documented noise entry
+followed in `7cb9775`/`ec66274`, and the final runner-variance tolerance was
+committed in `119e98b`. The 2.0.0 pre-tag comparison then passed on `119e98b`
+(run 45998874503, attempt 1, 50% tolerance with the documented noise entry), so
+the wildcard benchmark is thresholded, not informational.
+
+### Load-robust compile timing
+
+Performance bounds inside unit tests must not depend on unrelated host load.
+The `sito-filter` regression test
+`test_pathological_wildcard_set_compiles_in_bounded_batches` compiles three
+full `REGEX_BATCH_SIZE` wildcard batches. It used to assert `elapsed < 60 s` of
+wall time. On an idle host the healthy **debug** build takes ≈12 s, but under
+six concurrent builds it took 78–118 s of wall time and failed although the code
+was fine. Wall time measures scheduler delay, not compile work.
+
+The test now:
+
+- samples the compiling thread's CPU time with
+  `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` and fails above a **60 s CPU
+  budget**. This is the old gate's numeric bound, now measured as CPU time:
+  this workload is single-threaded and CPU-bound, so CPU≈wall when unloaded and
+  the effective threshold is not loosened. The budget is ≈5× the ≈12 s debug
+  cost and ≈2× the ≈32 s observed on a heavily loaded 20-core host, so load
+  cannot trip it; a return to the pre-batching superlinear build, which
+  consumed minutes of CPU, still fails.
+- runs the build on a worker thread and waits with `recv_timeout` on a
+  **600 s hang guard**, so a deadlock or a compile that never returns actually
+  fails the test instead of blocking the suite until the CI job timeout. The
+  guard is not the performance signal.
+- keeps every correctness assertion: `has_regex`, exactly three batches, zero
+  dropped patterns, and the first/last rule reachable through matching.
+
+The helper lives in `crates/sito-filter/src/structures/timing.rs` and is
+covered by `thread_cpu_time_tracks_cpu_work_but_not_sleep`, which also asserts
+that sleeping does not accrue thread CPU time (the property that removes the
+load flake). On Unix a failed `clock_gettime` fails the test rather than
+silently skipping the CPU gate. Non-Unix hosts have no portable thread CPU
+clock: only the hang guard applies there, and this repository's CI and
+benchmark runner are Ubuntu-only, so no non-Unix performance bound is claimed.
+The new benchmark is also informational until the next re-baseline (above).
+
+`cargo bench -p sito-filter --all-features --bench lookup` also measures
+`filter_compile::wildcard_set_3_batches` — the same three-batch compile
+workload, with pattern registration outside the timed region — for the nightly
+comparison. Do not replace the CPU bound with a larger wall-clock threshold:
+that would restore the flake without measuring compile work.
+
 ## Required check and branch protection
 
 `ci-gate` is the single check that should be required for `main`. It depends on
-`changes`, `fmt`, `clippy`, `test`, `build`, `ha-matrix`, `openapi`, `contrib`,
+`changes`, `clippy`, `test`, `build`, `ha-matrix`, `openapi`, `contrib`,
 `docs-check`, `container-check`, `security-check`, `bench-build`, `fuzz-build`,
-`hygiene`, and `coverage` and fails if any of them reports `failure` or
-`cancelled`. Jobs that
+`hygiene`, `coverage`, and `defaults` and fails if any of them reports `failure`
+or `cancelled`. Jobs that
 were skipped because their paths did not change count as success, which is what
 lets a docs-only PR merge without a Rust run. Requiring every individual job
 instead would make docs-only PRs wait on checks that are intentionally absent.
@@ -378,31 +513,55 @@ must be updated in the same change.
 ## Release pipeline
 
 Release runs only from a tag push. A tag must match the workspace version in
-`Cargo.toml` (`v2.0.0-rc.2` or a prerelease such as `v2.0.0-beta.1`); a mismatch stops
-the workflow before any asset is built. The order is deliberate:
+`Cargo.toml` (`v2.0.0` or a prerelease of it such as `v2.0.0-rc.2`); a mismatch
+stops the workflow before any asset is built. The order is deliberate:
 
 1. **`verify-tag`** — checks the tag against the workspace version.
-2. **`build-binaries`** — builds `x86_64-unknown-linux-gnu`,
+2. **`release-gate`** — checks that the tagged commit is an ancestor of the
+   required branch (`main` for 2.0, `release/1.9.x` for 1.9.x) and that the
+   commit has green `ci-gate` and `cargo-deny` check runs. It calls
+   `scripts/verify-release-gate.sh`; a missing or red required check stops the
+   workflow before any asset is built.
+3. **`build-binaries`** — builds `x86_64-unknown-linux-gnu`,
    `aarch64-unknown-linux-gnu`, and `armv7-unknown-linux-gnueabihf` with the
    `embed-ui,ha,mimalloc` features, runs `shellcheck` on the installer, packages
    each archive with `LICENSE`, `README.md`, `config.example.toml`, the
    systemd unit, and `contrib/install.sh`, and records per-archive SHA-256
    checksums.
-3. **`sbom-and-release`** — downloads the archives, produces a unified
+4. **`sbom-and-release`** — downloads the archives, produces a unified
    `SHA256SUMS`, generates an SPDX SBOM with `cargo-sbom`, signs every archive
    with cosign keyless signing, and uploads everything to a **draft** GitHub
    release. Tags containing `-` are marked as prereleases.
-4. **`artifact-e2e`** — re-downloads the staged draft (drafts require a token
+5. **`artifact-e2e`** — re-downloads the staged draft (drafts require a token
    with write access) and verifies all three architectures: per-archive
    `.sha256`, the unified `SHA256SUMS` line, the cosign signature identity, and
    execution of `--version` and `check-config` on the shipped configuration.
-5. **`docker-build-push`** — builds and pushes the multi-arch image, then
+6. **`docker-build-push`** — builds and pushes the multi-arch image, then
    verifies the digest, every generated tag, the required platforms, and the
-   SLSA provenance and SPDX SBOM attestations. A final smoke test pulls the
-   published image and runs `--version` and `check-config`.
-6. **`publish-release`** — flips the staged draft to published only after
+   SLSA provenance and SPDX SBOM attestations. It scans each promised platform
+   (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) with the digest-pinned Trivy
+   image and fails on a fixed HIGH/CRITICAL finding. A final smoke test starts
+   the attested digest (`${IMAGE}@${DIGEST}`, never a tag or rebuild), requires
+   a local rewrite to answer and the image healthcheck to turn healthy, then
+   runs `--version` and `check-config`. A second container from the same digest
+   enables the admin web UI and proves the 2.0 surface: `/api/v2/status` returns
+   its real auth response (200 or 401, never 404), `/api/v1/status` is 404,
+   `/health` is `200 {"status":"ok"}`, and a read-only
+   `sito db migrate --dry-run` on the fresh data dir reports
+   `already at schema version 2`. The DNS/health assertions are not weakened;
+   `scripts/test-release-workflow.sh` pins both the digest pin and every new
+   assertion.
+7. **`publish-release`** — flips the staged draft to published only after
    `artifact-e2e` and `docker-build-push` are green. Stable tags also move
    `latest`; prereleases stay prereleases and never move `latest`.
+
+The `release-gate` step prefers `gh api --paginate --slurp` and falls back to
+plain `--paginate` only when the installed `gh` does not know `--slurp`; auth,
+network and API errors are fatal. Both pagination shapes are pinned by
+`bash scripts/test-verify-release-gate.sh`. Prerelease tags such as
+`v2.0.0-rc.2` are prereleases and must leave `latest` on 1.9.5; only the final
+`v2.0.0` tag moves it. [`docs/release-verification.md`](release-verification.md)
+is the gate checklist and records the required evidence for every row.
 
 The GitHub release is not public until `publish-release` runs. A failure in
 `artifact-e2e` or `docker-build-push` leaves a recoverable draft instead of
@@ -535,13 +694,14 @@ Approximate runner-minutes per run (sum of billed jobs; parallel jobs count sepa
 | Activity | Typical minutes |
 |---|---|
 | Docs-only PR (`changes` + `ci-gate` + docs `meta` + `cargo-deny`) | 2–4 |
-| Code PR (`changes`, `fmt`, `clippy`, `test`, `build` ×3, `ha-matrix`, `ci-gate`) | 20–25 |
+| Code PR (`changes`, `clippy`, `test`, `build` ×3, `ha-matrix`, `ci-gate`) | 20–25 |
 | Code PR extra lanes (`bench-build`, `fuzz-build`, `hygiene`, `coverage`) | 30–45 |
 | OpenAPI-only PR | 2–3 |
 | Contrib-only PR | 1–2 |
 | Container PR (`compose` + `smoke` + `release-image` stub build) | 8–11 |
 | Security-only PR (`cargo-deny`) | 1–2 |
 | Weekly run (release tests, container, security, `release-image`) | 20–28 |
+| Weekly root HA ownership lane (`ha-ownership.yml`, Sunday 06:00 UTC) | 5–10 |
 | Nightly fuzz (five targets × 600 s + build) | 45–70 |
 | Nightly bench (full Criterion suite + comparison) | 10–20 |
 | Release run (prebuilt-image pipeline) | 25–35 |
@@ -563,12 +723,12 @@ Dependency changes also match the code classifier, so a `Cargo.toml` or
 security row.
 
 Illustrative month using the midpoints of those ranges: ~10 code PRs (≈650),
-~5 docs PRs (≈15), four weekly runs (≈96), two releases (≈60), a handful of
-container/security/openapi/contrib runs (≈60), 30 nightly fuzz runs (≈1,725),
-and 30 nightly bench runs (≈450), for **≈3,050 minutes**. The midpoint sits
-inside the 2,800–3,200 expected band. These per-run figures are estimates from
-warm-cache runs, not invoice data. Replace them with `scripts/ci_usage.py`
-output after the first full month.
+~5 docs PRs (≈15), four weekly runs (≈96), four weekly root HA ownership runs
+(≈30), two releases (≈60), a handful of container/security/openapi/contrib runs
+(≈60), 30 nightly fuzz runs (≈1,725), and 30 nightly bench runs (≈450), for
+**≈3,080 minutes**. The midpoint sits inside the 2,800–3,200 expected band.
+These per-run figures are estimates from warm-cache runs, not invoice data.
+Replace them with `scripts/ci_usage.py` output after the first full month.
 
 The largest PR-side savings still come from the docs-only classifier (no Rust or
 Docker), skipping heavy jobs on `main` pushes, and cancelling superseded PR

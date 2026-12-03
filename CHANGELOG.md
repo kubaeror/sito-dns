@@ -5,6 +5,127 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [Unreleased]
+
+### Security
+- 2.0.0 hardening wave (Tasks 1–18, final runtime `c4833dc`): fail closed
+  when a scoped client's `use_global_upstreams = false` generation map lacks the
+  query key (B1); require the HA bundle's raw TOML to equal the live config and
+  propagate an unparseable `[ha]` secret scan instead of skipping it (B2); share
+  HA state-file validation between the coordinator and promotion loaders (B3);
+  and use one atomic, `0600`, `O_NOFOLLOW` writer for HA state/certificate files
+  (B4). Fix the partial-listener cleanup (S1), restart-only/fenced/slave-shared
+  file-watcher gates (S2), apply-lock scope and fail-closed restart-only reload
+  (S3, R-24), cache resize/flush resurrection (S4), unwatermarked HA apply
+  rollback (S5), persist-rollback divergence readiness (S6) and the terminal
+  idempotent generation-conflict `409` wording (S7). Serialize background HA
+  publish retries with the apply lock (R-25). Replace runtime
+  panic/`unreachable!` paths with fail-closed errors and surface
+  subscription-client build failures.
+- Function-size gate now measures signatures containing `[u8; 32]`; the
+  `handle_master_message` state machine is a reviewed exception. Test-only
+  crypto helpers are feature-gated instead of leaking into release graphs.
+- Dependency/release-feature hygiene: test-only dependencies moved to
+  `dev-dependencies`, duplicate `rcgen` removed, workspace path versions
+  aligned, and a release feature-parity checker added. Low-risk API/UI, test/CI
+  and CLI duplication was removed without changing assertions or output; `fmt`
+  is merged into `clippy` and compose/systemd defaults have one CI owner.
+
+### Added
+- Installer/container `config.toml` auto-migration. `contrib/install.sh` and
+  the image entrypoint migrate an existing v1/unversioned config before the
+  statistics-database migration and server start, including on reinstalls and
+  fresh installs with a preserved config: a v2 document is a no-op, v1 gets a
+  unique 0600 `<config>.v1.bak` that keeps the original owner and a
+  `check-config`-validated v2 replacement that preserves owner/mode/xattrs, and
+  any failure restores the original (the installer also restores the previous
+  binary). The new `--no-config-migrate` / `SITO_NO_CONFIG_MIGRATE=1` opt-out
+  fails closed on v1 and is separate from the database-only `--no-migrate` /
+  `SITO_NO_MIGRATE=1`. The hidden `sito config auto-migrate` command exposes the
+  same helper to the installer.
+- Edit-time read-only enforcement for HA replica slaves. `PUT /api/v2/config`
+  now reaches the apply pipeline on a replica (the rest of the slave middleware
+  is unchanged); a semantic shared-projection diff
+  (`sito_ha::shared_config_diff`, the same boundary as the watermark digest)
+  rejects any master-managed shared change with `409 Conflict`,
+  `type = "urn:sito:ha:shared_config_read_only"` and a
+  `shared_config_fields` array of changed dotted paths, before anything is
+  applied or persisted. Node-local-only edits (identity/logging, `[ha]`, DNS
+  bind/TLS, web bind/TLS/ACME, integration credentials and
+  `clients.client_id_secrets`) are applied and persisted locally without an HA
+  publish or watermark change. Masters and promoted effective masters are
+  unaffected, and the Settings/System UI pages render shared controls read-only
+  on a replica with a "Managed by the master" explanation.
+- Parallel upstream races now report every launched candidate. A candidate
+  that is still in flight when another candidate answers or the overall
+  deadline fires is reported as a cancelled `UpstreamAttempt`
+  (`cancelled = true`: not a success, not a failure) and increments the new
+  bounded `sito_upstream_cancelled_total{upstream}` counter. Cancellation is
+  not a health failure and produces no RTT sample or error series; an overall
+  parallel timeout still records its final `unattributed`/`timeout` error
+  exactly once. `UpstreamAttempt` is a BC-6 source change.
+- Weighted upstream balancing: optional `upstream.weights`,
+  `per_domain.weights` and per-client `clients.entries[].upstream_weights`
+  (1–100, default 1) with weighted `load_balance` selection, ordered failover
+  fallback, upstream-page add/edit controls, REST `UpstreamConfigDto.weights`
+  / `per_domain` and `ClientDto.upstream_weights`, and HA bundle replication.
+  Global weights apply to `upstream.servers`; per-domain rules and weights are
+  editable through the API and upstream page. Per-client scopes resolve an
+  explicit weight first, then the matching global server name, then the default
+  1; weights for targets outside the entry's `upstreams` are rejected. The 2.0
+  web UI has no per-client weight editor. No weight can bypass health, failover,
+  parallel or timeout behavior.
+
+### Fixed
+- Stale upstream metrics are now pruned across every upstream scope. The
+  post-apply prune set is the union of global `upstream.servers`,
+  `upstream.per_domain[].servers` and per-client `clients.entries[].upstreams`
+  scopes (`use_global_upstreams = false`) instead of only the global and
+  per-domain lists. A removed per-client upstream can therefore no longer leave
+  stale health, RTT, error or `sito_dnssec_bogus_total` series behind, and a
+  label that another scope still uses is never pruned. A malformed optional
+  `[clients]` section logs a warning and skips pruning rather than failing an
+  already-live apply.
+
+### Documentation
+- Final 2.0.0 operator documentation truth pass on the final runtime
+  `c4833dc`: updated the [release notes](docs/release-notes-2.0.0.md), claim
+  matrix, release verification, security audit/review, SECURITY, migration
+  guide and debt register. Final local gate: all-features **66 suites, 2722
+  passed / 0 failed / 6 ignored**, default **66 suites, 2454 / 0 / 6**, no-HA
+  `sito-api` **428 / 0**, with fmt/size/clippy/deny/docs green. Final CI run
+  46508127284 is SUCCESS (20 jobs), benchmark run 46508132385 is SUCCESS, and
+  installer, 1.9.5→2.0 migration, archived-installer, Docker-upgrade and local
+  root-HA E2E all passed. H1 run 46508137849 is green on `c4833dc` (1
+  matrix-prepare + 25/25 fuzz shards, 17,280 s each, zero crash artifacts); H1
+  run 46267500028 on `a9b0928` was **cancelled** and is historical. The H4 delta
+  review is **PASS WITH RESIDUALS**: R-24 fixed in `55194f8`, R-25 fixed in
+  `a6ce6fe`, R-26/R-27/R-28 accepted/2.1.
+- **H2 is waived, not green.** The final attempted soak on `c4833dc` collected
+  2894 rows over a 3.002-day span, but host `srv-1` powered off at
+  `2026-11-30T21:41Z` and `2026-12-02T23:41Z`, producing gaps of 38,983 s and
+  46,912 s and 2 bad rows. The release owner explicitly waived H2 on
+  2026-12-03; evidence is archived at
+  `/home/ubuntu/sito-soak/evidence-c4833dc-invalid-host-poweroff/`. No
+  continuous soak is claimed, and the `a9b0928`/`9d78f47` attempts remain
+  historical only. The `v2.0.0` tag/publication (H10) has not run and still
+  requires explicit user consent.
+- Recorded the 2026-11-29 audit/hardening wave and the final evidence in the
+  [2.0.0 release notes](docs/release-notes-2.0.0.md), claim matrix, release
+  verification, security audit and review, plus the
+  [2.1 architecture debt register](docs/2.1-architecture-debt.md). The
+  pre-hardening `a9b0928` and intermediate `58d6956`/`2695c5e` evidence is
+  historical. The structural gate is green: `crates/sito/src/cli.rs` is 1,896
+  production lines and the CLI config/stats I/O helpers moved to
+  `crates/sito/src/cli/config_io.rs` (133 production lines), both under the
+  2,000-line budget. The final-review wave also preserves the existing owner on
+  private-file replacement, treats a post-rename parent fsync as a logged
+  durability warning, marks `config_divergence` when an oversized rollback
+  fails, and documents `ha_publish.status = "not_published"` (omitted when no
+  active HA coordinator exists).
+
+---
+
 ## [2.0.0-rc.2] - 2026-11-22
 
 Second 2.0 release candidate (prerelease). Phase 2 core hardening (WP-2.1
@@ -75,8 +196,9 @@ were WP-2.14. Phase 3 verification/release (WP-3.1 through WP-3.4) followed in
 - `/api/v2` and the API v1 compatibility facade; `/api/v1` is canonical.
 - SQLite schema/PII migration (`sito db migrate`, `SITO_DB_AUTO_MIGRATE`) and
   installer/Docker config auto-migration.
-- Default-deny DNS client ACL, weighted upstream balancing, a second proof for
-  user/token deletion and edit-time read-only HA enforcement.
+- Default-deny DNS client ACL, a second proof for user/token deletion and
+  edit-time read-only HA enforcement. (Weighted upstream balancing was
+  delivered after this prerelease; see Unreleased.)
 - Optional external parental/service data and the Phase 3 regression, fuzz,
   benchmark, Docker/installer E2E and release-candidate work.
 

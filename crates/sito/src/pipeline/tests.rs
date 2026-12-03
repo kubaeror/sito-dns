@@ -656,6 +656,7 @@ async fn test_safe_search_rewrite_is_limited_to_address_and_https_qtypes() {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }],
         groups: HashMap::from([(
@@ -946,6 +947,7 @@ async fn test_group_only_filter_configuration_resolves_end_to_end() {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }],
         groups: HashMap::from([(
@@ -1004,6 +1006,77 @@ async fn test_group_only_filter_configuration_resolves_end_to_end() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
+/// B1: a client that opted out of the global upstreams must never fall back
+/// to them. During a config apply the client policy can observe a generation
+/// whose scoped manager map has no entry for the key; that must fail closed
+/// instead of silently resolving through the global upstreams.
+#[tokio::test]
+async fn test_scoped_client_with_missing_generation_map_servfails_without_global_upstream() {
+    use sito_clients::{ClientEntryConfig, ClientsConfig};
+    use sito_upstream::{BootstrapResolver, UpstreamManager};
+    use std::sync::atomic::Ordering;
+
+    let (mock_addr, calls) = spawn_mock_upstream(None).await;
+    let mut config = Config::default();
+    config.dns.dnssec.validate = false;
+    config.filtering.enabled = false;
+    config.filtering.fail_closed = false;
+    config.filtering.lists.clear();
+    config.filtering.custom_rules.clear();
+    config.upstream.servers = vec![mock_addr.to_string()];
+
+    let mut clients = ClientsConfig::default();
+    clients.entries.push(ClientEntryConfig {
+        name: "scoped".to_string(),
+        ids: vec!["127.0.0.1".to_string()],
+        group: "default".to_string(),
+        ignore_query_log: false,
+        ignore_stats: false,
+        use_global_upstreams: false,
+        upstreams: Some(vec!["192.0.2.53".to_string()]),
+        upstream_weights: Default::default(),
+        trusted: false,
+    });
+
+    let bootstrap = BootstrapResolver::new(vec![], std::time::Duration::from_millis(500));
+    let upstream = std::sync::Arc::new(
+        UpstreamManager::from_config(&config.upstream, &bootstrap)
+            .await
+            .unwrap(),
+    );
+    let validator = sito_dnssec::DnssecValidator::from_config(&config.dns.dnssec);
+    // The scoped map is deliberately empty: no manager was published for the
+    // client's upstream key in this generation.
+    let (pipeline, temp_dir) =
+        build_test_pipeline_with_clients(config, upstream, validator, clients).await;
+
+    let resp = pipeline
+        .handle(
+            rewrite_query("scoped-missing.example.", RecordType::A),
+            ClientContext::new("127.0.0.1".parse().unwrap()),
+        )
+        .await
+        .expect("a fail-closed SERVFAIL is still a response");
+
+    assert_eq!(
+        resp.metadata.response_code,
+        ResponseCode::ServFail,
+        "a scoped client with no manager must fail closed"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the global upstream must not answer for a scoped client"
+    );
+    assert_eq!(
+        pipeline.cache.weighted_size(),
+        0,
+        "a failed-closed query must not populate the cache"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
 /// Deferred D3: a CNAME target blocked by a global standard rule stays
 /// blocked when the client's group has a `$dnsrewrite` for the same
 /// target. The rewrite cannot be applied to an already-resolved CNAME
@@ -1036,6 +1109,7 @@ async fn test_cname_target_group_rewrite_does_not_suppress_global_block_end_to_e
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -1046,6 +1120,7 @@ async fn test_cname_target_group_rewrite_does_not_suppress_global_block_end_to_e
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -1056,6 +1131,7 @@ async fn test_cname_target_group_rewrite_does_not_suppress_global_block_end_to_e
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
         ],
@@ -1279,6 +1355,7 @@ async fn test_group_rule_does_not_mask_failed_global_source_end_to_end() {
             ignore_stats: false,
             use_global_upstreams: true,
             upstreams: None,
+            upstream_weights: Default::default(),
             trusted: false,
         }],
         groups: HashMap::from([(
@@ -1337,6 +1414,7 @@ fn policy_entry(name: &str, ip: &str, group: &str) -> sito_clients::ClientEntryC
         ignore_stats: false,
         use_global_upstreams: true,
         upstreams: None,
+        upstream_weights: Default::default(),
         trusted: false,
     }
 }
@@ -1351,9 +1429,6 @@ async fn policy_pipeline(
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
     std::path::PathBuf,
 ) {
-    use sito_upstream::{BootstrapResolver, UpstreamManager};
-
-    let (mock_addr, calls) = spawn_mock_upstream(None).await;
     let mut config = Config::default();
     config.dns.dnssec.validate = false;
     config.filtering.enabled = true;
@@ -1363,6 +1438,20 @@ async fn policy_pipeline(
         .iter()
         .map(|rule| (*rule).to_string())
         .collect();
+    policy_pipeline_with_config(config, clients).await
+}
+
+async fn policy_pipeline_with_config(
+    mut config: Config,
+    clients: sito_clients::ClientsConfig,
+) -> (
+    DnsPipeline,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::path::PathBuf,
+) {
+    use sito_upstream::{BootstrapResolver, UpstreamManager};
+
+    let (mock_addr, calls) = spawn_mock_upstream(None).await;
     config.upstream.servers = vec![mock_addr.to_string()];
 
     let bootstrap = BootstrapResolver::new(vec![], std::time::Duration::from_millis(500));
@@ -1916,6 +2005,36 @@ async fn with_test_metrics(pipeline: DnsPipeline) -> (DnsPipeline, sito_stats::M
     (pipeline, metrics)
 }
 
+/// Like [`with_test_metrics`], but also exposes the live query-log stream so
+/// a test can prove a denied query creates no entry.
+async fn with_test_metrics_and_log(
+    pipeline: DnsPipeline,
+) -> (
+    DnsPipeline,
+    sito_stats::MetricsRegistry,
+    tokio::sync::broadcast::Receiver<sito_stats::QueryLogEntry>,
+) {
+    let stats_db = sito_stats::StatsDb::in_memory().await.unwrap();
+    let writer = sito_stats::QueryLogWriter::spawn(stats_db, 100);
+    let sender = writer.sender();
+    let receiver = sender.subscribe();
+    let metrics = sito_stats::MetricsRegistry::new("test", "test");
+    let pipeline = pipeline.with_stats(sender, metrics.clone());
+    (pipeline, metrics, receiver)
+}
+
+/// Reads the `sito_cache_size_bytes` gauge from the rendered exposition.
+fn cache_size_gauge(metrics: &sito_stats::MetricsRegistry) -> i64 {
+    metrics
+        .render_prometheus()
+        .lines()
+        .find_map(|line| line.strip_prefix("sito_cache_size_bytes "))
+        .expect("cache size gauge is rendered")
+        .trim()
+        .parse()
+        .expect("cache size gauge is an integer")
+}
+
 /// D-12: a failing upstream is labelled by its configured name, lowers that
 /// server's health gauge immediately, and recovers to 1 after a success.
 /// No failure may ever be recorded under the legacy `upstream="all"` label.
@@ -2047,6 +2166,12 @@ async fn test_pipeline_records_per_attempt_upstream_metrics() {
             )),
             "each attempt must contribute its own RTT sample: {rendered}"
         );
+        assert!(
+            !rendered.contains(&format!(
+                "sito_upstream_cancelled_total{{upstream=\"{name}\"}}"
+            )),
+            "a failover failure is not a cancellation: {rendered}"
+        );
     }
     assert!(
         !rendered.contains(r#"upstream="all""#),
@@ -2054,6 +2179,243 @@ async fn test_pipeline_records_per_attempt_upstream_metrics() {
     );
 
     drop(blackhole);
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// G2: a parallel loser cancelled by the winner increments only
+/// `sito_upstream_cancelled_total`. It contributes no RTT sample, no error
+/// series and no health update, because it never answered and never failed.
+#[tokio::test]
+async fn test_pipeline_records_cancelled_metric_without_health_or_rtt() {
+    use sito_upstream::{BootstrapResolver, UpstreamManager};
+
+    let mut config = Config::default();
+    config.filtering.enabled = false;
+    config.dns.dnssec.validate = false;
+
+    let (live_addr, _live_calls) = spawn_mock_upstream(None).await;
+    // Bound but never read/answered: this candidate is still in flight when
+    // the live candidate wins the race.
+    let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+    config.upstream.strategy = sito_core::config::UpstreamStrategy::Parallel;
+    config.upstream.servers = vec![blackhole_addr.to_string(), live_addr.to_string()];
+    config.upstream.timeout_ms = 500;
+
+    let bootstrap = BootstrapResolver::new(vec![], std::time::Duration::from_millis(500));
+    let upstream = std::sync::Arc::new(
+        UpstreamManager::from_config(&config.upstream, &bootstrap)
+            .await
+            .expect("two IP-literal upstreams must build"),
+    );
+    let (pipeline, temp_dir) = build_test_pipeline(config, upstream).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+    let client = ClientContext::new("127.0.0.1".parse().unwrap());
+
+    let resp = pipeline
+        .handle(rewrite_query("cancelled.example.", RecordType::A), client)
+        .await
+        .unwrap();
+    assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+
+    let loser = blackhole_addr.to_string();
+    let winner = live_addr.to_string();
+    let rendered = metrics.render_prometheus();
+    assert!(
+        rendered.contains(&format!(
+            "sito_upstream_cancelled_total{{upstream=\"{loser}\"}} 1"
+        )),
+        "the cancelled loser must increment only the cancelled counter: {rendered}"
+    );
+    assert!(
+        !rendered.contains(&format!(
+            "sito_upstream_cancelled_total{{upstream=\"{winner}\"}}"
+        )),
+        "the winner was not cancelled: {rendered}"
+    );
+    assert!(
+        !rendered.contains(&format!(
+            "sito_upstream_rtt_seconds_count{{upstream=\"{loser}\"}}"
+        )),
+        "a cancelled attempt has no usable RTT sample: {rendered}"
+    );
+    assert!(
+        !rendered.contains(&format!("sito_upstream_health{{upstream=\"{loser}\"}}")),
+        "a cancelled attempt must not change health: {rendered}"
+    );
+    assert!(
+        !rendered.contains(&format!("sito_upstream_errors_total{{upstream=\"{loser}\"")),
+        "a cancellation is not an error: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "sito_upstream_rtt_seconds_count{{upstream=\"{winner}\"}} 1"
+        )),
+        "the winner still reports its RTT sample: {rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("sito_upstream_health{{upstream=\"{winner}\"}} 1")),
+        "the winner still reports healthy: {rendered}"
+    );
+
+    drop(blackhole);
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// An upstream that never answers, used by the parallel-timeout pipeline test.
+struct HangingUpstream;
+
+#[async_trait::async_trait]
+impl sito_upstream::Upstream for HangingUpstream {
+    async fn resolve(&self, _msg: &Message) -> Result<Message, sito_core::error::UpstreamError> {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        Err(sito_core::error::UpstreamError::Timeout)
+    }
+}
+
+/// G2: an overall parallel timeout reports every in-flight candidate as
+/// cancelled and still records the final timeout error exactly once, under the
+/// constant `unattributed` label, with no health or RTT series.
+#[tokio::test]
+async fn test_pipeline_parallel_timeout_counts_cancelled_and_final_timeout_once() {
+    use sito_core::config::UpstreamStrategy;
+    use sito_upstream::UpstreamManager;
+
+    let mut config = Config::default();
+    config.filtering.enabled = false;
+    config.dns.dnssec.validate = false;
+
+    let manager = UpstreamManager::with_upstreams(
+        vec![
+            ("hang-a".to_string(), std::sync::Arc::new(HangingUpstream)),
+            ("hang-b".to_string(), std::sync::Arc::new(HangingUpstream)),
+        ],
+        UpstreamStrategy::Parallel,
+        std::time::Duration::from_millis(60),
+    );
+    let (pipeline, temp_dir) = build_test_pipeline(config, std::sync::Arc::new(manager)).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+    let client = ClientContext::new("127.0.0.1".parse().unwrap());
+
+    let resp = pipeline
+        .handle(rewrite_query("timeout.example.", RecordType::A), client)
+        .await
+        .unwrap();
+    assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
+
+    let rendered = metrics.render_prometheus();
+    for name in ["hang-a", "hang-b"] {
+        assert!(
+            rendered.contains(&format!(
+                "sito_upstream_cancelled_total{{upstream=\"{name}\"}} 1"
+            )),
+            "every timed-out candidate must be counted as cancelled: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!(
+                "sito_upstream_rtt_seconds_count{{upstream=\"{name}\"}}"
+            )),
+            "a cancelled candidate has no RTT sample: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!("sito_upstream_health{{upstream=\"{name}\"}}")),
+            "a cancelled candidate must not change health: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!("sito_upstream_errors_total{{upstream=\"{name}\"")),
+            "a cancellation is not an error: {rendered}"
+        );
+    }
+    let timeout_samples = |rendered: &str| -> Vec<u64> {
+        rendered
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix(
+                    "sito_upstream_errors_total{upstream=\"unattributed\",kind=\"timeout\"} ",
+                )
+                .map(|value| value.parse().expect("counter value must be numeric"))
+            })
+            .collect()
+    };
+    assert_eq!(
+        timeout_samples(&rendered),
+        vec![1],
+        "the overall timeout must be counted exactly once: {rendered}"
+    );
+
+    // Positive control: the assertion above reads the sample value, so a
+    // second count must be observable as `2` instead of still matching a
+    // prefix of the same single line.
+    metrics.inc_upstream_errors("unattributed", "timeout");
+    assert_eq!(
+        timeout_samples(&metrics.render_prometheus()),
+        vec![2],
+        "the final-timeout assertion must detect a double count"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// G2: a fully failed parallel race is not a cancellation. Every candidate
+/// fails on its own, so each attempt is an ordinary error and
+/// `sito_upstream_cancelled_total` stays empty (default zero sample only).
+#[tokio::test]
+async fn test_pipeline_parallel_all_failures_are_errors_without_cancellation() {
+    use sito_core::config::UpstreamStrategy;
+    use sito_upstream::{BootstrapResolver, UpstreamManager};
+
+    let mut config = Config::default();
+    config.filtering.enabled = false;
+    config.dns.dnssec.validate = false;
+
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (first_addr, _first_calls) = spawn_mock_upstream(Some(std::sync::Arc::clone(&fail))).await;
+    let (second_addr, _second_calls) =
+        spawn_mock_upstream(Some(std::sync::Arc::clone(&fail))).await;
+    config.upstream.strategy = UpstreamStrategy::Parallel;
+    config.upstream.servers = vec![first_addr.to_string(), second_addr.to_string()];
+    config.upstream.timeout_ms = 500;
+
+    let bootstrap = BootstrapResolver::new(vec![], std::time::Duration::from_millis(500));
+    let upstream = std::sync::Arc::new(
+        UpstreamManager::from_config(&config.upstream, &bootstrap)
+            .await
+            .expect("two IP-literal upstreams must build"),
+    );
+    let (pipeline, temp_dir) = build_test_pipeline(config, upstream).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+    let client = ClientContext::new("127.0.0.1".parse().unwrap());
+
+    let resp = pipeline
+        .handle(rewrite_query("all-fail.example.", RecordType::A), client)
+        .await
+        .unwrap();
+    assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
+
+    let rendered = metrics.render_prometheus();
+    for addr in [first_addr, second_addr] {
+        let name = addr.to_string();
+        assert!(
+            rendered.contains(&format!(
+                "sito_upstream_errors_total{{upstream=\"{name}\",kind=\"bad_response\"}} 1"
+            )),
+            "each failed candidate must be an ordinary error: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("sito_upstream_health{{upstream=\"{name}\"}} 0")),
+            "each failed candidate is unhealthy: {rendered}"
+        );
+    }
+    let cancelled: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("sito_upstream_cancelled_total{"))
+        .collect();
+    assert_eq!(
+        cancelled,
+        vec!["sito_upstream_cancelled_total{upstream=\"default\"} 0"],
+        "a fully failed race must not report any cancellation: {rendered}"
+    );
+
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
@@ -2100,6 +2462,7 @@ async fn test_ignore_stats_gates_all_per_query_metric_families() {
                 ignore_stats: true,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -2110,6 +2473,7 @@ async fn test_ignore_stats_gates_all_per_query_metric_families() {
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
         ],
@@ -2712,6 +3076,7 @@ async fn test_ignore_stats_gates_dnssec_bogus_per_upstream() {
                 ignore_stats: true,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
             ClientEntryConfig {
@@ -2722,6 +3087,7 @@ async fn test_ignore_stats_gates_dnssec_bogus_per_upstream() {
                 ignore_stats: false,
                 use_global_upstreams: true,
                 upstreams: None,
+                upstream_weights: Default::default(),
                 trusted: false,
             },
         ],
@@ -3490,6 +3856,149 @@ async fn test_prefetch_clears_ad_when_no_validation_ran() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
+/// A background prefetch bypasses the foreground `shape_and_insert` stage, so
+/// it must republish `sito_cache_size_bytes` after replacing the entry.
+#[tokio::test]
+async fn test_prefetch_updates_cache_size_gauge() {
+    use std::sync::atomic::Ordering;
+
+    let mut config = Config::default();
+    config.filtering.enabled = false;
+    config.dns.dnssec.mode = "disabled".to_string();
+    config.dns.dnssec.validate = false;
+    config.dns.cache.prefetch = true;
+    config.dns.cache.min_ttl = 10;
+    config.dns.cache.max_ttl = 10;
+    let (pipeline, calls, temp_dir) = test_pipeline(config).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+    let client = ClientContext::new("127.0.0.1".parse().unwrap());
+    let name = Name::from_str("prefetch-gauge.example.").unwrap();
+
+    let seed_query = do_query(30, &name);
+    let mut seed = Message::response(30, OpCode::Query);
+    seed.queries = seed_query.queries.clone();
+    seed.answers.push(Record::from_rdata(
+        name.clone(),
+        10,
+        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 30))),
+    ));
+    pipeline
+        .cache
+        .insert_with_status(&seed_query, &seed, ValidationStatus::Insecure)
+        .await;
+    // Moka settles weight accounting asynchronously, so seed a deliberately
+    // wrong gauge. The assertion is that the prefetch republishes whatever
+    // `weighted_size()` reports, not a particular byte count.
+    metrics.set_cache_size_bytes(123_456_789);
+    let sentinel = cache_size_gauge(&metrics);
+
+    for id in 30..=31 {
+        let resp = pipeline
+            .handle(do_query(id, &name), client.clone())
+            .await
+            .unwrap();
+        assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+    }
+
+    let mut updated = false;
+    for _ in 0..250 {
+        let expected = i64::try_from(pipeline.cache.weighted_size()).unwrap_or(i64::MAX);
+        if cache_size_gauge(&metrics) == expected && calls.load(Ordering::SeqCst) >= 1 {
+            updated = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        updated,
+        "the prefetch must republish the cache footprint: gauge={} sentinel={} cache={} calls={}",
+        cache_size_gauge(&metrics),
+        sentinel,
+        pipeline.cache.weighted_size(),
+        calls.load(Ordering::SeqCst)
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
+/// A prefetch that fails upstream leaves the cache unchanged, so its footprint
+/// gauge must stay as-is rather than being republished from a stale read. The
+/// background task returns before any insert; the foreground keeps serving the
+/// seeded entry.
+#[tokio::test]
+async fn test_prefetch_error_leaves_cache_size_gauge_truthful() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut config = Config::default();
+    config.filtering.enabled = false;
+    config.dns.dnssec.mode = "disabled".to_string();
+    config.dns.dnssec.validate = false;
+    config.dns.cache.prefetch = true;
+    config.dns.cache.min_ttl = 10;
+    config.dns.cache.max_ttl = 10;
+    let fail = std::sync::Arc::new(AtomicBool::new(false));
+    let (pipeline, _server, calls, temp_dir) =
+        test_pipeline_with_failure_toggle(config, std::sync::Arc::clone(&fail)).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+    let client = ClientContext::new("127.0.0.1".parse().unwrap());
+    let name = Name::from_str("prefetch-gauge-error.example.").unwrap();
+
+    let marker = std::net::Ipv4Addr::new(203, 0, 113, 31);
+    let seed_query = do_query(30, &name);
+    let mut seed = Message::response(30, OpCode::Query);
+    seed.queries = seed_query.queries.clone();
+    seed.answers
+        .push(Record::from_rdata(name.clone(), 10, RData::A(A(marker))));
+    pipeline
+        .cache
+        .insert_with_status(&seed_query, &seed, ValidationStatus::Unchecked)
+        .await;
+    // Model a stale foreground gauge. The background resolve fails before any
+    // insert, so the cache is unchanged and the gauge must stay as-is.
+    metrics.set_cache_size_bytes(123_456_789);
+    fail.store(true, Ordering::SeqCst);
+    for id in 30..=31 {
+        let resp = pipeline
+            .handle(do_query(id, &name), client.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.answers[0].data,
+            RData::A(A(marker)),
+            "the foreground keeps serving the seeded answer"
+        );
+    }
+
+    let mut upstream_called = false;
+    for _ in 0..250 {
+        if calls.load(Ordering::SeqCst) >= 1 {
+            upstream_called = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Give the background task time to finish its rejected insert/update.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        upstream_called,
+        "the prefetch must have queried the upstream"
+    );
+
+    assert_eq!(
+        cache_size_gauge(&metrics),
+        123_456_789,
+        "an upstream error leaves the cache unchanged, so the existing gauge needs no update"
+    );
+    let (cached, _) = pipeline
+        .cache
+        .get_for_query_with_status(&seed_query)
+        .await
+        .expect("the seeded entry must survive a failed refresh");
+    assert_eq!(cached.answers[0].data, RData::A(A(marker)));
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
 /// A prefetch triggered by a CD=1 hit must refresh the CD=1 key that triggered
 /// it. Clearing CD for the upstream/validation request is intentional, but the
 /// insert must not land under the CD=0 key, which the triggering client can
@@ -4037,6 +4546,43 @@ async fn test_rewrite_response_is_shaped_for_client() {
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
+/// A cache-enabled query whose pipeline context lost its prepared cache state
+/// (the test hook clears it after `prepare_filtering`) must fail closed with
+/// SERVFAIL instead of panicking in the shaping/cache stages.
+#[tokio::test]
+async fn test_pipeline_missing_cache_preparation_is_servfail() {
+    use std::sync::atomic::Ordering;
+
+    let mut config = Config::default();
+    config.filtering.enabled = false;
+    config.dns.dnssec.validate = false;
+    config.dns.cache.enabled = true;
+    let (pipeline, calls, temp_dir) = test_pipeline(config).await;
+    pipeline
+        .force_missing_cache_preparation
+        .store(true, Ordering::Relaxed);
+
+    let client = ClientContext::new("127.0.0.1".parse().unwrap());
+    let mut query = Message::new(77, MessageType::Query, OpCode::Query);
+    query.queries.push(hickory_proto::op::Query::query(
+        Name::from_str("missing-prep.example.").unwrap(),
+        RecordType::A,
+    ));
+
+    let response = pipeline
+        .handle(query, client)
+        .await
+        .expect("a missing cache preparation must still produce a response");
+    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the invariant must fail before any upstream work"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+}
+
 /// P2-18: QR=1 messages are dropped and multi-question messages are
 /// rejected with FORMERR before policy/cache/upstream work starts.
 #[tokio::test]
@@ -4188,6 +4734,217 @@ fn test_ecs_policy_off_strips_and_forward_clamps() {
         CacheKey::from_query(&forwarded),
         CacheKey::from_query(&sibling_forwarded),
         "clamped ECS must deduplicate cache keys"
+    );
+}
+
+/// Builds a client query carrying every EDNS option that must never be
+/// forwarded upstream, plus ECS (policy-controlled) and an unknown option
+/// (which may be upstream-relevant and must survive).
+fn query_with_client_edns_options() -> Message {
+    let name = Name::from_str("edns-privacy.example.").unwrap();
+    let mut query = Message::new(29, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(hickory_proto::op::Query::query(name, RecordType::A));
+    let mut edns = Edns::new();
+    edns.set_max_payload(1400);
+    edns.set_dnssec_ok(true);
+    for (code, data) in [
+        (EdnsCode::Cookie, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        (EdnsCode::NSID, vec![b'n', b's']),
+        (EdnsCode::Padding, vec![0; 16]),
+        (EdnsCode::DAU, vec![8, 13]),
+        (EdnsCode::DHU, vec![2, 4]),
+        (EdnsCode::N3U, vec![1]),
+    ] {
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(u16::from(code), data));
+    }
+    edns.options_mut()
+        .insert(EdnsOption::Subnet(ClientSubnet::new(
+            "192.0.2.55".parse().unwrap(),
+            32,
+            0,
+        )));
+    edns.options_mut()
+        .insert(EdnsOption::Unknown(65_001, vec![9]));
+    query.set_edns(edns);
+    query
+}
+
+/// D9: no client-supplied COOKIE/NSID/Padding/DAU/DHU/N3U may reach an
+/// upstream, in either ECS policy. ECS follows policy and DO is preserved.
+#[test]
+fn test_upstream_query_strips_client_only_edns_options_ecs_off() {
+    let query = query_with_client_edns_options();
+    let mut config = Config::default();
+    config.upstream.ecs = UpstreamEcs::Off;
+
+    let upstream = build_upstream_query(&query, &config, false);
+    let edns = upstream.edns.as_ref().expect("client EDNS must be kept");
+    for code in [
+        EdnsCode::Cookie,
+        EdnsCode::NSID,
+        EdnsCode::Padding,
+        EdnsCode::DAU,
+        EdnsCode::DHU,
+        EdnsCode::N3U,
+    ] {
+        assert!(
+            edns.option(code).is_none(),
+            "client-only option {code:?} must not be forwarded upstream"
+        );
+    }
+    assert!(
+        edns.option(EdnsCode::Subnet).is_none(),
+        "ECS off must not forward a subnet"
+    );
+    assert!(
+        edns.option(EdnsCode::Unknown(65_001)).is_some(),
+        "unknown options are not client-only and must be preserved"
+    );
+    assert!(
+        edns.flags().dnssec_ok,
+        "the client DO bit must be preserved"
+    );
+    assert_eq!(edns.max_payload(), 1400, "client payload must be preserved");
+}
+
+/// D9: `forward` keeps ECS (clamped/zeroed) while still stripping every
+/// client-only option and preserving DO.
+#[test]
+fn test_upstream_query_strips_client_only_edns_options_ecs_forward() {
+    let query = query_with_client_edns_options();
+    let mut config = Config::default();
+    config.upstream.ecs = UpstreamEcs::Forward;
+
+    let upstream = build_upstream_query(&query, &config, false);
+    let edns = upstream.edns.as_ref().expect("client EDNS must be kept");
+    for code in [
+        EdnsCode::Cookie,
+        EdnsCode::NSID,
+        EdnsCode::Padding,
+        EdnsCode::DAU,
+        EdnsCode::DHU,
+        EdnsCode::N3U,
+    ] {
+        assert!(
+            edns.option(code).is_none(),
+            "client-only option {code:?} must not be forwarded upstream"
+        );
+    }
+    let subnet = match edns.option(EdnsCode::Subnet) {
+        Some(EdnsOption::Subnet(subnet)) => *subnet,
+        other => panic!("expected a forwarded ECS option, got {other:?}"),
+    };
+    assert_eq!(subnet.source_prefix(), 24, "IPv4 ECS must clamp to /24");
+    assert_eq!(subnet.scope_prefix(), 0);
+    assert_eq!(subnet.addr().to_string(), "192.0.2.0");
+    assert!(
+        edns.flags().dnssec_ok,
+        "the client DO bit must be preserved"
+    );
+}
+
+/// D9: a query that arrived without EDNS must not gain an OPT record just
+/// because options were stripped.
+#[test]
+fn test_upstream_query_without_edns_stays_without_edns() {
+    let name = Name::from_str("no-edns.example.").unwrap();
+    let mut query = Message::new(30, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(hickory_proto::op::Query::query(name, RecordType::A));
+    let mut config = Config::default();
+    config.upstream.ecs = UpstreamEcs::Forward;
+
+    let upstream = build_upstream_query(&query, &config, false);
+    assert!(
+        upstream.edns.is_none(),
+        "a non-EDNS client query must stay non-EDNS upstream"
+    );
+}
+
+/// D9: `force_dnssec` still synthesizes a minimal OPT record with DO and the
+/// configured payload floor, but never client-only options.
+#[test]
+fn test_upstream_query_force_dnssec_adds_edns_without_client_options() {
+    let name = Name::from_str("forced.example.").unwrap();
+    let mut query = Message::new(31, MessageType::Query, OpCode::Query);
+    query
+        .queries
+        .push(hickory_proto::op::Query::query(name, RecordType::A));
+    let mut config = Config::default();
+    config.upstream.ecs = UpstreamEcs::Off;
+    config.dns.edns_udp_size = 1232;
+
+    let upstream = build_upstream_query(&query, &config, true);
+    let edns = upstream
+        .edns
+        .as_ref()
+        .expect("force_dnssec must add an OPT record");
+    assert!(edns.flags().dnssec_ok, "force_dnssec must set DO");
+    assert_eq!(edns.max_payload(), 1232);
+    assert!(
+        edns.options().options.is_empty(),
+        "a forced OPT record must carry no client options"
+    );
+}
+
+/// D9: the configured payload minimum survives stripping, both when the
+/// client already negotiated EDNS and when DO is forced onto it.
+#[test]
+fn test_upstream_query_force_dnssec_preserves_configured_payload() {
+    let query = query_with_client_edns_options();
+    let mut config = Config::default();
+    config.upstream.ecs = UpstreamEcs::Off;
+    config.dns.edns_udp_size = 4096;
+
+    let upstream = build_upstream_query(&query, &config, true);
+    let edns = upstream.edns.as_ref().expect("EDNS must be present");
+    assert_eq!(
+        edns.max_payload(),
+        4096,
+        "the configured payload minimum must be preserved after stripping"
+    );
+    for code in [
+        EdnsCode::Cookie,
+        EdnsCode::NSID,
+        EdnsCode::Padding,
+        EdnsCode::DAU,
+        EdnsCode::DHU,
+        EdnsCode::N3U,
+    ] {
+        assert!(edns.option(code).is_none());
+    }
+}
+
+/// D9 evidence: client-only EDNS options never reached the cache key, so the
+/// cache query keeps them (see `sito_cache::CacheKey::for_query`) and stripping
+/// them outbound does not need a cache-side change.
+#[test]
+fn test_cache_key_ignores_client_only_edns_options() {
+    use sito_cache::CacheKey;
+
+    let optioned = query_with_client_edns_options();
+    let mut plain = optioned.clone();
+    if let Some(edns) = plain.edns.as_mut() {
+        for code in [
+            EdnsCode::Cookie,
+            EdnsCode::NSID,
+            EdnsCode::Padding,
+            EdnsCode::DAU,
+            EdnsCode::DHU,
+            EdnsCode::N3U,
+        ] {
+            edns.options_mut().remove(code);
+        }
+    }
+
+    assert_eq!(
+        CacheKey::for_query(&optioned),
+        CacheKey::for_query(&plain),
+        "client-only EDNS options must not split or leak cache entries"
     );
 }
 
@@ -4396,4 +5153,664 @@ async fn test_pipeline_uses_snapshot_generation_for_dnssec_cache_insert() {
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+// ---------------------------------------------------------------------------
+// ADR-0011 DNS client ACL enforcement (D7b1 tests B/C/D).
+// ---------------------------------------------------------------------------
+
+fn acl_clients(
+    default_policy: sito_clients::AclDefaultPolicy,
+    allow: &[&str],
+    deny: &[&str],
+) -> sito_clients::ClientsConfig {
+    sito_clients::ClientsConfig {
+        default_policy,
+        acl: sito_clients::ClientAclConfig {
+            allow: allow.iter().map(|value| (*value).to_string()).collect(),
+            deny: deny.iter().map(|value| (*value).to_string()).collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::assert_is_empty)]
+async fn test_acl_refused_udp_has_no_pipeline_side_effects() {
+    use sito_clients::AclDefaultPolicy;
+
+    let clients = acl_clients(AclDefaultPolicy::Allow, &[], &["203.0.113.0/24"]);
+    let (pipeline, calls, temp_dir) = policy_pipeline(&[], clients).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+
+    let mut query = rewrite_query("refused.example.", RecordType::A);
+    query.metadata.recursion_desired = true;
+    let mut edns = Edns::new();
+    edns.set_max_payload(4096);
+    query.set_edns(edns);
+    let question = query.queries[0].clone();
+
+    let response = pipeline
+        .handle(query, ClientContext::new("203.0.113.5".parse().unwrap()))
+        .await
+        .expect("refused mode returns a response");
+
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+    assert_eq!(response.metadata.id, 42);
+    assert_eq!(response.metadata.op_code, OpCode::Query);
+    assert!(response.metadata.recursion_available);
+    assert!(response.metadata.recursion_desired);
+    assert_eq!(response.queries, vec![question]);
+    assert!(response.answers.is_empty());
+    assert!(response.authorities.is_empty());
+    assert!(response.additionals.is_empty());
+    let response_edns = response.edns.as_ref().expect("EDNS query gets an OPT");
+    assert_eq!(response_edns.version(), 0);
+    assert_eq!(
+        response_edns.max_payload(),
+        pipeline.runtime().snapshot().config.dns.edns_udp_size
+    );
+
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "denied queries must not reach upstream"
+    );
+    let rendered = metrics.render_prometheus();
+    assert!(
+        rendered.contains(
+            r#"sito_dns_acl_decisions_total{action="deny",reason="explicit_deny",family="ipv4"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"sito_dns_acl_matched_prefix_total{action="deny",prefix="203.0.113.0/24",family="ipv4"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"sito_queries_total{proto="udp",qtype="1",verdict="refused"} 1"#),
+        "{rendered}"
+    );
+    // The exposition emits a zero default series, so assert the counter never
+    // advanced: identity resolution did not run for the denied query.
+    assert!(
+        rendered.contains(r#"sito_clients_identified_total{method="ip"} 0"#),
+        "identity must not be resolved for denied traffic: {rendered}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_allow_keeps_existing_behavior() {
+    use sito_clients::AclDefaultPolicy;
+
+    let (pipeline, calls, temp_dir) =
+        policy_pipeline(&[], acl_clients(AclDefaultPolicy::Allow, &[], &[])).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+
+    let response = pipeline
+        .handle(
+            rewrite_query("allowed.example.", RecordType::A),
+            ClientContext::new("127.0.0.1".parse().unwrap()),
+        )
+        .await
+        .expect("default allow returns the upstream answer");
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let rendered = metrics.render_prometheus();
+    assert!(
+        rendered.contains(
+            r#"sito_dns_acl_decisions_total{action="allow",reason="default_policy",family="ipv4"} 1"#
+        ),
+        "{rendered}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_entry_ids_opt_in_admits_end_to_end() {
+    use sito_clients::AclDefaultPolicy;
+
+    let mut clients = acl_clients(AclDefaultPolicy::Deny, &[], &[]);
+    clients.acl.allow_entry_ids = true;
+    clients.entries = vec![policy_entry("laptop", "127.0.0.1", "default")];
+    let (pipeline, calls, temp_dir) = policy_pipeline(&[], clients).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+
+    let response = pipeline
+        .handle(
+            rewrite_query("entry.example.", RecordType::A),
+            ClientContext::new("127.0.0.1".parse().unwrap()),
+        )
+        .await
+        .expect("opted-in entry admits");
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(metrics.render_prometheus().contains(
+        r#"sito_dns_acl_decisions_total{action="allow",reason="client_entry",family="ipv4"} 1"#
+    ));
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_denied_query_writes_no_query_log_or_discovery() {
+    use sito_clients::AclDefaultPolicy;
+
+    let (pipeline, calls, temp_dir) =
+        policy_pipeline(&[], acl_clients(AclDefaultPolicy::Deny, &[], &[])).await;
+    let (pipeline, _metrics, mut log_rx) = with_test_metrics_and_log(pipeline).await;
+
+    let response = pipeline
+        .handle(
+            rewrite_query("denied.example.", RecordType::A),
+            ClientContext::new("198.51.100.9".parse().unwrap()),
+        )
+        .await
+        .expect("refused mode still answers");
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        pipeline
+            .runtime()
+            .snapshot()
+            .clients
+            .unidentified_clients()
+            .is_empty(),
+        "a denied client must not enter discovery"
+    );
+    let received = tokio::time::timeout(std::time::Duration::from_millis(100), log_rx.recv()).await;
+    assert!(
+        received.is_err(),
+        "a denied query must not create a query-log entry: {received:?}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_drop_suppresses_response_and_counts_drop() {
+    use sito_clients::AclDefaultPolicy;
+
+    let mut clients = acl_clients(AclDefaultPolicy::Deny, &[], &[]);
+    clients.acl.deny_response = sito_clients::AclDenyResponse::Drop;
+    let (pipeline, calls, temp_dir) = policy_pipeline(&[], clients).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+
+    let response = pipeline
+        .handle(
+            rewrite_query("drop.example.", RecordType::A),
+            ClientContext::new("203.0.113.9".parse().unwrap()),
+        )
+        .await;
+    assert!(response.is_none(), "drop sends no DNS frame/datagram");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let rendered = metrics.render_prometheus();
+    assert!(rendered.contains(r#"sito_dns_acl_dropped_total{family="ipv4"} 1"#));
+    assert!(
+        !rendered.contains(r#"sito_queries_total{proto="udp",qtype="1",verdict="refused"}"#),
+        "drop mode does not emit a refused query series: {rendered}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_precedes_wire_error_paths() {
+    use hickory_proto::op::Query;
+    use sito_clients::AclDefaultPolicy;
+
+    let (pipeline, calls, temp_dir) =
+        policy_pipeline(&[], acl_clients(AclDefaultPolicy::Deny, &[], &[])).await;
+    let client = ClientContext::new("198.51.100.10".parse().unwrap());
+
+    let mut multi = rewrite_query("multi.example.", RecordType::A);
+    multi.queries.push(Query::query(
+        Name::from_str("second.example.").unwrap(),
+        RecordType::AAAA,
+    ));
+    let response = pipeline.handle(multi, client.clone()).await.unwrap();
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::Refused,
+        "a denied multi-question probe is REFUSED, not FORMERR"
+    );
+
+    let mut badvers = rewrite_query("badvers.example.", RecordType::A);
+    let mut edns = Edns::new();
+    edns.set_version(1);
+    badvers.set_edns(edns);
+    let response = pipeline.handle(badvers, client).await.unwrap();
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::Refused,
+        "a denied BADVERS-shaped probe is REFUSED, not BADVERS"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_doh_path_sni_and_secret_are_not_credentials() {
+    use sito_clients::AclDefaultPolicy;
+    use std::collections::HashMap;
+
+    let mut clients = acl_clients(AclDefaultPolicy::Deny, &[], &[]);
+    clients.acl.allow_entry_ids = true;
+    clients.entries = vec![policy_entry("tablet", "aa:bb:cc:dd:ee:ff", "default")];
+    clients.client_id_secrets = HashMap::from([("tablet".to_string(), "s3cret-label".to_string())]);
+    let (pipeline, calls, temp_dir) = policy_pipeline(&[], clients).await;
+
+    let mut client = ClientContext::with_id("198.51.100.11".parse().unwrap(), "s3cret-label");
+    client.sni = Some("s3cret-label.dns.example".to_string());
+    client.id_authenticated = true;
+    client.proto = "doh".to_string();
+    let response = pipeline
+        .handle(rewrite_query("doh.example.", RecordType::A), client)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::Refused,
+        "a secret/path/SNI label must not bypass the source ACL"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_mapped_ipv6_uses_ipv4_rules_end_to_end() {
+    use sito_clients::AclDefaultPolicy;
+
+    let (pipeline, calls, temp_dir) = policy_pipeline(
+        &[],
+        acl_clients(AclDefaultPolicy::Deny, &["127.0.0.0/8"], &[]),
+    )
+    .await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+
+    let response = pipeline
+        .handle(
+            rewrite_query("mapped.example.", RecordType::A),
+            ClientContext::new("::ffff:127.0.0.1".parse().unwrap()),
+        )
+        .await
+        .expect("mapped IPv4 matches the IPv4 allow rule");
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let rendered = metrics.render_prometheus();
+    assert!(rendered.contains(
+        r#"sito_dns_acl_decisions_total{action="allow",reason="explicit_allow",family="ipv4"} 1"#
+    ));
+    assert!(
+        rendered.contains(
+            r#"sito_dns_acl_matched_prefix_total{action="allow",prefix="127.0.0.0/8",family="ipv4"} 1"#
+        ),
+        "the allow matched-prefix series must be emitted: {rendered}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_denied_traffic_ignores_ignore_stats() {
+    use sito_clients::AclDefaultPolicy;
+
+    let mut clients = acl_clients(AclDefaultPolicy::Deny, &[], &[]);
+    let mut entry = policy_entry("ignored", "198.51.100.12", "default");
+    entry.ignore_stats = true;
+    entry.ignore_query_log = true;
+    clients.entries = vec![entry];
+    let (pipeline, calls, temp_dir) = policy_pipeline(&[], clients).await;
+    let (pipeline, metrics) = with_test_metrics(pipeline).await;
+
+    let response = pipeline
+        .handle(
+            rewrite_query("ignore-stats.example.", RecordType::A),
+            ClientContext::new("198.51.100.12".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let rendered = metrics.render_prometheus();
+    assert!(
+        rendered.contains(
+            r#"sito_dns_acl_decisions_total{action="deny",reason="default_policy",family="ipv4"} 1"#
+        ),
+        "ACL telemetry is not suppressible by identity flags: {rendered}"
+    );
+    assert!(
+        rendered.contains(r#"sito_queries_total{proto="udp",qtype="1",verdict="refused"} 1"#),
+        "the refused query series is emitted before identity is known: {rendered}"
+    );
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+/// Runs one real DoH request through `DnsPipeline` with the given ACL and
+/// `web.trusted_proxies`, returning the DNS rcode and upstream call count.
+async fn acl_doh_request(
+    clients: sito_clients::ClientsConfig,
+    trusted_proxies: Vec<std::net::IpAddr>,
+    x_forwarded_for: &str,
+    qname: &str,
+) -> (ResponseCode, usize, std::path::PathBuf) {
+    let mut config = Config::default();
+    config.dns.dnssec.validate = false;
+    config.filtering.enabled = true;
+    config.filtering.fail_closed = false;
+    config.filtering.lists.clear();
+    let mut web = config.get_web_config();
+    web.trusted_proxies = trusted_proxies;
+    config.set_web_config(web);
+
+    let (pipeline, calls, temp_dir) = policy_pipeline_with_config(config, clients).await;
+    let pipeline = std::sync::Arc::new(pipeline);
+    let handler = {
+        let pipeline = std::sync::Arc::clone(&pipeline);
+        move |query: Message, client: ClientContext| {
+            let pipeline = std::sync::Arc::clone(&pipeline);
+            async move { pipeline.handle(query, client).await }
+        }
+    };
+    let port = sito_test_support::reserve_port_number().unwrap();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = sito_transport::start_doh_listener(
+        sito_transport::DohConfig::new(addr, None),
+        std::sync::Arc::new(handler),
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut query = rewrite_query(qname, RecordType::A);
+    query.metadata.id = 9100;
+    let wire = sito_proto::encode_message(&query).unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/dns-query"))
+        .header("Content-Type", "application/dns-message")
+        .header("X-Forwarded-For", x_forwarded_for)
+        .body(wire)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body = response.bytes().await.unwrap();
+    let dns_response = sito_proto::decode_message(&body).unwrap();
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    (
+        dns_response.metadata.response_code,
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        temp_dir,
+    )
+}
+
+#[tokio::test]
+async fn test_acl_doh_trusted_proxy_xff_cannot_override_raw_peer() {
+    use sito_clients::AclDefaultPolicy;
+
+    // Denied raw peer (127.0.0.1), trusted as a proxy, sends an XFF address
+    // that the ACL would allow. The raw peer must still be denied.
+    let denied_clients = acl_clients(AclDefaultPolicy::Deny, &["192.0.2.0/24"], &[]);
+    let (code, calls, temp_dir) = acl_doh_request(
+        denied_clients,
+        vec!["127.0.0.1".parse().unwrap(), "192.0.2.10".parse().unwrap()],
+        "192.0.2.10",
+        "xff-denied-peer.example.",
+    )
+    .await;
+    assert_eq!(
+        code,
+        ResponseCode::Refused,
+        "X-Forwarded-For must not admit a denied raw DoH peer"
+    );
+    assert_eq!(calls, 0);
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+
+    // Allowed raw peer (127.0.0.1), trusted as a proxy, sends XFF with a denied
+    // address. The raw peer must remain admitted.
+    let allowed_clients = acl_clients(AclDefaultPolicy::Deny, &["127.0.0.1/32"], &[]);
+    let (code, calls, temp_dir) = acl_doh_request(
+        allowed_clients,
+        vec!["127.0.0.1".parse().unwrap(), "203.0.113.9".parse().unwrap()],
+        "203.0.113.9",
+        "xff-allowed-peer.example.",
+    )
+    .await;
+    assert_eq!(
+        code,
+        ResponseCode::NoError,
+        "a denied X-Forwarded-For value must not revoke an allowed raw peer"
+    );
+    assert_eq!(calls, 1);
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_identity_hints_never_admit() {
+    use sito_clients::AclDefaultPolicy;
+
+    let mut clients = acl_clients(AclDefaultPolicy::Deny, &[], &[]);
+    clients.trust_arp = true;
+    clients.trust_routeros_lease_names = true;
+    clients.acl.allow_entry_ids = true;
+    clients.entries = vec![
+        policy_entry("mac-only", "aa:bb:cc:dd:ee:ff", "default"),
+        policy_entry("name-only", "tablet-hostname", "default"),
+    ];
+    let (pipeline, calls, temp_dir) = policy_pipeline(&[], clients).await;
+    let source: std::net::IpAddr = "198.51.100.20".parse().unwrap();
+    pipeline
+        .runtime()
+        .snapshot()
+        .clients
+        .update_routeros_leases(vec![sito_clients::RouterOsLease {
+            mac: "aa:bb:cc:dd:ee:ff".to_string(),
+            ip: Some(source),
+            hostname: Some("tablet-hostname".to_string()),
+            comment: Some("tablet-hostname".to_string()),
+            verified: true,
+        }]);
+
+    let mut client = ClientContext::new(source);
+    client.mac = Some("aa:bb:cc:dd:ee:ff".to_string());
+    let response = pipeline
+        .handle(rewrite_query("identity.example.", RecordType::A), client)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::Refused,
+        "trust_arp/MAC/RouterOS identity must never admit a source"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_trusted_proxy_config_is_not_a_dns_input() {
+    use sito_clients::AclDefaultPolicy;
+
+    let mut config = Config::default();
+    config.dns.dnssec.validate = false;
+    config.filtering.enabled = true;
+    config.filtering.fail_closed = false;
+    config.filtering.lists.clear();
+    let mut web = config.get_web_config();
+    // Both the allowed and denied peers are configured trusted proxies; that
+    // admin-listener setting still must not change DNS admission.
+    web.trusted_proxies = vec!["127.0.0.1".parse().unwrap(), "203.0.113.9".parse().unwrap()];
+    config.set_web_config(web);
+
+    let clients = acl_clients(AclDefaultPolicy::Deny, &["127.0.0.1/32"], &[]);
+    let (pipeline, calls, temp_dir) = policy_pipeline_with_config(config, clients).await;
+
+    let allowed = pipeline
+        .handle(
+            rewrite_query("allowed-peer.example.", RecordType::A),
+            ClientContext::new("127.0.0.1".parse().unwrap()),
+        )
+        .await
+        .expect("allowed peer is admitted");
+    assert_eq!(allowed.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let mut denied_client =
+        ClientContext::with_id("203.0.113.9".parse().unwrap(), "spoofed-forwarded-identity");
+    denied_client.sni = Some("spoofed.dns.example".to_string());
+    denied_client.proto = "doh".to_string();
+    let denied = pipeline
+        .handle(
+            rewrite_query("denied-peer.example.", RecordType::A),
+            denied_client,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        denied.metadata.response_code,
+        ResponseCode::Refused,
+        "a configured web.trusted_proxies address is still an ordinary DNS peer"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the denied peer must not reach upstream"
+    );
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test]
+async fn test_acl_hot_reload_swaps_policy_atomically() {
+    use sito_clients::AclDefaultPolicy;
+
+    let allow_clients = acl_clients(AclDefaultPolicy::Allow, &[], &[]);
+    let deny_clients = acl_clients(AclDefaultPolicy::Deny, &[], &[]);
+    let (pipeline, _calls, temp_dir) = policy_pipeline(&[], allow_clients.clone()).await;
+
+    let source: std::net::IpAddr = "203.0.113.30".parse().unwrap();
+    let allowed = pipeline
+        .handle(
+            rewrite_query("reload.example.", RecordType::A),
+            ClientContext::new(source),
+        )
+        .await
+        .expect("allow snapshot answers");
+    assert_eq!(allowed.metadata.response_code, ResponseCode::NoError);
+
+    pipeline
+        .runtime()
+        .set_clients(sito_clients::ClientRegistry::new(deny_clients));
+    let denied = pipeline
+        .handle(
+            rewrite_query("reload.example.", RecordType::A),
+            ClientContext::new(source),
+        )
+        .await
+        .expect("deny snapshot answers with REFUSED");
+    assert_eq!(denied.metadata.response_code, ResponseCode::Refused);
+
+    pipeline
+        .runtime()
+        .set_clients(sito_clients::ClientRegistry::new(allow_clients));
+    let allowed_again = pipeline
+        .handle(
+            rewrite_query("reload.example.", RecordType::A),
+            ClientContext::new(source),
+        )
+        .await
+        .expect("restored allow snapshot answers");
+    assert_eq!(allowed_again.metadata.response_code, ResponseCode::NoError);
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_acl_logs_contain_only_network_metadata() {
+    use sito_clients::AclDefaultPolicy;
+    use std::fmt::Write as _;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    struct CaptureLayer {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct FieldCapture(String);
+    impl Visit for FieldCapture {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            let mut visitor = FieldCapture(String::new());
+            event.record(&mut visitor);
+            self.events.lock().expect("capture lock").push(visitor.0);
+        }
+    }
+
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let capture = CaptureLayer {
+        events: Arc::clone(&buffer),
+    };
+    let subscriber = tracing_subscriber::registry().with(capture);
+
+    let clients = acl_clients(AclDefaultPolicy::Deny, &[], &[]);
+    let (pipeline, _calls, temp_dir) = policy_pipeline(&[], clients).await;
+    let mut client =
+        ClientContext::with_id("198.51.100.31".parse().unwrap(), "s3cret-client-label");
+    client.sni = Some("s3cret-client-label.dns.example".to_string());
+    client.id_authenticated = true;
+    client.proto = "doh".to_string();
+    let query = rewrite_query("pii-secret-name.example.", RecordType::A);
+
+    // Scoped dispatch: `with_default` is thread-local, and `block_in_place`
+    // keeps the query on this thread for the whole await. No process-global
+    // subscriber is installed.
+    let response = tracing::subscriber::with_default(subscriber, || {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(pipeline.handle(query, client))
+        })
+    })
+    .unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+
+    let logs = buffer.lock().unwrap().join("\n");
+    assert!(logs.contains("DNS client ACL denied"), "{logs}");
+    assert!(logs.contains("198.51.100.31"), "{logs}");
+    assert!(logs.contains("doh"), "{logs}");
+    assert!(logs.contains("action=\"deny\""), "{logs}");
+    for forbidden in [
+        "pii-secret-name.example",
+        "s3cret-client-label",
+        "s3cret-client-label.dns.example",
+        "dns-query",
+        "X-Forwarded-For",
+    ] {
+        assert!(
+            !logs.contains(forbidden),
+            "ACL logs must not contain {forbidden}: {logs}"
+        );
+    }
+
+    let _ = tokio::fs::remove_dir_all(temp_dir).await;
 }

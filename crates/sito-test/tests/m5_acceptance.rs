@@ -1,25 +1,20 @@
 //! Acceptance integration tests for Phase M5:
 //! REST API, Auth, Data Layer, OpenAPI, Metrics, and Hot-reload.
 
-use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::StreamExt;
 use sito::cli::{run_backup, run_restore};
-use sito_api::auth::{AuthManager, Role};
+use sito_api::auth::Role;
 use sito_api::handlers::config::extract_backup_archive;
 use sito_api::openapi::ApiDoc;
 use sito_api::state::ServerContext;
-use sito_cache::DnsCache;
 use sito_core::config::Config;
-use sito_filter::HostsFilterEngine;
 use sito_stats::anonymize::anonymize_ip;
-use sito_stats::{MetricsRegistry, QueryLogEntry, QueryLogWriter, StatsDb};
-use sito_upstream::UpstreamManager;
-use std::collections::HashMap;
+use sito_stats::{QueryLogEntry, QueryLogWriter};
+use sito_test::{TestAuthMode, TestContextBuilder};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -31,86 +26,17 @@ use utoipa::OpenApi;
 const TEST_ADMIN_PASSWORD: &str = "TestAdminPassword123!";
 
 async fn create_test_context(temp_dir: &Path) -> (ServerContext, PathBuf, QueryLogWriter) {
-    let db_path = temp_dir.join("test_stats.db");
-    let stats_db = StatsDb::open(&db_path).await.unwrap();
-    let querylog_writer = QueryLogWriter::spawn(stats_db.clone(), 1000);
-    let querylog_sender = querylog_writer.sender();
-    let metrics = MetricsRegistry::new("0.1.0", "test-commit");
-
-    let config_path = temp_dir.join("config.toml");
     let mut config = Config::default();
-    config.server.data_dir = temp_dir.to_path_buf();
     // This test exercises the REST/RBAC surface, not filtering. Filtering
     // enabled with zero sources now fails closed.
     config.filtering.enabled = false;
-    let config_toml = toml::to_string_pretty(&config).unwrap();
-    tokio::fs::write(&config_path, &config_toml).await.unwrap();
-
-    let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-    let cache = Arc::new(DnsCache::new(config.dns.cache.clone()));
-    let filter =
-        Arc::new(HostsFilterEngine::init(config.filtering.clone(), temp_dir.to_path_buf()).await);
-    let bootstrap = sito_upstream::BootstrapResolver::new(
-        vec!["127.0.0.1".parse().unwrap()],
-        Duration::from_secs(1),
-    );
-    let upstream = Arc::new(
-        UpstreamManager::from_config(&config.upstream, &bootstrap)
-            .await
-            .unwrap(),
-    );
-    let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-        Default::default(),
-    ))));
-    let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-        Default::default(),
-    ))));
-
-    let auth_mgr = Arc::new(AuthManager::new());
-    auth_mgr
-        .update_user_password("admin", TEST_ADMIN_PASSWORD)
+    let built = TestContextBuilder::new(temp_dir.to_path_buf())
+        .config(config)
+        .auth_mode(TestAuthMode::Password(TEST_ADMIN_PASSWORD.to_string()))
+        .stats_writer_capacity(1000)
+        .build()
         .await;
-
-    let runtime = Arc::new(sito_runtime::RuntimeState::new(
-        config_arc.clone(),
-        clients.clone(),
-        rewrites.clone(),
-    ));
-    let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-        Arc::new(
-            sito_clients::ParentalRegistry::try_bundled()
-                .expect("bundled parental lists must load"),
-        ),
-        Arc::new(sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load")),
-    ));
-    let ctx = ServerContext {
-        config: config_arc,
-        runtime,
-        runtime_lists,
-        config_path: config_path.clone(),
-        auth_mgr,
-        stats_db,
-        querylog_sender,
-        metrics,
-        filter,
-        cache,
-        upstream,
-        clients,
-        rewrites,
-        start_time: Instant::now(),
-        restore_tokens: Arc::new(Mutex::new(HashMap::new())),
-        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-        master_coordinator: None,
-        slave_tracker: None,
-        resync_sender: None,
-        setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        readiness: Arc::new(sito_api::readiness::ReadinessState::default()),
-        cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-        acme_challenges: None,
-        dns_starter: None,
-    };
-
-    (ctx, config_path, querylog_writer)
+    (built.ctx, built.config_path, built.querylog_writer)
 }
 
 /// 1. Acceptance test: OpenAPI contract coverage & validation
@@ -124,25 +50,25 @@ async fn test_acceptance_m5_openapi_contract() {
     );
 
     let expected_paths = [
-        "/api/v1/status",
-        "/api/v1/stats",
-        "/api/v1/stats/clients",
-        "/api/v1/stats/upstreams",
-        "/api/v1/querylog",
-        "/api/v1/filtering/lists",
-        "/api/v1/filtering/rules",
-        "/api/v1/filtering/check",
-        "/api/v1/clients",
-        "/api/v1/rewrites",
-        "/api/v1/upstream",
-        "/api/v1/upstream/test",
-        "/api/v1/cache/flush",
-        "/api/v1/auth/login",
-        "/api/v1/config",
-        "/api/v1/config/reload",
-        "/api/v1/config/backup",
-        "/api/v1/config/restore",
-        "/api/v1/config/restore/confirm",
+        "/api/v2/status",
+        "/api/v2/stats",
+        "/api/v2/stats/clients",
+        "/api/v2/stats/upstreams",
+        "/api/v2/querylog",
+        "/api/v2/filtering/lists",
+        "/api/v2/filtering/rules",
+        "/api/v2/filtering/check",
+        "/api/v2/clients",
+        "/api/v2/rewrites",
+        "/api/v2/upstream",
+        "/api/v2/upstream/test",
+        "/api/v2/cache/flush",
+        "/api/v2/auth/login",
+        "/api/v2/config",
+        "/api/v2/config/reload",
+        "/api/v2/config/backup",
+        "/api/v2/config/restore",
+        "/api/v2/config/restore/confirm",
     ];
 
     for path in expected_paths {
@@ -154,7 +80,7 @@ async fn test_acceptance_m5_openapi_contract() {
 
     // HA paths are only documented when this build can serve them; a no-HA
     // build keeps the routes mounted as 501 stubs without advertising them.
-    for path in ["/api/v1/ha/status", "/api/v1/ha/resync"] {
+    for path in ["/api/v2/ha/status", "/api/v2/ha/resync"] {
         if cfg!(feature = "ha") {
             assert!(
                 openapi.paths.paths.contains_key(path),
@@ -236,24 +162,24 @@ async fn test_acceptance_m5_rbac_matrix() {
     let app = sito_api::create_router(ctx);
 
     // 1. Unauthenticated requests to protected endpoints -> 401 with RFC 7807 problem+json
-    let (status, body) = call_route(app.clone(), "GET", "/api/v1/status", None, "").await;
+    let (status, body) = call_route(app.clone(), "GET", "/api/v2/status", None, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(body.contains("Authentication required"));
 
     // 2. Viewer role
-    // Viewer: allowed GET /api/v1/status
-    let (status, _) = call_route(app.clone(), "GET", "/api/v1/status", Some(&view_tok), "").await;
+    // Viewer: allowed GET /api/v2/status
+    let (status, _) = call_route(app.clone(), "GET", "/api/v2/status", Some(&view_tok), "").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Viewer: allowed GET /api/v1/stats
-    let (status, _) = call_route(app.clone(), "GET", "/api/v1/stats", Some(&view_tok), "").await;
+    // Viewer: allowed GET /api/v2/stats
+    let (status, _) = call_route(app.clone(), "GET", "/api/v2/stats", Some(&view_tok), "").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Viewer: allowed GET /api/v1/querylog
+    // Viewer: allowed GET /api/v2/querylog
     let (status, _) = call_route(
         app.clone(),
         "GET",
-        "/api/v1/querylog?limit=10",
+        "/api/v2/querylog?limit=10",
         Some(&view_tok),
         "",
     )
@@ -264,7 +190,7 @@ async fn test_acceptance_m5_rbac_matrix() {
     let (status, body) = call_route(
         app.clone(),
         "POST",
-        "/api/v1/cache/flush",
+        "/api/v2/cache/flush",
         Some(&view_tok),
         "",
     )
@@ -276,7 +202,7 @@ async fn test_acceptance_m5_rbac_matrix() {
     let (status, _) = call_route(
         app.clone(),
         "POST",
-        "/api/v1/config/reload",
+        "/api/v2/config/reload",
         Some(&view_tok),
         "",
     )
@@ -284,15 +210,15 @@ async fn test_acceptance_m5_rbac_matrix() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // 3. Operator role
-    // Operator: allowed GET /api/v1/status
-    let (status, _) = call_route(app.clone(), "GET", "/api/v1/status", Some(&oper_tok), "").await;
+    // Operator: allowed GET /api/v2/status
+    let (status, _) = call_route(app.clone(), "GET", "/api/v2/status", Some(&oper_tok), "").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Operator: allowed POST /api/v1/cache/flush
+    // Operator: allowed POST /api/v2/cache/flush
     let (status, _) = call_route(
         app.clone(),
         "POST",
-        "/api/v1/cache/flush",
+        "/api/v2/cache/flush",
         Some(&oper_tok),
         "",
     )
@@ -303,7 +229,7 @@ async fn test_acceptance_m5_rbac_matrix() {
     let (status, _) = call_route(
         app.clone(),
         "POST",
-        "/api/v1/config/reload",
+        "/api/v2/config/reload",
         Some(&oper_tok),
         "",
     )
@@ -313,7 +239,7 @@ async fn test_acceptance_m5_rbac_matrix() {
     let (status, _) = call_route(
         app.clone(),
         "GET",
-        "/api/v1/config/backup",
+        "/api/v2/config/backup",
         Some(&oper_tok),
         "",
     )
@@ -321,37 +247,37 @@ async fn test_acceptance_m5_rbac_matrix() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // 4. Admin role
-    // Admin: allowed GET /api/v1/status
-    let (status, _) = call_route(app.clone(), "GET", "/api/v1/status", Some(&admin_tok), "").await;
+    // Admin: allowed GET /api/v2/status
+    let (status, _) = call_route(app.clone(), "GET", "/api/v2/status", Some(&admin_tok), "").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Admin: allowed POST /api/v1/cache/flush
+    // Admin: allowed POST /api/v2/cache/flush
     let (status, _) = call_route(
         app.clone(),
         "POST",
-        "/api/v1/cache/flush",
+        "/api/v2/cache/flush",
         Some(&admin_tok),
         "",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Admin: allowed POST /api/v1/config/reload
+    // Admin: allowed POST /api/v2/config/reload
     let (status, _) = call_route(
         app.clone(),
         "POST",
-        "/api/v1/config/reload",
+        "/api/v2/config/reload",
         Some(&admin_tok),
         "",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Admin: allowed GET /api/v1/config/backup
+    // Admin: allowed GET /api/v2/config/backup
     let (status, _) = call_route(
         app.clone(),
         "GET",
-        "/api/v1/config/backup",
+        "/api/v2/config/backup",
         Some(&admin_tok),
         "",
     )
@@ -362,7 +288,7 @@ async fn test_acceptance_m5_rbac_matrix() {
     let (status, body) = call_route(
         app.clone(),
         "GET",
-        "/api/v1/ha/status",
+        "/api/v2/ha/status",
         Some(&admin_tok),
         "",
     )
@@ -470,9 +396,9 @@ async fn test_acceptance_m5_querylog_filters_and_pagination() {
 
     // Filter by domain
     let (status, json) =
-        get_json(app.clone(), "/api/v1/querylog?domain=track.me", &admin_tok).await;
+        get_json(app.clone(), "/api/v2/querylog?domain=track.me", &admin_tok).await;
     assert_eq!(status, StatusCode::OK);
-    let entries = json["entries"].as_array().unwrap();
+    let entries = json["items"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["qname"], "ads.track.me.");
     assert_eq!(entries[0]["verdict"], "blocked");
@@ -480,46 +406,46 @@ async fn test_acceptance_m5_querylog_filters_and_pagination() {
     // Filter by client
     let (status, json) = get_json(
         app.clone(),
-        "/api/v1/querylog?client=192.168.1.10",
+        "/api/v2/querylog?client=192.168.1.10",
         &admin_tok,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let entries = json["entries"].as_array().unwrap();
+    let entries = json["items"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
 
     // Filter by status (verdict)
-    let (status, json) = get_json(app.clone(), "/api/v1/querylog?status=blocked", &admin_tok).await;
+    let (status, json) = get_json(app.clone(), "/api/v2/querylog?status=blocked", &admin_tok).await;
     assert_eq!(status, StatusCode::OK);
-    let entries = json["entries"].as_array().unwrap();
+    let entries = json["items"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
 
     // Cursor pagination: page size 1
-    let (status, json_page1) = get_json(app.clone(), "/api/v1/querylog?limit=1", &admin_tok).await;
+    let (status, json_page1) = get_json(app.clone(), "/api/v2/querylog?limit=1", &admin_tok).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_page1["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(json_page1["items"].as_array().unwrap().len(), 1);
     assert!(json_page1["next_cursor"].is_string());
     let cursor = json_page1["next_cursor"].as_str().unwrap();
 
     // Fetch page 2 using cursor
     let (status, json_page2) = get_json(
         app.clone(),
-        &format!("/api/v1/querylog?limit=1&cursor={cursor}"),
+        &format!("/api/v2/querylog?limit=1&cursor={cursor}"),
         &admin_tok,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let page2_entries = json_page2["entries"].as_array().unwrap();
+    let page2_entries = json_page2["items"].as_array().unwrap();
     assert_eq!(page2_entries.len(), 1);
     assert_ne!(
-        json_page1["entries"][0]["id"], page2_entries[0]["id"],
+        json_page1["items"][0]["id"], page2_entries[0]["id"],
         "Pagination cursor must return sequential non-overlapping items"
     );
 
-    // Clear logs via DELETE /api/v1/querylog
+    // Clear logs via DELETE /api/v2/querylog
     let req = Request::builder()
         .method("DELETE")
-        .uri("/api/v1/querylog")
+        .uri("/api/v2/querylog")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .body(Body::empty())
         .unwrap();
@@ -527,14 +453,14 @@ async fn test_acceptance_m5_querylog_filters_and_pagination() {
     assert_eq!(res.status(), StatusCode::OK);
 
     let (status, json_cleared) =
-        get_json(app.clone(), "/api/v1/querylog?limit=10", &admin_tok).await;
+        get_json(app.clone(), "/api/v2/querylog?limit=10", &admin_tok).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_cleared["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(json_cleared["items"].as_array().unwrap().len(), 0);
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 }
 
-/// 4. Acceptance test: WebSocket Live-tail (`/api/v1/querylog/stream`)
+/// 4. Acceptance test: WebSocket Live-tail (`/api/v2/querylog/stream`)
 #[tokio::test]
 async fn test_acceptance_m5_websocket_livetail() {
     let temp_dir = std::env::temp_dir().join(format!("sito_m5_ws_{}", rand::random::<u64>()));
@@ -559,7 +485,7 @@ async fn test_acceptance_m5_websocket_livetail() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let ws_url = format!("ws://{addr}/api/v1/querylog/stream");
+    let ws_url = format!("ws://{addr}/api/v2/querylog/stream");
     let mut ws_request = ws_url.into_client_request().expect("valid WebSocket URL");
     ws_request.headers_mut().insert(
         header::ORIGIN,
@@ -642,7 +568,7 @@ async fn test_acceptance_m5_querylog_stream_rejects_query_token() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let ws_url = format!("ws://{addr}/api/v1/querylog/stream?token={view_tok}");
+    let ws_url = format!("ws://{addr}/api/v2/querylog/stream?token={view_tok}");
     let mut ws_request = ws_url.into_client_request().expect("valid WebSocket URL");
     ws_request.headers_mut().insert(
         header::ORIGIN,
@@ -814,9 +740,9 @@ async fn test_acceptance_m5_api_backup_and_token_restore() {
         .token;
     let app = sito_api::create_router(ctx.clone());
 
-    // GET /api/v1/config/backup -> download tar.gz
+    // GET /api/v2/config/backup -> download tar.gz
     let req = Request::builder()
-        .uri("/api/v1/config/backup")
+        .uri("/api/v2/config/backup")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .body(Body::empty())
         .unwrap();
@@ -839,10 +765,10 @@ async fn test_acceptance_m5_api_backup_and_token_restore() {
         "backup archive must contain a TOML config"
     );
 
-    // POST /api/v1/config/restore -> prepare restore and get confirmation token
+    // POST /api/v2/config/restore -> prepare restore and get confirmation token
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/config/restore")
+        .uri("/api/v2/config/restore")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .header(header::CONTENT_TYPE, "application/gzip")
         .body(Body::from(archive_bytes))
@@ -860,13 +786,13 @@ async fn test_acceptance_m5_api_backup_and_token_restore() {
         "restore preparation must return a confirmation token"
     );
 
-    // POST /api/v1/config/restore/confirm with confirmation token
+    // POST /api/v2/config/restore/confirm with confirmation token
     let confirm_body = serde_json::json!({
         "confirmation_token": confirmation_token
     });
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/config/restore/confirm")
+        .uri("/api/v2/config/restore/confirm")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&confirm_body).unwrap()))
@@ -880,7 +806,7 @@ async fn test_acceptance_m5_api_backup_and_token_restore() {
     });
     let req = Request::builder()
         .method("POST")
-        .uri("/api/v1/config/restore/confirm")
+        .uri("/api/v2/config/restore/confirm")
         .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&bad_confirm_body).unwrap()))

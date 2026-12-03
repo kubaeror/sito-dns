@@ -99,6 +99,40 @@ pub fn create_reuseport_udp_socket(addr: &SocketAddr) -> std::io::Result<std::ne
     Ok(socket.into())
 }
 
+/// Test-only failpoint used to prove a partially prepared UDP generation never
+/// spawns detached tasks. Thread-local so concurrently running UDP tests do not
+/// trip each other's injected failure.
+#[cfg(test)]
+mod failpoint {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_WORKER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn set_fail_worker(worker: Option<usize>) {
+        FAIL_WORKER.with(|slot| slot.set(worker));
+    }
+
+    pub(super) fn maybe_fail(worker_id: usize) -> std::io::Result<()> {
+        if FAIL_WORKER.with(Cell::get) == Some(worker_id) {
+            return Err(std::io::Error::other(format!(
+                "injected UDP worker {worker_id} bind failure"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One fully bound UDP worker, created before any task is spawned.
+#[derive(Debug)]
+struct PreparedUdpWorker {
+    worker_id: usize,
+    local_addr: SocketAddr,
+    async_fd: Arc<AsyncFd<std::net::UdpSocket>>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
 /// Start UDP worker listeners across `worker_count` tasks.
 pub fn start_udp_listener<H: QueryHandler>(
     config: &UdpConfig,
@@ -111,18 +145,39 @@ pub fn start_udp_listener<H: QueryHandler>(
             RateLimiter::burst_for_rate(config.rate_limit_per_ip),
         ))
     });
-    let mut tasks = Vec::new();
-    tasks.push(rate_limiter.spawn_pruner(shutdown_rx.clone()));
 
+    // Bind and register every worker before spawning anything. A later worker
+    // failure must not leave an earlier worker's socket owned by a detached
+    // task: dropping the temporary collection closes every prepared socket.
+    let mut prepared = Vec::with_capacity(config.worker_count);
     for worker_id in 0..config.worker_count {
         let std_socket = create_reuseport_udp_socket(&config.bind_addr)?;
+        #[cfg(test)]
+        failpoint::maybe_fail(worker_id)?;
         let local_addr = std_socket.local_addr()?;
         // SAFETY: `std_socket` is moved into the `AsyncFd` and is never
         // closed, replaced or duplicated through another handle while it is
         // owned; `register` is the I/O-safety-preserving constructor
         // (`AsyncFd::new` is deprecated as unsound).
         let async_fd = Arc::new(unsafe { AsyncFd::register(std_socket) }?);
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(1024));
+        prepared.push(PreparedUdpWorker {
+            worker_id,
+            local_addr,
+            async_fd,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(1024)),
+        });
+    }
+
+    let mut tasks = Vec::with_capacity(prepared.len() + 1);
+    tasks.push(rate_limiter.spawn_pruner(shutdown_rx.clone()));
+
+    for worker in prepared {
+        let PreparedUdpWorker {
+            worker_id,
+            local_addr,
+            async_fd,
+            semaphore,
+        } = worker;
 
         let handler = Arc::clone(handler);
         let rate_limiter = Arc::clone(&rate_limiter);
@@ -271,6 +326,62 @@ pub fn start_udp_listener<H: QueryHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S1 residual: a UDP generation that fails on a later worker must leave
+    /// no detached task holding the configured port. The old loop spawned the
+    /// pruner and worker 0 before trying worker 1, so the socket stayed bound
+    /// and the listener revert could hit EADDRINUSE.
+    #[tokio::test]
+    async fn test_partial_udp_worker_start_spawns_no_tasks() {
+        use sito_proto::Message;
+
+        let mut lease = sito_test_support::reserve_udp_port().expect("reserve a UDP port");
+        let addr = lease.addr();
+        lease.release_socket();
+
+        let config = UdpConfig {
+            bind_addr: addr,
+            worker_count: 2,
+            edns_udp_size: 1232,
+            rate_limit_per_ip: 100,
+            rate_limiter: None,
+        };
+        let handler = Arc::new(|query: Message, _client: ClientContext| async move {
+            let mut resp = Message::response(query.metadata.id, query.metadata.op_code);
+            resp.queries = query.queries.clone();
+            Some(resp)
+        });
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        failpoint::set_fail_worker(Some(1));
+        let result = start_udp_listener(&config, &handler, &shutdown_rx);
+        failpoint::set_fail_worker(None);
+
+        let err = result.expect_err("worker 1 must fail after worker 0 succeeded");
+        assert!(
+            err.to_string().contains("injected UDP worker 1"),
+            "unexpected error: {err}"
+        );
+
+        // A plain bind without SO_REUSEPORT only succeeds when no worker from
+        // the failed generation still owns the address.
+        let probe = std::net::UdpSocket::bind(addr)
+            .expect("the configured UDP port must be free after the failed start");
+        drop(probe);
+
+        // A complete retry must bind both workers and shut them down cleanly.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handles = start_udp_listener(&config, &handler, &shutdown_rx)
+            .expect("a complete retry must bind every UDP worker");
+        assert_eq!(handles.len(), 3, "two workers plus the rate-limiter pruner");
+        shutdown_tx.send(true).expect("send shutdown");
+        for handle in handles {
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("UDP task must stop after shutdown")
+                .expect("UDP task panicked");
+        }
+    }
 
     #[test]
     fn test_transient_recv_errors_are_retried() {

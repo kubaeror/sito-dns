@@ -16,13 +16,11 @@ use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use hickory_proto::rr::RecordType;
-use sito_api::auth::AuthManager;
 use sito_api::config_apply::{
     ApplyFuture, ConfigApplyHooks, ConfigFileApplyOutcome, FilterApply, apply_config_document_event,
 };
 use sito_api::router::create_router;
 use sito_api::state::ServerContext;
-use sito_cache::DnsCache;
 use sito_core::ClientContext;
 use sito_core::config::Config;
 use sito_filter::HostsFilterEngine;
@@ -32,15 +30,13 @@ use sito_ha::{
     generate_ha_certs, sanitize_config_for_bundle, scan_for_secrets, spawn_master_server,
     spawn_slave_worker, verify_and_unpack_push,
 };
-use sito_stats::{MetricsRegistry, QueryLogWriter, StatsDb};
-use sito_test::wait_until;
-use sito_upstream::UpstreamManager;
-use std::collections::HashMap;
+use sito_stats::MetricsRegistry;
+use sito_test::{TestAuthMode, TestContextBuilder, wait_until};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -85,22 +81,43 @@ impl HarnessApplier {
 impl SlaveConfigApplier for HarnessApplier {
     fn apply_and_persist<'a>(
         &'a self,
-        cfg: &'a Config,
-        document: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        merge: sito_ha::PushMerge<'a>,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<sito_ha::AppliedPush, sito_ha::PushApplyError>> + Send + 'a>,
+    > {
         Box::pin(async move {
+            let live = self.runtime.snapshot().config.clone();
+            let previous_document = match self.config_path.as_deref() {
+                Some(path) => match tokio::fs::read_to_string(path).await {
+                    Ok(document) => sito_ha::PreviousPushDocument::Present(document),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        sito_ha::PreviousPushDocument::Missing
+                    }
+                    Err(e) => sito_ha::PreviousPushDocument::Unreadable(e.to_string()),
+                },
+                None => sito_ha::PreviousPushDocument::Missing,
+            };
+            let sito_ha::MergedPushConfig { config, document } =
+                merge(&live).await.map_err(sito_ha::PushApplyError::Merge)?;
+            let cfg = &config;
             let previous = self.runtime.snapshot();
             let previous_config = previous.config.clone();
             self.filter
                 .reload_with_config(&cfg.filtering)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| sito_ha::PushApplyError::Apply(e.to_string()))?;
             let clients: sito_clients::ClientsConfig = match cfg.clients.as_ref() {
-                Some(value) => value.clone().try_into().map_err(|e| format!("{e}"))?,
+                Some(value) => value
+                    .clone()
+                    .try_into()
+                    .map_err(|e| sito_ha::PushApplyError::Apply(format!("{e}")))?,
                 None => sito_clients::ClientsConfig::default(),
             };
             let rewrites: sito_rewrites::RewritesConfig = match cfg.rewrites.as_ref() {
-                Some(value) => value.clone().try_into().map_err(|e| format!("{e}"))?,
+                Some(value) => value
+                    .clone()
+                    .try_into()
+                    .map_err(|e| sito_ha::PushApplyError::Apply(format!("{e}")))?,
                 None => sito_rewrites::RewritesConfig::default(),
             };
             self.runtime.replace(sito_runtime::RuntimeSnapshot {
@@ -113,14 +130,60 @@ impl SlaveConfigApplier for HarnessApplier {
                 ..(*previous).clone()
             });
             if let Some(path) = self.config_path.as_deref()
-                && let Err(e) = tokio::fs::write(path, document).await
+                && let Err(e) = tokio::fs::write(path, &document).await
             {
                 self.runtime.replace((*previous).clone());
                 let _ = self
                     .filter
                     .reload_with_config(&previous_config.filtering)
                     .await;
-                return Err(e.to_string());
+                return Err(sito_ha::PushApplyError::Apply(e.to_string()));
+            }
+            Ok(sito_ha::AppliedPush {
+                config,
+                document,
+                previous: sito_ha::PreviousPushState {
+                    config: (*previous_config).clone(),
+                    document: previous_document,
+                },
+            })
+        })
+    }
+
+    fn restore_previous<'a>(
+        &'a self,
+        applied: sito_ha::AppliedPush,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let previous = applied.previous;
+            self.filter
+                .reload_with_config(&previous.config.filtering)
+                .await
+                .map_err(|e| e.to_string())?;
+            let live = self.runtime.snapshot();
+            self.runtime.replace(sito_runtime::RuntimeSnapshot {
+                config: Arc::new(previous.config.clone()),
+                ..(*live).clone()
+            });
+            match (previous.document, self.config_path.as_deref()) {
+                (sito_ha::PreviousPushDocument::Present(document), Some(path)) => {
+                    tokio::fs::write(path, document)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                (sito_ha::PreviousPushDocument::Missing, Some(path)) => {
+                    if let Err(e) = tokio::fs::remove_file(path).await
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(e.to_string());
+                    }
+                }
+                (sito_ha::PreviousPushDocument::Unreadable(reason), _) => {
+                    return Err(format!(
+                        "the previous configuration document could not be read: {reason}"
+                    ));
+                }
+                (_, None) => {}
             }
             Ok(())
         })
@@ -134,107 +197,34 @@ async fn create_test_context(
     slave_track: Option<SlaveStatusTracker>,
     resync_tx: Option<tokio::sync::mpsc::Sender<()>>,
 ) -> (ServerContext, String, PathBuf) {
-    let temp_dir = std::env::temp_dir().join(format!("sito_m8_{}", rand::random::<u64>()));
-    tokio::fs::create_dir_all(&temp_dir).await.unwrap();
-    let db_path = temp_dir.join("test_stats.db");
-    let stats_db = StatsDb::open(&db_path).await.unwrap();
-    let querylog_writer = QueryLogWriter::spawn(stats_db.clone(), 100);
-    let querylog_sender = querylog_writer.sender();
-    let metrics = MetricsRegistry::new("0.1.0", "test-m8");
-
-    let config_path = temp_dir.join("config.toml");
     let mut config = Config::default();
     config.server.role = role.to_string();
     config.server.instance_name = format!("{role}-test");
-    config.server.data_dir = temp_dir.clone();
     // These acceptance tests exercise HA, not filtering. The built-in defaults
     // have filtering enabled with zero sources, which is fail-closed and would
     // (correctly) make readiness false; disable it so the HA signal is what the
     // assertions measure.
     config.filtering.enabled = false;
-    let config_toml = toml::to_string_pretty(&config).unwrap();
-    tokio::fs::write(&config_path, &config_toml).await.unwrap();
 
-    let config_arc = Arc::new(ArcSwap::new(Arc::new(config.clone())));
-    // These acceptance tests exercise HA, not the DNS startup transaction.
-    // Publish the ready state a successfully started server would publish.
-    let readiness = sito_api::ReadinessState::default();
-    readiness.set_listeners_ready();
-    readiness.set_tls_ready();
-    let cache = Arc::new(DnsCache::new(config.dns.cache.clone()));
-    let filter = Arc::new(
-        HostsFilterEngine::init_with_observer(
-            config.filtering.clone(),
-            temp_dir.clone(),
-            Some(metrics.compile_observer()),
-        )
-        .await,
-    );
-    let bootstrap = sito_upstream::BootstrapResolver::new(
-        vec!["127.0.0.1".parse().unwrap()],
-        Duration::from_secs(1),
-    );
-    let upstream = Arc::new(
-        UpstreamManager::from_config(&config.upstream, &bootstrap)
-            .await
-            .unwrap(),
-    );
-    let clients = Arc::new(ArcSwap::new(Arc::new(sito_clients::ClientRegistry::new(
-        Default::default(),
-    ))));
-    let rewrites = Arc::new(ArcSwap::new(Arc::new(sito_rewrites::RewriteTable::new(
-        Default::default(),
-    ))));
-    let auth_mgr = Arc::new(AuthManager::new());
-    auth_mgr
-        .update_user_password("admin", TEST_ADMIN_PASSWORD)
-        .await;
-    let (_meta, token_resp) = auth_mgr
-        .create_token("admin", sito_api::auth::Role::Admin, None)
-        .await
-        .expect("token");
-    let admin_token = token_resp.token;
-
-    let runtime = Arc::new(sito_runtime::RuntimeState::new(
-        config_arc.clone(),
-        clients.clone(),
-        rewrites.clone(),
-    ));
-    let runtime_lists = Arc::new(sito_clients::RuntimeLists::from_arcs(
-        Arc::new(
-            sito_clients::ParentalRegistry::try_bundled()
-                .expect("bundled parental lists must load"),
-        ),
-        Arc::new(sito_clients::ServiceRegistry::try_bundled().expect("bundled services must load")),
-    ));
-    let ctx = ServerContext {
-        config: config_arc,
-        runtime,
-        runtime_lists,
-        config_path,
-        auth_mgr,
-        stats_db,
-        querylog_sender,
-        metrics,
-        filter,
-        cache,
-        upstream,
-        clients,
-        rewrites,
-        start_time: Instant::now(),
-        restore_tokens: Arc::new(Mutex::new(HashMap::new())),
-        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
-        master_coordinator: master_coord,
-        slave_tracker: slave_track,
-        resync_sender: resync_tx,
-        setup_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        readiness: Arc::new(readiness),
-        cert_validity_cache: Arc::new(sito_transport::CertificateValidityCache::new()),
-        acme_challenges: None,
-        dns_starter: None,
-    };
-
-    (ctx, admin_token, temp_dir)
+    let mut builder = TestContextBuilder::unique("m8")
+        .config(config)
+        .auth_mode(TestAuthMode::Password(TEST_ADMIN_PASSWORD.to_string()))
+        .readiness_ready(true)
+        .filter_observer(true)
+        .metrics("0.1.0", "test-m8")
+        .admin_token();
+    if let Some(coordinator) = master_coord {
+        builder = builder.master_coordinator(coordinator);
+    }
+    if let Some(tracker) = slave_track {
+        builder = builder.slave_tracker(tracker);
+    }
+    if let Some(sender) = resync_tx {
+        builder = builder.resync_sender(sender);
+    }
+    let built = builder.build().await;
+    let admin_token = built.admin_token.expect("admin token");
+    (built.ctx, admin_token, built.temp_dir)
 }
 
 // ----------------------------------------------------------------------------
@@ -628,10 +618,10 @@ async fn test_m8_slave_read_only_enforcement() {
         create_test_context("slave", None, Some(slave_tracker), None).await;
     let app = create_router(ctx);
 
-    // Mutating request POST /api/v1/filtering/rules must be blocked with 409 Conflict
+    // Mutating request POST /api/v2/filtering/rules must be blocked with 409 Conflict
     let req = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/filtering/rules")
+        .uri("/api/v2/filtering/rules")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"["||blocked.com^"]"#))
         .unwrap();
@@ -653,19 +643,19 @@ async fn test_m8_slave_read_only_enforcement() {
     let body_str = String::from_utf8_lossy(&body_bytes);
     assert!(body_str.contains("Read-Only") || body_str.contains("disabled on HA replica slaves"));
 
-    // Mutating request DELETE /api/v1/rewrites/1 must also be blocked
+    // Mutating request DELETE /api/v2/rewrites/1 must also be blocked
     let req_del = Request::builder()
         .method(Method::DELETE)
-        .uri("/api/v1/rewrites/1")
+        .uri("/api/v2/rewrites/1")
         .body(Body::empty())
         .unwrap();
     let resp_del = app.clone().oneshot(req_del).await.unwrap();
     assert_eq!(resp_del.status(), StatusCode::CONFLICT);
 
-    // Non-mutating request GET /api/v1/status must succeed (200 OK)
+    // Non-mutating request GET /api/v2/status must succeed (200 OK)
     let req_get = Request::builder()
         .method(Method::GET)
-        .uri("/api/v1/status")
+        .uri("/api/v2/status")
         .header(header::AUTHORIZATION, format!("Bearer {_token}"))
         .body(Body::empty())
         .unwrap();
@@ -688,9 +678,9 @@ async fn test_m8_ha_rest_api_endpoints() {
         create_test_context("master", Some(coordinator.clone()), None, None).await;
     let master_app = create_router(master_ctx);
 
-    // 1. GET /api/v1/ha/status on master
+    // 1. GET /api/v2/ha/status on master
     let req = Request::builder()
-        .uri("/api/v1/ha/status")
+        .uri("/api/v2/ha/status")
         .header(header::AUTHORIZATION, format!("Bearer {master_token}"))
         .body(Body::empty())
         .unwrap();
@@ -704,19 +694,19 @@ async fn test_m8_ha_rest_api_endpoints() {
     assert_eq!(v["instance_name"], "master-test");
     assert_eq!(v["version"], 3);
 
-    // 2. GET /api/v1/ha/slaves on master
+    // 2. GET /api/v2/ha/slaves on master
     let req_slaves = Request::builder()
-        .uri("/api/v1/ha/slaves")
+        .uri("/api/v2/ha/slaves")
         .header(header::AUTHORIZATION, format!("Bearer {master_token}"))
         .body(Body::empty())
         .unwrap();
     let resp_slaves = master_app.clone().oneshot(req_slaves).await.unwrap();
     assert_eq!(resp_slaves.status(), StatusCode::OK);
 
-    // 3. POST /api/v1/ha/resync on master
+    // 3. POST /api/v2/ha/resync on master
     let req_resync = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/ha/resync")
+        .uri("/api/v2/ha/resync")
         .header(header::AUTHORIZATION, format!("Bearer {master_token}"))
         .body(Body::empty())
         .unwrap();
@@ -742,7 +732,7 @@ async fn test_m8_ha_rest_api_endpoints() {
     let slave_app = create_router(slave_ctx);
 
     let req_slave_status = Request::builder()
-        .uri("/api/v1/ha/status")
+        .uri("/api/v2/ha/status")
         .header(header::AUTHORIZATION, format!("Bearer {slave_token}"))
         .body(Body::empty())
         .unwrap();
@@ -756,10 +746,10 @@ async fn test_m8_ha_rest_api_endpoints() {
     assert_eq!(s_v["state"], "synced");
     assert_eq!(s_v["version"], 3);
 
-    // 5. POST /api/v1/ha/resync on slave (exempted from read-only)
+    // 5. POST /api/v2/ha/resync on slave (exempted from read-only)
     let req_slave_resync = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/ha/resync")
+        .uri("/api/v2/ha/resync")
         .header(header::AUTHORIZATION, format!("Bearer {slave_token}"))
         .body(Body::empty())
         .unwrap();
@@ -793,7 +783,7 @@ async fn test_m8_ha_readiness_is_visible_in_health_and_status() {
     assert_eq!(health, serde_json::json!({ "status": "ok" }));
 
     coordinator.mark_replication_failed("master mTLS initialization failed: Permission denied");
-    let status = get_json(&master_app, "/api/v1/ha/status", Some(&master_token)).await;
+    let status = get_json(&master_app, "/api/v2/ha/status", Some(&master_token)).await;
     assert_eq!(
         status["ready"], false,
         "failed listener must not look active"
@@ -810,7 +800,7 @@ async fn test_m8_ha_readiness_is_visible_in_health_and_status() {
     assert_eq!(health, serde_json::json!({ "status": "unavailable" }));
     // `/health` is unauthenticated and generic: it must not leak the detailed
     // reason (certificate path, OS error, internal master URL, TOML/validation
-    // text) that remains available on the authenticated `/api/v1/ha/status`.
+    // text) that remains available on the authenticated `/api/v2/ha/status`.
     let public_body = health.to_string();
     assert!(
         !public_body.contains('/'),
@@ -839,7 +829,7 @@ async fn test_m8_ha_readiness_is_visible_in_health_and_status() {
     slave_ctx.config.store(Arc::new(slave_cfg));
     let slave_app = create_router(slave_ctx);
 
-    let status = get_json(&slave_app, "/api/v1/ha/status", Some(&slave_token)).await;
+    let status = get_json(&slave_app, "/api/v2/ha/status", Some(&slave_token)).await;
     assert_eq!(status["ready"], false);
     assert!(
         status["readiness_reason"]
@@ -863,7 +853,7 @@ async fn test_m8_ha_readiness_is_visible_in_health_and_status() {
     );
 
     tracker.mark_synced_with_term(1, 0);
-    let status = get_json(&slave_app, "/api/v1/ha/status", Some(&slave_token)).await;
+    let status = get_json(&slave_app, "/api/v2/ha/status", Some(&slave_token)).await;
     assert_eq!(status["ready"], true);
     assert!(status["readiness_reason"].is_null());
     let health = get_json(&slave_app, "/health", None).await;
@@ -896,7 +886,7 @@ async fn test_m8_ha_disabled_reason_is_exposed_in_status() {
 
     // Replication is deliberately off, so the node is ready, but the reason
     // must not be lost: operators need to see why there is no listener.
-    let status = get_json(&master_app, "/api/v1/ha/status", Some(&master_token)).await;
+    let status = get_json(&master_app, "/api/v2/ha/status", Some(&master_token)).await;
     assert_eq!(status["ready"], true);
     assert!(
         status["readiness_reason"]
@@ -1161,7 +1151,7 @@ async fn test_m8_ha_runtime_child_probe() {
                 serde_json::json!({ "status": "ok" }),
                 "public /health must flip to ready after chown: {health}"
             );
-            let status = get_json(&app, "/api/v1/ha/status", Some(&token)).await;
+            let status = get_json(&app, "/api/v2/ha/status", Some(&token)).await;
             assert_eq!(status["ready"], true);
 
             let _ = shutdown_tx.send(true);
@@ -1578,9 +1568,12 @@ nta = ["pushed.internal"]
         "a duplicate self-write event must not recompile the filter"
     );
 
-    // A changed watcher document is applied normally.
+    // A changed watcher document is applied normally. On a replica slave the
+    // shared configuration is master-owned, so the local edit uses a
+    // node-local, hot-reloadable field (`server.log_level`); a shared change
+    // such as `upstream.servers` is correctly rejected with the 409 contract.
     let mut changed = (**ctx.config.load()).clone();
-    changed.upstream.servers = vec!["8.8.8.8".to_string()];
+    changed.server.log_level = "debug".to_string();
     let changed_document = toml::to_string_pretty(&changed).unwrap();
     tokio::fs::write(&ctx.config_path, &changed_document)
         .await
@@ -1591,10 +1584,7 @@ nta = ["pushed.internal"]
         ConfigFileApplyOutcome::Applied(_) => {}
         other => panic!("a changed watcher document must be applied, got {other:?}"),
     }
-    assert_eq!(
-        ctx.runtime.snapshot().config.upstream.servers,
-        vec!["8.8.8.8".to_string()]
-    );
+    assert_eq!(ctx.runtime.snapshot().config.server.log_level, "debug");
     assert_eq!(
         filter_compile_count(&ctx.metrics),
         filter_compiles_before + 1
@@ -1636,15 +1626,23 @@ async fn test_m8_push_restart_only_field_is_not_acked_as_applied() {
     let config_before = tokio::fs::read_to_string(&ctx.config_path).await.unwrap();
     let upstream_before = ctx.runtime.snapshot().config.upstream.servers.clone();
 
-    // `server.log_format` is restart-only; the same push also carries a
-    // hot-appliable upstream change that must not be applied either, because
-    // the push as a whole cannot take effect without a restart.
+    // `[auth]` policy is shared and restart-only; the same push also carries a
+    // hot-appliable upstream change and a node-local `server.log_format`. The
+    // whole push must be rejected because of the auth policy, none of it
+    // (including the hot-appliable upstream) may be applied, and the local
+    // log format must remain the slave's own value.
     let config_toml = r#"
 config_version = 2
 
 [server]
 role = "slave"
 log_format = "pretty"
+
+[auth]
+session_ttl_hours = 1
+
+[filtering]
+enabled = false
 
 [upstream]
 servers = ["9.9.9.9"]
@@ -1677,8 +1675,12 @@ servers = ["9.9.9.9"]
         "the rejection must identify the restart-only change: {message}"
     );
     assert!(
-        message.contains("server.log_format"),
+        message.contains("auth"),
         "the rejection must name the restart-only field: {message}"
+    );
+    assert!(
+        !message.contains("server.log_format"),
+        "the node-local log format must not be treated as a restart-only trigger: {message}"
     );
     assert_eq!(tracker.get_state(), SlaveState::Degraded);
     assert_eq!(
@@ -1701,6 +1703,63 @@ servers = ["9.9.9.9"]
         config_before,
         "the persisted file must be kept"
     );
+
+    // A later push with only the node-local `server.log_format` and a
+    // hot-appliable upstream change must apply: the local log format is
+    // preserved in preference to the pushed value.
+    let local_log_format_toml = r#"
+config_version = 2
+
+[server]
+role = "slave"
+log_format = "pretty"
+
+[filtering]
+enabled = false
+
+[upstream]
+servers = ["9.9.9.9"]
+"#;
+    let push = build_and_sign_push(
+        &ConfigBundle {
+            config_digest: String::new(),
+            signing_key_fingerprint: String::new(),
+            protocol_version: sito_ha::PROTOCOL_VERSION,
+            version: 3,
+            term: 0,
+            timestamp: 2,
+            config_toml: local_log_format_toml.to_string(),
+            custom_rules: vec![],
+            rewrites: None,
+            clients: None,
+            lists: vec![],
+        },
+        &signing_key,
+    )
+    .unwrap();
+    let applied =
+        sito_ha::apply_config_push(&push, &tracker, &handles, signing_key.public_key().as_ref())
+            .await
+            .expect("a node-local log format must not make a push fail");
+    assert_eq!(applied, 3);
+    assert_eq!(tracker.get_state(), SlaveState::Synced);
+    assert_eq!(
+        ctx.runtime.snapshot().config.server.log_format,
+        "json",
+        "the pushed log format must be ignored in favor of the local value"
+    );
+    assert_eq!(
+        ctx.runtime.snapshot().config.upstream.servers,
+        vec!["9.9.9.9".to_string()],
+        "the hot-appliable part of the accepted push must be applied"
+    );
+    let persisted = tokio::fs::read_to_string(&ctx.config_path).await.unwrap();
+    let persisted: Config = Config::from_toml_str(&persisted).expect("persisted document parses");
+    assert_eq!(
+        persisted.server.log_format, "json",
+        "the persisted node-local log format must be kept"
+    );
+    assert_eq!(persisted.upstream.servers, vec!["9.9.9.9".to_string()]);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -2159,10 +2218,10 @@ async fn test_m8_master_api_mutation_publishes_bundle() {
 
     assert_eq!(coordinator.get_current_version(), 1);
 
-    // Perform mutating request: POST /api/v1/rewrites
+    // Perform mutating request: POST /api/v2/rewrites
     let req = Request::builder()
         .method(Method::POST)
-        .uri("/api/v1/rewrites")
+        .uri("/api/v2/rewrites")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(

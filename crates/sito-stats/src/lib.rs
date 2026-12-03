@@ -16,8 +16,11 @@ pub mod writer;
 
 pub use anonymize::anonymize_ip;
 pub use db::{
-    ClientStats, GlobalStats, HourlyActivity, MAX_AGGREGATE_ROWS, QueryLogFilter, QueryLogPage,
-    RetentionReport, StatsDb, UpstreamStats,
+    ANONYMIZE_QUERYLOG_CHUNK_ROWS, ClientStats, DEFAULT_QUERYLOG_LIMIT, GlobalStats,
+    HourlyActivity, LEGACY_SCHEMA_VERSION, MAX_AGGREGATE_ROWS, MAX_QUERYLOG_LIMIT, MigrationMode,
+    QueryLogAnonymizeChunk, QueryLogAnonymizePlan, QueryLogAnonymizeReport, QueryLogFilter,
+    QueryLogPage, RetentionReport, SCHEMA_VERSION, SchemaInspection, StatsDb, StatsOpenOptions,
+    UpstreamStats,
 };
 pub use entry::QueryLogEntry;
 pub use error::StatsError;
@@ -69,21 +72,21 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(page1.entries.len(), 20);
+        assert_eq!(page1.items.len(), 20);
         assert!(page1.next_cursor.is_some());
 
         // Paginate using cursor
-        let cursor_id: i64 = page1.next_cursor.unwrap().parse().unwrap();
+        let cursor = page1.next_cursor.clone();
         let page2 = db
             .query_logs(&QueryLogFilter {
-                cursor: Some(cursor_id),
+                cursor,
                 limit: Some(20),
                 ..Default::default()
             })
             .await
             .unwrap();
 
-        assert_eq!(page2.entries.len(), 20);
+        assert_eq!(page2.items.len(), 20);
 
         // Filter by verdict = blocked
         let blocked_page = db
@@ -95,7 +98,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(blocked_page.entries.len(), 25);
+        assert_eq!(blocked_page.items.len(), 25);
 
         // Global stats
         let stats = db.get_global_stats(86_400_000 * 365).await.unwrap();
@@ -147,7 +150,7 @@ mod tests {
 
         let page = db.query_logs(&QueryLogFilter::default()).await.unwrap();
         assert!(
-            !page.entries.is_empty(),
+            !page.items.is_empty(),
             "query log must contain at least one entry"
         );
 
@@ -186,9 +189,9 @@ mod tests {
         sender.flush().await;
 
         let page = db.query_logs(&QueryLogFilter::default()).await.unwrap();
-        assert_eq!(page.entries.len(), 1);
-        assert_eq!(page.entries[0].client_ip, "192.168.1.0");
-        assert_eq!(page.entries[0].upstream, Some("1.1.1.1:53".into()));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].client_ip, "192.168.1.0");
+        assert_eq!(page.items[0].upstream, Some("1.1.1.1:53".into()));
 
         // Toggle off
         sender.set_anonymize(false);
@@ -215,9 +218,9 @@ mod tests {
 
         sender.flush().await;
         let page2 = db.query_logs(&QueryLogFilter::default()).await.unwrap();
-        assert_eq!(page2.entries.len(), 2);
-        assert_eq!(page2.entries[0].client_ip, "10.45.99.123");
-        assert_eq!(page2.entries[0].upstream, Some("8.8.8.8:53".into()));
+        assert_eq!(page2.items.len(), 2);
+        assert_eq!(page2.items[0].client_ip, "10.45.99.123");
+        assert_eq!(page2.items[0].upstream, Some("8.8.8.8:53".into()));
 
         sender.shutdown().await;
     }
@@ -273,8 +276,8 @@ mod tests {
 
         // Verify ancient log was deleted and recent log remains
         let remaining = db.query_logs(&QueryLogFilter::default()).await.unwrap();
-        assert_eq!(remaining.entries.len(), 1);
-        assert_eq!(remaining.entries[0].qname, "recent.com");
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].qname, "recent.com");
     }
 
     /// Representative multi-day retention sweep: 72 consecutive expired hours
@@ -394,12 +397,9 @@ mod tests {
         {
             let db = StatsDb::open(&db_path).await.unwrap();
             let page = db.query_logs(&QueryLogFilter::default()).await.unwrap();
-            assert_eq!(page.entries.len(), 1);
-            assert_eq!(page.entries[0].qname, "persisted.org");
-            assert_eq!(
-                page.entries[0].client_name.as_deref(),
-                Some("persisted-host")
-            );
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].qname, "persisted.org");
+            assert_eq!(page.items[0].client_name.as_deref(), Some("persisted-host"));
         }
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -465,15 +465,15 @@ mod tests {
         loop {
             let page = db
                 .query_logs(&QueryLogFilter {
-                    limit: Some(1000),
+                    limit: Some(MAX_QUERYLOG_LIMIT),
                     cursor,
                     ..Default::default()
                 })
                 .await
                 .unwrap();
-            total += page.entries.len();
+            total += page.items.len();
             match page.next_cursor {
-                Some(next) => cursor = next.parse::<i64>().ok(),
+                Some(next) => cursor = Some(next),
                 None => break,
             }
         }
@@ -694,8 +694,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(res_client.entries.len(), 1);
-        assert_eq!(res_client.entries[0].qname, "foo%bar'baz.com");
+        assert_eq!(res_client.items.len(), 1);
+        assert_eq!(res_client.items[0].qname, "foo%bar'baz.com");
 
         // Query by domain with percent and quote
         let res_domain = db
@@ -705,8 +705,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(res_domain.entries.len(), 1);
-        assert_eq!(res_domain.entries[0].qname, "foo%bar'baz.com");
+        assert_eq!(res_domain.items.len(), 1);
+        assert_eq!(res_domain.items[0].qname, "foo%bar'baz.com");
 
         // Query with malicious status injection
         let res_status = db
@@ -716,7 +716,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(res_status.entries.len(), 0);
+        assert_eq!(res_status.items.len(), 0);
     }
 
     #[test]
@@ -818,9 +818,9 @@ mod tests {
         // The row was aggregated and pruned, not silently deleted.
         let remaining = db.query_logs(&QueryLogFilter::default()).await.unwrap();
         assert!(
-            remaining.entries.is_empty(),
+            remaining.items.is_empty(),
             "pruned query log must have no entries left: {:?}",
-            remaining.entries
+            remaining.items
         );
     }
 
@@ -848,8 +848,8 @@ mod tests {
         // Aggregate, watermark update and delete share one transaction, so the
         // row must survive the failed cleanup.
         let page = db.query_logs(&QueryLogFilter::default()).await.unwrap();
-        assert_eq!(page.entries.len(), 1);
-        assert_eq!(page.entries[0].qname, "rollback.test");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].qname, "rollback.test");
     }
 
     #[tokio::test]
@@ -1106,9 +1106,9 @@ mod tests {
         assert_eq!(deleted, 2);
         let remaining = db.query_logs(&QueryLogFilter::default()).await.unwrap();
         assert!(
-            remaining.entries.is_empty(),
+            remaining.items.is_empty(),
             "delete_query_logs must remove all entries: {:?}",
-            remaining.entries
+            remaining.items
         );
 
         let rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_hourly")
@@ -1136,7 +1136,7 @@ mod tests {
         let deleted = db.delete_query_logs_keep_aggregates().await.unwrap();
         assert_eq!(deleted, 2);
         let remaining = db.query_logs(&QueryLogFilter::default()).await.unwrap();
-        assert_eq!(remaining.entries.len(), 0);
+        assert_eq!(remaining.items.len(), 0);
 
         let rollups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_hourly")
             .fetch_one(db.pool())
@@ -1193,9 +1193,11 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 
-    /// WP-7.2: pagination exposes the number of rows matching the filters.
+    /// A4: a page exposes only `items` and `next_cursor`; the old
+    /// `include_total`/`total_count` contract is gone (enforced at compile
+    /// time by the struct shape).
     #[tokio::test]
-    async fn test_query_logs_total_count_matches_filters() {
+    async fn test_query_logs_filter_pages_have_no_total() {
         let db = StatsDb::in_memory().await.unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         let mut entries = Vec::new();
@@ -1212,8 +1214,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(page.entries.len(), 10);
-        assert_eq!(page.total_count, Some(50));
+        assert_eq!(page.items.len(), 10);
+        let cursor = page.next_cursor.expect("50 rows must have a second page");
 
         let blocked = db
             .query_logs(&QueryLogFilter {
@@ -1223,19 +1225,24 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(blocked.total_count, Some(25));
+        assert_eq!(blocked.items.len(), 25);
 
-        // The cursor must not change the total.
-        let cursor = page.next_cursor.unwrap().parse::<i64>().unwrap();
-        let page2 = db
+        let second = db
             .query_logs(&QueryLogFilter {
-                cursor: Some(cursor),
                 limit: Some(10),
+                cursor: Some(cursor),
                 ..Default::default()
             })
             .await
             .unwrap();
-        assert_eq!(page2.total_count, Some(50));
+        assert_eq!(second.items.len(), 10);
+        assert!(
+            second
+                .items
+                .iter()
+                .all(|item| item.ts < page.items.last().unwrap().ts),
+            "the cursor must continue strictly below the previous page"
+        );
     }
 
     /// WP-7.3: the per-client aggregate is bounded, deterministically ordered
@@ -1816,34 +1823,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(page.entries.len(), 500);
-        assert!(page.entries.iter().all(|e| e.qname == "concurrent.example"));
-    }
-
-    /// P1-23: the live query-log refresh can skip the filtered `COUNT(*)`.
-    #[tokio::test]
-    async fn test_query_logs_include_total_is_optional() {
-        let db = StatsDb::in_memory().await.unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        db.insert_batch(&[
-            retention_entry(now, "total.example", "allowed", None),
-            retention_entry(now + 1, "total.example", "allowed", None),
-        ])
-        .await
-        .unwrap();
-
-        let page = db
-            .query_logs(&QueryLogFilter {
-                include_total: Some(false),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(page.entries.len(), 2);
-        assert_eq!(page.total_count, None);
-
-        let with_total = db.query_logs(&QueryLogFilter::default()).await.unwrap();
-        assert_eq!(with_total.total_count, Some(2));
+        assert_eq!(page.items.len(), 500);
+        assert!(page.items.iter().all(|e| e.qname == "concurrent.example"));
     }
 
     /// P1-23: dashboard aggregates are cached briefly and clear/retention
@@ -2107,6 +2088,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(has_index, 1);
+        // T8a: the additive dirty-hour marker table is created on the same
+        // open without becoming a visible sqlx migration version.
+        let has_dirty_hours: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type='table' AND name='stats_dirty_hours'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(has_dirty_hours, 1);
 
         // One-time backfill hashed the raw IP and dropped the name.
         let payload: String = sqlx::query_scalar("SELECT top_clients FROM stats_hourly LIMIT 1")
@@ -2313,6 +2304,87 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 
+    /// A scrub failure must leave the policy marker uncommitted so the next
+    /// startup (or apply) retries it. Simulate the failure by closing the pool:
+    /// the in-memory policy flips but the transaction cannot start, so the
+    /// on-disk marker and named rows are untouched. Reopening then retries the
+    /// scrub exactly once and commits the marker.
+    #[tokio::test]
+    async fn test_failed_name_scrub_retries_on_next_open() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-name-scrub-retry-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut entry = retention_entry(now - 100 * 86_400_000, "retry.example", "allowed", None);
+        entry.client_ip = "10.7.7.11".into();
+        entry.client_name = Some("retry-named-device".into());
+
+        let db = StatsDb::open_with_rollup_client_names(&db_path, true)
+            .await
+            .unwrap();
+        db.insert_batch(&[entry]).await.unwrap();
+        db.cleanup_detailed_retention(90).await.unwrap();
+        let payload: String = sqlx::query_scalar("SELECT top_clients FROM stats_hourly LIMIT 1")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(payload.contains("retry-named-device"));
+
+        // Make every statement fail, including `BEGIN IMMEDIATE`.
+        db.pool().close().await;
+        db.set_rollup_client_names(false)
+            .await
+            .expect_err("the scrub must report the closed pool instead of pretending it ran");
+        drop(db);
+
+        // The marker was not committed with a failed scrub, so reopening under
+        // the old policy still sees the names and reports the old marker.
+        let db = StatsDb::open_with_rollup_client_names(&db_path, true)
+            .await
+            .unwrap();
+        let payload: String = sqlx::query_scalar("SELECT top_clients FROM stats_hourly LIMIT 1")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(
+            payload.contains("retry-named-device"),
+            "a failed scrub must not be recorded as done: {payload}"
+        );
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM stats_meta WHERE key = 'rollup_client_names_policy'",
+        )
+        .fetch_optional(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(marker.as_deref(), Some("true"));
+        drop(db);
+
+        // The next open under the disabled policy retries and scrubs.
+        let db = StatsDb::open_with_rollup_client_names(&db_path, false)
+            .await
+            .unwrap();
+        let payload: String = sqlx::query_scalar("SELECT top_clients FROM stats_hourly LIMIT 1")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(!payload.contains("retry-named-device"));
+        assert!(!payload.contains("10.7.7.11"));
+        assert!(payload.contains("blake3:"));
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM stats_meta WHERE key = 'rollup_client_names_policy'",
+        )
+        .fetch_optional(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(marker.as_deref(), Some("false"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     /// P1-19: a live config apply re-applies the policy without reopening the
     /// database, scrubbing already-written rollup names immediately.
     #[tokio::test]
@@ -2383,7 +2455,7 @@ mod tests {
         assert!(!cleanup_payload.contains("10.7.7.10"));
         assert!(cleanup_payload.contains("blake3:"));
 
-        // Same guard on the keep-aggregates whole-range clear path.
+        // Same guard on the chunked keep-aggregates clear path.
         let recent = chrono::Utc::now().timestamp_millis();
         let mut recent_entry = retention_entry(recent, "race-clear.example", "allowed", None);
         recent_entry.client_ip = "10.7.7.11".into();
@@ -2610,6 +2682,145 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    /// R-20: the cursor HMAC key is created 0600, persists across restarts and
+    /// keeps legitimate cursors valid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_cursor_key_persists_and_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito-stats-cursor-key-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+        let key_path = temp_dir.join("querylog_cursor.key");
+
+        let cursor = {
+            let db = StatsDb::open(&db_path).await.unwrap();
+            db.insert_batch(&[
+                retention_entry(1_700_000_000_000, "a.example", "allowed", None),
+                retention_entry(1_700_000_001_000, "b.example", "allowed", None),
+            ])
+            .await
+            .unwrap();
+            db.query_logs(&QueryLogFilter {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .next_cursor
+            .expect("two rows and limit=1 produce a cursor")
+        };
+
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "cursor key must be created 0600");
+        assert_eq!(std::fs::metadata(&key_path).unwrap().len(), 32);
+
+        // A reopened database loads the same key, so the cursor still verifies.
+        let db = StatsDb::open(&db_path).await.unwrap();
+        let page = db
+            .query_logs(&QueryLogFilter {
+                limit: Some(1),
+                cursor: Some(cursor),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1, "persisted key accepts the cursor");
+
+        // A loose mode on an existing key is repaired on open.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        db.repair_permissions().unwrap();
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "loose cursor-key mode must be repaired");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-20: a corrupt or wrong-length cursor key fails closed instead of being
+    /// silently regenerated.
+    #[tokio::test]
+    async fn test_corrupt_cursor_key_fails_closed() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-cursor-corrupt-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+        let key_path = temp_dir.join("querylog_cursor.key");
+
+        drop(StatsDb::open(&db_path).await.unwrap());
+        std::fs::write(&key_path, [0u8; 31]).unwrap();
+
+        let err = StatsDb::open(&db_path)
+            .await
+            .err()
+            .expect("short key rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("query-log cursor key") && message.contains("32 bytes"),
+            "error must name the key and expected length: {message}"
+        );
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().len(),
+            31,
+            "a corrupt key must not be silently regenerated"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// R-20: replacing the key is a rotation; old cursors fail closed and the
+    /// client restarts from the first page.
+    #[tokio::test]
+    async fn test_cursor_key_rotation_invalidates_cursors() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-cursor-rotate-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+        let key_path = temp_dir.join("querylog_cursor.key");
+        let filter = QueryLogFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+
+        let cursor = {
+            let db = StatsDb::open(&db_path).await.unwrap();
+            db.insert_batch(&[
+                retention_entry(1_700_000_000_000, "a.example", "allowed", None),
+                retention_entry(1_700_000_001_000, "b.example", "allowed", None),
+            ])
+            .await
+            .unwrap();
+            db.query_logs(&filter)
+                .await
+                .unwrap()
+                .next_cursor
+                .expect("cursor")
+        };
+
+        std::fs::write(&key_path, [0xAAu8; 32]).unwrap();
+        let db = StatsDb::open(&db_path).await.unwrap();
+        let err = db
+            .query_logs(&QueryLogFilter {
+                cursor: Some(cursor),
+                ..filter
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StatsError::InvalidCursor(ref m) if m.contains("signature")),
+            "a rotated key must reject the old cursor: {err}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// P1-19: default clear vacuums a large deletion and keeps
@@ -2896,6 +3107,390 @@ mod tests {
             heavy.1, 27,
             "heavy hitter count must be exact across chunks: {tops:?}"
         );
+    }
+
+    /// B1 helpers: the migration set a 1.9.3 binary understands.
+    const V1_9_3_MIGRATION_VERSIONS: [i64; 4] = [
+        20_260_905_000_000,
+        20_260_906_000_000,
+        20_260_913_000_000,
+        20_260_922_000_000,
+    ];
+
+    async fn schema_migration_versions(db: &StatsDb) -> Vec<i64> {
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn raw_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap()
+    }
+
+    async fn table_names(path: &std::path::Path) -> Vec<String> {
+        let pool = raw_pool(path).await;
+        let names =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+        names
+    }
+
+    async fn set_stored_schema_version(path: &std::path::Path, value: Option<&str>) {
+        let pool = raw_pool(path).await;
+        match value {
+            Some(value) => {
+                sqlx::query(
+                    "INSERT INTO stats_meta (key, value) VALUES ('schema_version', ?) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )
+                .bind(value)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            None => {
+                sqlx::query("DELETE FROM stats_meta WHERE key = 'schema_version'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        pool.close().await;
+    }
+
+    /// B1: a fresh database records the supported version and keeps exactly
+    /// the four sqlx migrations visible to a 1.9.3 binary.
+    #[tokio::test]
+    async fn test_fresh_db_records_schema_version_without_new_migration() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito-stats-schema-fresh-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(StatsDb::supported_schema_version(), SCHEMA_VERSION);
+        assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
+        assert!(db.is_schema_current().await.unwrap());
+
+        let stored: String =
+            sqlx::query_scalar("SELECT value FROM stats_meta WHERE key = 'schema_version'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, SCHEMA_VERSION.to_string());
+        assert_eq!(
+            schema_migration_versions(&db).await,
+            V1_9_3_MIGRATION_VERSIONS.to_vec(),
+            "the schema marker must not add a sqlx migration version"
+        );
+
+        // The read-only inspector sees a current database without migrating.
+        let inspection = StatsDb::inspect_schema_version(&db_path)
+            .await
+            .unwrap()
+            .expect("existing database is inspectable");
+        assert_eq!(
+            inspection,
+            SchemaInspection {
+                found: SCHEMA_VERSION,
+                supported: SCHEMA_VERSION,
+            }
+        );
+        assert!(inspection.is_current());
+        assert!(!inspection.needs_migration());
+        assert!(!inspection.is_too_new());
+
+        drop(db);
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    /// B1: reopening a current database (in either mode) is a no-op.
+    #[tokio::test]
+    async fn test_reopen_is_idempotent() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-schema-reopen-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO stats_meta (key, value) VALUES ('test_sentinel', 'untouched') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let meta_before: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM stats_meta ORDER BY key")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        let migrations_before = schema_migration_versions(&db).await;
+        drop(db);
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
+        let meta_after: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM stats_meta ORDER BY key")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(meta_before, meta_after, "reopen must not rewrite metadata");
+        assert_eq!(schema_migration_versions(&db).await, migrations_before);
+        drop(db);
+
+        // RequireCurrent accepts a current database and also leaves it alone.
+        let db = StatsDb::open_with_options(
+            &db_path,
+            StatsOpenOptions {
+                migration_mode: MigrationMode::RequireCurrent,
+                ..StatsOpenOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
+        let meta_after_current: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM stats_meta ORDER BY key")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(meta_before, meta_after_current);
+        drop(db);
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    /// B1: a database written by a newer binary is refused before any DDL and
+    /// is never downgraded.
+    #[tokio::test]
+    async fn test_schema_too_new_is_refused_without_mutation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito-stats-schema-new-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        drop(db);
+        let too_new = SCHEMA_VERSION + 1;
+        set_stored_schema_version(&db_path, Some(&too_new.to_string())).await;
+
+        let inspection = StatsDb::inspect_schema_version(&db_path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inspection.found, too_new);
+        assert_eq!(inspection.supported, SCHEMA_VERSION);
+        assert!(inspection.is_too_new());
+
+        let Err(err) = StatsDb::open(&db_path).await else {
+            panic!("a newer schema must not be opened");
+        };
+        assert!(
+            matches!(
+                err,
+                StatsError::SchemaTooNew { found, supported }
+                    if found == too_new && supported == SCHEMA_VERSION
+            ),
+            "expected SchemaTooNew, got {err}"
+        );
+
+        // Refusal happened before DDL: the marker still says the future
+        // version (no silent downgrade), and the migration set is unchanged.
+        let pool = raw_pool(&db_path).await;
+        let stored: String =
+            sqlx::query_scalar("SELECT value FROM stats_meta WHERE key = 'schema_version'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, too_new.to_string());
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(versions, V1_9_3_MIGRATION_VERSIONS.to_vec());
+        pool.close().await;
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    /// B1: `RequireCurrent` refuses an additively-upgraded 1.9.x database
+    /// (no version marker) without running migrations or writing anything.
+    #[tokio::test]
+    async fn test_require_current_refuses_legacy_db_without_mutation() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-schema-legacy-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+
+        let pool = create_legacy_db(&db_path).await;
+        // Model a database already touched by 1.9.x additive DDL: stats_meta
+        // exists but predates the schema_version marker.
+        sqlx::query("CREATE TABLE stats_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO stats_meta (key, value) VALUES ('rollup_pii_v2', '1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let tables_before = table_names(&db_path).await;
+
+        let Err(err) = StatsDb::open_with_options(
+            &db_path,
+            StatsOpenOptions {
+                migration_mode: MigrationMode::RequireCurrent,
+                ..StatsOpenOptions::default()
+            },
+        )
+        .await
+        else {
+            panic!("an older schema must not open in RequireCurrent mode");
+        };
+        assert!(
+            matches!(
+                err,
+                StatsError::MigrationRequired { found, supported }
+                    if found == LEGACY_SCHEMA_VERSION && supported == SCHEMA_VERSION
+            ),
+            "expected MigrationRequired, got {err}"
+        );
+
+        assert_eq!(table_names(&db_path).await, tables_before);
+        let inspection = StatsDb::inspect_schema_version(&db_path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inspection.found, LEGACY_SCHEMA_VERSION);
+        assert!(inspection.needs_migration());
+
+        let pool = raw_pool(&db_path).await;
+        let marker: Option<String> =
+            sqlx::query_scalar("SELECT value FROM stats_meta WHERE key = 'schema_version'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert!(marker.is_none(), "RequireCurrent must not write the marker");
+        let meta_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stats_meta")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(meta_rows, 1);
+        let has_index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_ql_ts_id'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_index, 0, "RequireCurrent must not run additive DDL");
+        pool.close().await;
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    /// B1: `Auto` still upgrades a 1.9.x database and records version 2.
+    #[tokio::test]
+    async fn test_auto_upgrades_legacy_db_and_records_version() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("sito-stats-schema-auto-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+
+        let pool = create_legacy_db(&db_path).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO query_log (ts, client_ip, client_name, qname, qtype, rcode, verdict, proto) \
+             VALUES (?, '10.20.0.1', NULL, 'auto-upgrade.example', 1, 0, 'allowed', 'udp')",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            schema_migration_versions(&db).await,
+            V1_9_3_MIGRATION_VERSIONS.to_vec()
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM query_log")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "auto-upgrade must preserve existing rows");
+        let has_index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_ql_ts_id'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(has_index, 1);
+        drop(db);
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    /// B1: a corrupt marker is refused (never guessed at), and a missing
+    /// marker is treated as legacy and upgraded rather than downgraded.
+    #[tokio::test]
+    async fn test_corrupt_or_missing_schema_version_fails_closed() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sito-stats-schema-corrupt-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("stats.db");
+
+        let db = StatsDb::open(&db_path).await.unwrap();
+        drop(db);
+
+        for bad in ["not-a-number", "-1", ""] {
+            set_stored_schema_version(&db_path, Some(bad)).await;
+            let Err(err) = StatsDb::open(&db_path).await else {
+                panic!("corrupt marker {bad:?} must not be accepted");
+            };
+            assert!(
+                matches!(&err, StatsError::InvalidSchemaVersion { value } if value == bad),
+                "expected InvalidSchemaVersion for {bad:?}, got {err}"
+            );
+
+            // The bad value is left in place; the open did not overwrite it.
+            let pool = raw_pool(&db_path).await;
+            let stored: String =
+                sqlx::query_scalar("SELECT value FROM stats_meta WHERE key = 'schema_version'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stored, bad);
+            pool.close().await;
+        }
+
+        // A missing marker on a 1.9.x-style database means "legacy", so Auto
+        // upgrades it to the current version (no downgrade).
+        set_stored_schema_version(&db_path, None).await;
+        let db = StatsDb::open(&db_path).await.unwrap();
+        assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
+        drop(db);
+
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     }
 }
 

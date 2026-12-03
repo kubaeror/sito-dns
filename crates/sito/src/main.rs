@@ -107,11 +107,85 @@ async fn main() -> anyhow::Result<()> {
                     dir,
                     master,
                     slave,
+                    witness,
                     san,
                     uid,
                     gid,
                 } => {
-                    if let Err(e) = sito::cli::run_ha_gen_certs(&dir, master, slave, &san, uid, gid)
+                    if let Err(e) = sito::cli::run_ha_gen_certs_extended(
+                        &dir, master, slave, witness, &san, uid, gid,
+                    ) {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                sito::cli::HaCommands::LeaseServer {
+                    listen,
+                    cluster_id,
+                    cert,
+                    key,
+                    token_file,
+                    state_dir,
+                } => {
+                    if let Err(e) = sito::cli::run_ha_lease_server(
+                        listen, cluster_id, cert, key, token_file, state_dir,
+                    )
+                    .await
+                    {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                sito::cli::HaCommands::LeaseAdmin { command } => match command {
+                    sito::cli::LeaseAdminCommands::Set {
+                        state_dir,
+                        term,
+                        version,
+                        bundle_hash,
+                        allow_equal_version,
+                        confirm,
+                    } => {
+                        if let Err(e) = sito::cli::run_ha_lease_admin_set(
+                            &state_dir,
+                            term,
+                            version,
+                            &bundle_hash,
+                            allow_equal_version,
+                            confirm,
+                        ) {
+                            eprintln!("{e}");
+                            std::process::exit(1);
+                        }
+                        return Ok(());
+                    }
+                },
+                sito::cli::HaCommands::ConfirmPromotion { config, confirm } => {
+                    let config_path = config.unwrap_or(default_config_path.clone());
+                    if let Err(e) = sito::cli::run_ha_confirm_promotion(&config_path, confirm) {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                sito::cli::HaCommands::ClearFence { config, confirm } => {
+                    let config_path = config.unwrap_or(default_config_path.clone());
+                    if let Err(e) = sito::cli::run_ha_clear_fence(&config_path, confirm) {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                sito::cli::HaCommands::RotateSigningKey {
+                    config,
+                    confirm,
+                    term,
+                    version,
+                } => {
+                    let config_path = config.unwrap_or(default_config_path.clone());
+                    if let Err(e) =
+                        sito::cli::run_ha_rotate_signing_key(&config_path, confirm, term, version)
                     {
                         eprintln!("{e}");
                         std::process::exit(1);
@@ -142,6 +216,51 @@ async fn main() -> anyhow::Result<()> {
                             json,
                         },
                     ) {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                sito::cli::ConfigCommands::AutoMigrate { config } => {
+                    let config_path = config.unwrap_or(default_config_path.clone());
+                    if let Err(e) = sito::config_auto_migrate::run_config_auto_migrate(&config_path)
+                    {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+            },
+            Commands::Db { command } => match command {
+                sito::cli::DbCommands::Migrate {
+                    config,
+                    dry_run,
+                    no_backup,
+                } => {
+                    let config_path = config.unwrap_or(default_config_path.clone());
+                    if let Err(e) = sito::cli::run_db_migrate(
+                        &config_path,
+                        sito::cli::DbMigrateOptions { dry_run, no_backup },
+                    )
+                    .await
+                    {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                sito::cli::DbCommands::Anonymize {
+                    config,
+                    all,
+                    dry_run,
+                } => {
+                    let config_path = config.unwrap_or(default_config_path.clone());
+                    if let Err(e) = sito::cli::run_db_anonymize(
+                        &config_path,
+                        sito::cli::DbAnonymizeOptions { all, dry_run },
+                    )
+                    .await
+                    {
                         eprintln!("{e}");
                         std::process::exit(1);
                     }
@@ -210,6 +329,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Server execution path
     let config_path = default_config_path;
+
+    // The image entrypoint is the binary itself in a hidden mode (the distroless
+    // runtime has no shell). Apply the explicit `sito db migrate` path before
+    // the normal server startup; a failure exits here without binding ports.
+    if cli.container_entrypoint
+        && let Err(e) = sito::container_entrypoint::migrate_before_start(&config_path).await
+    {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+
     let config_exists = config_path.exists();
     // Read/parse the configuration before acquiring the lease: this is a
     // read-only operation. Every mutation below runs under the lease.

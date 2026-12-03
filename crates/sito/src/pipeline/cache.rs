@@ -12,7 +12,13 @@ impl PipelineContext<'_> {
             return None;
         }
         let pipeline = self.pipeline;
-        let cache_query = self.cache_query.clone().expect("cache query prepared");
+        let Some(cache_query) = self.cache_query.clone() else {
+            error!(
+                domain = %self.domain_str,
+                "Cache-enabled query reached the cache stage without a prepared cache query; skipping cache"
+            );
+            return None;
+        };
         let query = &self.query;
         let client = &self.client;
         let policy = &self.policy;

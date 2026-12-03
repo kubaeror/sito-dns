@@ -62,7 +62,7 @@ jobs:
           fi
           git diff --name-only "${range}" > changed-files.txt
           cat changed-files.txt
-          if grep -Eq '^(docs/configuration-reference\.md|scripts/check_config_reference\.py|scripts/test_check_config_reference\.py)$' changed-files.txt; then
+          if grep -Eq '^(docs/configuration-reference\.md|scripts/check_config_reference\.py|scripts/test_check_config_reference\.py|crates/sito-core/src/config/.*|crates/sito-core/config-v1-to-v2-map\.toml|crates/sito-clients/src/config\.rs|crates/sito-clients/src/routeros\.rs|crates/sito-clients/src/runtime_lists\.rs|crates/sito-rewrites/src/config\.rs|crates/sito-ha-types/src/config\.rs)$' changed-files.txt; then
             echo "config_docs=true" >> "${GITHUB_OUTPUT}"
           else
             echo "config_docs=false" >> "${GITHUB_OUTPUT}"
