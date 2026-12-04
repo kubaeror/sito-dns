@@ -1,8 +1,7 @@
 //! Image entrypoint: migrate the stats database before the server starts.
 //!
-//! The published image runs on distroless and therefore has no shell. The
-//! entrypoint is the `sito` binary itself in a hidden
-//! `--container-entrypoint` mode: it applies the same explicit
+//! The published image runs the `sito` binary directly as its entrypoint in a
+//! hidden `--container-entrypoint` mode: it applies the same explicit
 //! [`run_db_migrate`](crate::cli::run_db_migrate) path as the CLI and only then
 //! falls through to the normal server startup. This mirrors the installer,
 //! which runs `sito db migrate` after stopping the old service and before

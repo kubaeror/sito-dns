@@ -17,8 +17,11 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 > **Release status:** sito **2.0.1 is the current patch release**. It corrects
 > the checked-in Compose image pins and release metadata only; there are **no
 > resolver, API, configuration, database or HA behavior changes**, and the
-> runtime source is unchanged at `c4833dc`. The 2.0.1 image digest and its
-> scan/sign/SBOM evidence will be recorded by the 2.0.1 H10 run. H2 remains the
+> runtime source is unchanged at `c4833dc`. The 2.0.1 image is built on
+> `debian:13.8-slim` with current OpenSSL/libzstd security updates instead of
+> the 2.0.0 distroless base; it remains nonroot and uses the same ports, but is
+> larger. The image digest and scan/sign/SBOM evidence will be recorded by the
+> 2.0.1 H10 run. H2 remains the
 > **2026-12-03 release-owner waiver, not green**, and H4 remains **PASS WITH
 > RESIDUALS**.
 >

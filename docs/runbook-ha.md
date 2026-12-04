@@ -131,7 +131,7 @@ official binaries is unaffected.
 unprivileged, so ownership matters as much as the mode:
 
 - **systemd** runs as `User=sito` (see `contrib/systemd/sito.service`).
-- **Docker/Compose** runs as uid/gid `65532` (distroless `nonroot`).
+- **Docker/Compose** runs as uid/gid `65532` (`nonroot`).
 
 Generate as root with an explicit ownership transfer, or chown the copied
 files before starting the service:

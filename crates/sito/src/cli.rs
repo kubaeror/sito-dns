@@ -136,9 +136,8 @@ pub struct Cli {
     pub no_setup: bool,
 
     /// Internal image entrypoint mode: migrate the stats database before the
-    /// server starts. The distroless image has no shell, so the published
-    /// `ENTRYPOINT` selects this mode instead of running a wrapper script.
-    /// Not part of the supported host CLI.
+    /// server starts. The published `ENTRYPOINT` selects this mode instead of
+    /// running a wrapper script. Not part of the supported host CLI.
     #[arg(long, hide = true)]
     pub container_entrypoint: bool,
 

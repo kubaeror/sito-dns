@@ -12,11 +12,14 @@ commands and expected output. Releases are triggered by pushing a `v*` tag;
 ## 2.0.1 patch release (prepared; H10 pending)
 
 **Status: PREPARED — not published.** 2.0.1 is the current patch release. It
-changes only the checked-in Compose image pins
-(`ghcr.io/kubaeror/sito-dns:2.0.1`) and release metadata: workspace and internal
-path versions, `Cargo.lock`, the
-OpenAPI `info.version` snapshot, `docs/release-notes-2.0.1.md`, and the
-current-release documentation. There are **no resolver, API, configuration,
+changes the checked-in Compose image pins
+(`ghcr.io/kubaeror/sito-dns:2.0.1`), the published runtime base (from the
+distroless `cc-debian13` digest to digest-pinned `debian:13.8-slim` with current
+security upgrades) and release metadata: workspace and internal path versions,
+`Cargo.lock`, the OpenAPI `info.version` snapshot,
+`docs/release-notes-2.0.1.md`, and the current-release documentation. The image
+remains nonroot with the same entrypoint, healthcheck, ports and volumes, but it
+is larger and includes a shell. There are **no resolver, API, configuration,
 database or HA behavior changes**; the runtime source remains `c4833dc`.
 
 The 2.0.1 image digest, vulnerability scan, signature/attestation and SBOM
@@ -195,7 +198,7 @@ Consequences:
 The container image is built from the already-built release binaries through
 `Dockerfile.release` (`binaries=./prebuilt`); no Rust compilation happens in the
 image pipeline. Artifact E2E executes all three architectures in the pinned
-`cc-debian13` runtime with QEMU for arm64 and armv7.
+`debian:13.8-slim` runtime with QEMU for arm64 and armv7.
 
 ### Release-gate check lookup
 

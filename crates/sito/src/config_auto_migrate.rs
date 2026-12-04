@@ -4,7 +4,7 @@
 //! The 2.0 server and `sito db migrate` both need a config v2 document (at
 //! minimum to resolve `server.data_dir`). Rather than requiring every 1.9 →
 //! 2.0 upgrade to run `sito config migrate` by hand, the installer and the
-//! distroless image entrypoint call [`migrate_config_if_needed`] before the
+//! published image entrypoint call [`migrate_config_if_needed`] before the
 //! database migration and before the server binds a port.
 //!
 //! The helper is deliberately conservative:

@@ -119,7 +119,7 @@ case "${NEW_ENTRYPOINT}" in
 esac
 
 mkdir -p "${TMP}/etc" "${TMP}/data"
-# The distroless image runs as uid/gid 65532. Bind-mounted test directories must
+# The published image runs as uid/gid 65532. Bind-mounted test directories must
 # be writable by that user; production installs use named volumes or a one-time
 # chown. The config itself is owned by the service uid so the migration must
 # preserve (not replace) that owner.
