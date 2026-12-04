@@ -924,3 +924,13 @@ async fn test_commit_stage_failure_publishes_nothing() {
         "the old filter must remain active"
     );
 }
+
+#[test]
+fn tls_error_is_core_owned_and_apply_error_display_is_unchanged() {
+    let error = sito_core::error::TlsError::Config("listener rebind failed".to_string());
+    let apply: crate::ApplyError = error.into();
+    assert_eq!(
+        apply.to_string(),
+        "TLS configuration error: listener rebind failed"
+    );
+}

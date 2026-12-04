@@ -1,5 +1,6 @@
 //! Error definitions for sito-core and upstream interactions.
 
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Errors that can occur when querying an upstream DNS server.
@@ -157,4 +158,39 @@ impl ConfigError {
             Self::Io(_) => "io",
         }
     }
+}
+
+/// TLS configuration and certificate loading errors.
+#[derive(Debug, Error)]
+pub enum TlsError {
+    #[error("I/O error reading TLS material from '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("Failed to parse PEM certificate from '{path}': {reason}")]
+    CertParse { path: PathBuf, reason: String },
+
+    #[error("Failed to parse PEM private key from '{path}': {reason}")]
+    KeyParse { path: PathBuf, reason: String },
+
+    #[error("Certificate file '{path}' contains no valid certificates")]
+    EmptyCertificateChain { path: PathBuf },
+
+    #[error("Certificate '{path}' is expired (not_after: {not_after})")]
+    CertificateExpired { path: PathBuf, not_after: String },
+
+    #[error("Certificate '{path}' is not yet valid (not_before: {not_before})")]
+    CertificateNotYetValid { path: PathBuf, not_before: String },
+
+    #[error("TLS certificate and private key do not contain the same public key")]
+    CertKeyMismatch,
+
+    #[error("TLS configuration error: {0}")]
+    Config(String),
+
+    #[error("Filesystem watch error: {0}")]
+    Watch(String),
 }

@@ -314,7 +314,9 @@ including failures, so a regression can be inspected without re-running.
 `hygiene` installs `cargo-machete` and `cargo-udeps` at pinned versions.
 `cargo-machete` checks the declared dependency edges; `cargo-udeps` compiles
 every target on the pinned nightly. A new unused dependency fails the PR and
-the `main`-push code lane; it is not part of the weekly workflow.
+the `main`-push code lane; it is not part of the weekly workflow. The same lane
+runs `bash scripts/check-runtime-layering.sh`, which fails if `sito-runtime`
+reaches `sito-transport` through normal dependencies.
 
 The Prometheus exposition parser check is not a separate job: it is an
 integration test in `sito-stats`, so `cargo test` in the `test` lane runs it

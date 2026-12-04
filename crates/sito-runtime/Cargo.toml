@@ -13,7 +13,6 @@ sito-rewrites.workspace = true
 sito-cache.workspace = true
 sito-filter.workspace = true
 sito-dnssec.workspace = true
-sito-transport.workspace = true
 arc-swap.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
