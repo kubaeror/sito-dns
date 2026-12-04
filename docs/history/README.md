@@ -59,7 +59,8 @@ Start here:
   [1.9.5 release notes](../release-notes-1.9.5.md), the
   [2.0.0 release notes](../release-notes-2.0.0.md) and the
   [2.0.0-rc.2 release notes](../release-notes-2.0.0-rc.2.md) — operational
-  context for the stable line, the final tree and the release candidate.
+  context for the previous stable line, the current stable release and the
+  release candidate.
 
 ## Historical documents
 
@@ -78,5 +79,6 @@ These carry a "Historical document — not evidence" banner:
 | [audit6-followup-plan.md](../audit6-followup-plan.md) | The phased 2.0 remediation plan and target design (the source plan for Phase 1). |
 
 The release notes for 1.9.0–1.9.5 are also point-in-time records. The current
-stable line is 1.9.5; the development line on `main` is 2.0.0-alpha.1. See the
+stable line is **2.0.0** (`v2.0.0`, published 2026-12-04); 1.9.5 remains the
+previous stable line and the 1.9.x migration/rollback target. See the
 [migration guide](../2.0-migration.md) for the upgrade boundary.

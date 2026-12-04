@@ -34,15 +34,16 @@ Current performance gates:
   compile workload. See [docs/ci.md](ci.md#load-robust-compile-timing).
 - The final thresholded comparison on `c4833dc` is green ([run
   46508132385](https://github.com/kubaeror/sito-dns/actions/runs/46508132385):
-  34 benchmarks, 50% tolerance, `all benchmarks are within tolerance`). H1 on
-  `c4833dc` is green ([run
+  34 benchmarks, 50% tolerance, `all benchmarks are within tolerance`). This is
+  the benchmark evidence for the published **2.0.0** release (tag `v2.0.0` ->
+  `f1d5c0a`, published 2026-12-04). H1 on `c4833dc` is green ([run
   46508137849](https://github.com/kubaeror/sito-dns/actions/runs/46508137849):
   1 matrix-prepare + 25/25 fuzz shards, 17,280 s each, zero crash artifacts).
   The historical `39ba6da` and `a9b0928` results (including the cancelled H1 run
   [46267500028](https://github.com/kubaeror/sito-dns/actions/runs/46267500028))
   are background only. H2 is **waived by the release owner on 2026-12-03, not
-  green** (host power-off gaps 38,983 s and 46,912 s). The nightly gate remains
-  active. See
+  green** (host power-off gaps 38,983 s and 46,912 s); 2.0.0 was published with
+  that explicit residual. The nightly gate remains active. See
   [docs/release-verification.md](release-verification.md#fuzz-evidence-24-hour-release-checklist)
   and the [benchmark evidence](release-verification.md#benchmark-evidence-thresholded-gate).
 

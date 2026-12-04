@@ -2,18 +2,19 @@
 
 **Reviewed tree (historical):** `39ba6da71f1068dd7da2ebf339909328bff2df26`
 (`39ba6da`, 2026-11-27)
-**Workspace version:** `2.0.0`; the `v2.0.0` tag and publication are the
-release-manager steps (H10), not a code change.
+**Workspace version:** `2.0.0`, published as the stable `v2.0.0` release on
+2026-12-04; H10 run 47247375431 and hosted E5 run 47248855337 succeeded.
 **Final hardening runtime:**
-`c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`); the docs-only commit on
-top of it is the `v2.0.0` tag candidate. The pre-hardening `a9b0928` tree, the
-intermediate `58d6956`/`2695c5e` candidates and the `39ba6da` review are
-historical. The 2026-11-29 audit found two release-blocking consistency bugs
-(B1/B2) and fix-soon runtime defects (B3/B4/S1–S7); all are fixed on the
-hardening tree. The H4 **delta review** of that diff is complete on `c4833dc`
-with verdict **PASS WITH RESIDUALS** (R-24/R-25 closed; R-26/R-27/R-28
-accepted/2.1). Delivered implementation evidence for R-6/R-14/R-16/R-18/R-20 was
-added after the original review and is labeled where it appears.
+`c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`); the published tag
+`v2.0.0` points at `f1d5c0a` (artifact-E2E runtime pin), and `main` is
+`2446053`. The pre-hardening `a9b0928` tree, the intermediate
+`58d6956`/`2695c5e` candidates and the `39ba6da` review are historical. The
+2026-11-29 audit found two release-blocking consistency bugs (B1/B2) and
+fix-soon runtime defects (B3/B4/S1–S7); all are fixed on the hardening tree. The
+H4 **delta review** of that diff is complete on `c4833dc` with verdict **PASS
+WITH RESIDUALS** (R-24/R-25 closed; R-26/R-27/R-28 accepted/2.1). Delivered
+implementation evidence for R-6/R-14/R-16/R-18/R-20 was added after the original
+review and is labeled where it appears.
 **Reviewer:** security reviewer (H4), read-only review of the implementation,
 tests and release configuration.
 
@@ -127,8 +128,10 @@ this is the outcome summary:
 
 **Final status.** Final CI (run 46508127284), installer/migration/archive/Docker
 E2E, the local root-gated HA lane, the benchmark (run 46508132385), H1 (run
-46508137849) and the H4 delta are green on `c4833dc`. **H2 is waived by the
-release owner on 2026-12-03, not green**: the attempted run had 2894 rows over
+46508137849) and the H4 delta are green on `c4833dc`; H10 (run 47247375431) and
+the hosted E5 lane (run 47248855337) passed for the published `v2.0.0` release.
+**H2 is waived by the release owner on 2026-12-03, not green**: the attempted
+run had 2894 rows over
 3.002 days but host power-offs caused 38,983 s and 46,912 s gaps plus 2 bad
 rows. The pre-hardening `a9b0928` results are historical. The local structural
 gate is **green** (`crates/sito/src/cli.rs` 1,896 production lines plus 133 in
@@ -243,7 +246,9 @@ Gate 11 root lane and the thresholded benchmark gate were green on the
 pre-deferred tree and were re-run green on `a9b0928`; those re-runs are
 historical. On `c4833dc` the installer/H7/H8/archive/Docker E2E, local root
 lane and benchmark (run 46508132385) are green, and the H4 delta is PASS WITH
-RESIDUALS. H10 and the tag-time E4/E5/image smoke remain pending.
+RESIDUALS. H10 (run 47247375431), the E4 per-architecture scan, the hosted E5
+lane (run 47248855337), image signing/SBOM/attestation and the live image smoke
+all passed for the published `v2.0.0` release.
 
 ---
 

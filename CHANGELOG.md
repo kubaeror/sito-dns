@@ -5,7 +5,36 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
-## [Unreleased]
+## [2.0.0] - 2026-12-04
+
+### Release
+
+- **Published.** The [`v2.0.0` GitHub
+  release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0) is public
+  and the repository latest, published `2026-12-04T02:04:23Z`. The annotated
+  tag points at `f1d5c0a`; `main` is `2446053` (merge of PR #33) and the runtime
+  source is `c4833dc`.
+- Tagged release workflow (H10) [run
+  47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)
+  is SUCCESS: tag/branch verification, three builds, SBOM, artifact E2E,
+  multi-arch image build/scan/sign/SBOM/attestation/live smoke, and publish.
+  Hosted root-gated HA (E5) [run
+  47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337)
+  also succeeded on `f1d5c0a`.
+- Image `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
+  is published for `linux/amd64`, `linux/arm64` and `linux/arm/v7` with
+  attestations; `latest` and `2.0.0` both resolve to it. `1.9.5` remains
+  available at `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`.
+  Release archives are cosign-signed and the SPDX SBOM is attached.
+- **Release incident.** The first H10 attempt (run 47232423549) failed on
+  `libzstd1` CVE-2026-124851 in the distroless base after the image push step
+  had already published tags and before the digest scan. `9bc224f` refreshed the
+  base to digest `29ee7076...`; `f1d5c0a` aligned the artifact-E2E runtime pin.
+  The final run passed and republished the tags to the fixed digest. This was
+  not a clean first attempt.
+- H2 remains **waived by the release owner on 2026-12-03, not green**; the
+  published release carries that explicit residual. H4 is **PASS WITH
+  RESIDUALS**.
 
 ### Security
 - 2.0.0 hardening wave (Tasks 1–18, final runtime `c4833dc`): fail closed
@@ -108,8 +137,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   2026-12-03; evidence is archived at
   `/home/ubuntu/sito-soak/evidence-c4833dc-invalid-host-poweroff/`. No
   continuous soak is claimed, and the `a9b0928`/`9d78f47` attempts remain
-  historical only. The `v2.0.0` tag/publication (H10) has not run and still
-  requires explicit user consent.
+  historical only. The `v2.0.0` tag/publication and H10 run are recorded in the
+  Release section above.
 - Recorded the 2026-11-29 audit/hardening wave and the final evidence in the
   [2.0.0 release notes](docs/release-notes-2.0.0.md), claim matrix, release
   verification, security audit and review, plus the
@@ -198,7 +227,7 @@ were WP-2.14. Phase 3 verification/release (WP-3.1 through WP-3.4) followed in
   installer/Docker config auto-migration.
 - Default-deny DNS client ACL, a second proof for user/token deletion and
   edit-time read-only HA enforcement. (Weighted upstream balancing was
-  delivered after this prerelease; see Unreleased.)
+  delivered after this prerelease in 2.0.0.)
 - Optional external parental/service data and the Phase 3 regression, fuzz,
   benchmark, Docker/installer E2E and release-candidate work.
 
