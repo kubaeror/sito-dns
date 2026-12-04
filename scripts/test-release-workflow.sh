@@ -331,7 +331,7 @@ expect_match "${RELEASE_DOC}" '^\| 13 \| Thresholded benchmark \| .*bench\.yml' 
 expect_match "${RELEASE_DOC}" '^\| 14 \| Live image smoke: DNS, health, API v2 and schema v2 \| .*Smoke-test the published image' "checklist row 14 pins the live image smoke"
 expect_match "${RELEASE_DOC}" '^\| 14 \| .*API v2 is mounted.*API v1 is 404.*fresh data dir is schema v2' "checklist row 14 requires API v2, API v1 absence and schema v2"
 expect_match "${RELEASE_DOC}" '^\| 15 \| Security review \| .*phase3-security-review\.md' "checklist row 15 pins the security review"
-expect_match "${RELEASE_DOC}" '^\| 16 \| `latest` still on 1\.9\.5 \| .*1\.9\.5' "checklist row 16 pins the pre-final latest rule"
+expect_match "${RELEASE_DOC}" '^\| 16 \| `latest` pointer \| At the time of that historical tree `latest` was still `v1\.9\.5`' "checklist row 16 pins the pre-final latest rule"
 expect_match "${CI_DOC}" 'check_test_matrix\.py' "docs/ci.md documents the test-matrix docs check"
 expect_match "${CI_DOC}" 'scans each promised platform' "docs/ci.md documents the per-architecture image scan"
 
