@@ -933,4 +933,15 @@ fn tls_error_is_core_owned_and_apply_error_display_is_unchanged() {
         apply.to_string(),
         "TLS configuration error: listener rebind failed"
     );
+
+    let error = sito_core::error::TlsError::Io {
+        path: "cert.pem".into(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+    };
+    let apply: crate::ApplyError = error.into();
+    assert_eq!(
+        apply.to_string(),
+        "I/O error reading TLS material from 'cert.pem': missing"
+    );
+    assert!(std::error::Error::source(&apply).is_some());
 }

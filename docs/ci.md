@@ -10,7 +10,7 @@ benchmarks, the action pin policy, and the monthly runner-minute budget.
 
 | Workflow | File | Triggers | Purpose |
 |---|---|---|---|
-| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test`, the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps), `coverage`, and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
+| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test`, the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps/layering), `coverage`, and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
 | **Docs** | `docs.yml` | `workflow_call` from CI, `push` to `main` on docs/workflow paths, `workflow_dispatch` | Runs the configuration-reference nested/default/type/map check, the migration-guide breaking-change check, the internal Markdown link checker, the P0/P1 test-matrix name check, and the pinned `actionlint` container for `.github/workflows/**`. |
 | **Container** | `container.yml` | `workflow_call` from CI and Weekly, `push` to `main` on container paths, `workflow_dispatch` | Validates both Compose files, builds/smoke-tests the development `Dockerfile`, and builds `Dockerfile.release` with stub binaries. |
 | **Security** | `security.yml` | `workflow_call` from CI and Weekly, `push` to `main`, `workflow_dispatch` | Runs `cargo-deny check`. |
@@ -300,7 +300,7 @@ the mechanism compiles and the cheap checks pass.
 |---|---|---|---|
 | `bench-build` | Code change | `cargo bench --workspace --all-features --locked --no-run` | Compiles every Criterion target; does not measure. |
 | `fuzz-build` | Code or `fuzz/**` change | `RUSTUP_TOOLCHAIN=nightly-2026-11-04 cargo +nightly-2026-11-04 fuzz build --target x86_64-unknown-linux-gnu` and the pinned `cargo fmt` check | Builds the five targets with a pinned nightly and the gnu target (ASan is incompatible with a musl-host toolchain) and checks their formatting; does not fuzz. |
-| `hygiene` | Code or dependency change | `cargo machete`; `cargo +nightly-2026-11-04 udeps --workspace --all-targets` | Deterministic dependency-graph checks. |
+| `hygiene` | Code or dependency change | `cargo machete`; `cargo +nightly-2026-11-04 udeps --workspace --all-targets`; `bash scripts/check-runtime-layering.sh` | Deterministic dependency-graph and layering checks. |
 | `coverage` | Code change | `cargo llvm-cov --workspace --all-features --locked --summary-only --fail-under-lines "$MIN_LINE_COVERAGE"` then `cargo llvm-cov report --lcov --output-path target/lcov.info` | Runs the test suite with instrumentation, enforces a configurable line floor, and uploads the LCOV report. |
 
 The coverage floor defaults to **85%** and is configurable with the
@@ -340,7 +340,7 @@ final-tag checklist item, not a PR gate.
 | Benchmark compile | `bench-build` | Runs the full suite | Required |
 | Benchmark threshold | Not run | `bench.yml` compares to `benches/baseline.json`; above the committed tolerance fails (2.0.0: 50%, retry-once) | Required |
 | Coverage | `coverage`, 85% line floor | Same lane on code changes | Required through green `ci-gate` ancestry |
-| machete/udeps | `hygiene` | Same lane on code changes | Required through green `ci-gate` ancestry |
+| machete/udeps/layering | `hygiene` | Same lane on code changes | Required through green `ci-gate` ancestry |
 
 The 24-hour fuzz run and the thresholded benchmark run are **release-checklist
 items** (D14). Their logs and artifacts are recorded in

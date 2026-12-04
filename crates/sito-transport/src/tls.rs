@@ -705,6 +705,18 @@ pub fn generate_expired_test_cert(san_domains: &[&str]) -> (String, String) {
 mod tests {
     use super::*;
 
+    /// The name re-exported here must stay the core-owned type, so callers of
+    /// either `sito_transport::TlsError` or `sito_transport::tls::TlsError`
+    /// share one type with `sito_core::error::TlsError`.
+    #[test]
+    fn test_tls_error_reexport_is_core_type() {
+        let _: sito_core::error::TlsError = TlsError::Config("x".into());
+        assert_eq!(
+            TlsError::Config("x".into()).to_string(),
+            "TLS configuration error: x"
+        );
+    }
+
     fn create_test_dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("sito_tls_test_{}_{}", name, std::process::id()));

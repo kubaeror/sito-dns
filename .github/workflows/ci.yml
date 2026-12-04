@@ -452,6 +452,7 @@ jobs:
             scripts/check-release-features.sh \
             scripts/test-release-features.sh \
             scripts/check-feature-gates.sh \
+            scripts/check-runtime-layering.sh \
             scripts/test-sqlite-advisory-pin.sh \
             scripts/test-compose-defaults.sh \
             scripts/test-systemd-hardening.sh \
