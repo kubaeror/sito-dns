@@ -2,13 +2,29 @@
 
 This guide covers deploying **sito** on Linux hosts using the automated one-line installer, manual systemd service configuration, Docker, or Docker Compose.
 
-> **Release status:** sito **2.0.1 is the current patch release**. It corrects
-> the checked-in Compose image pins and release metadata only; there are **no
-> resolver, API, configuration, database or HA behavior changes**, and the
-> runtime source is unchanged at `c4833dc`. The 2.0.1 image digest and its
-> scan/sign/SBOM evidence will be recorded by the 2.0.1 H10 run. **H2 remains
-> the 2026-12-03 release-owner waiver, not green**, so no continuous soak is
-> claimed; H4 remains **PASS WITH RESIDUALS**.
+> **Release status:** sito **2.0.1 is the published current patch release**
+> ([GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.1),
+> published `2026-12-04T10:50:10Z`, repository latest). The annotated tag
+> `v2.0.1` peels to `7872ccc`; `main` is `198b50e` (the merge of PR #36), and
+> the runtime source is unchanged at `c4833dc`. 2.0.1 changes the checked-in
+> Compose image pins, release metadata and the runtime base; there are **no
+> resolver, API, configuration, database or HA behavior changes**. H10 run 47318101852 and
+> hosted E5 run 47320021140 succeeded. The published image
+> `sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`
+> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; the version (`2.0.1`),
+> minor (`2.0`) and `latest` tags all resolve to it; the Trivy 0.67.0 scan found
+> no fixed HIGH/CRITICAL finding on any platform, and the keyless signature,
+> SLSA provenance and SPDX SBOM attestation are present. The image is built on
+> digest-pinned `debian:13.8-slim` with current OpenSSL/libzstd security updates
+> instead of the 2.0.0 distroless base; it remains nonroot with the same
+> entrypoint, healthcheck, ports and volume, but is larger and includes a shell.
+> The first H10 attempt was not clean: run 47304618259 failed the scan on the
+> distroless `libssl3t64` 3.5.9 after pushing the version, minor (`2.0`) and
+> `latest` tags to `dde46638...`; PR #36 moved the base, the tag was force-moved
+> to `7872ccc`, and the successful rerun repointed all three tags to
+> `7302d6...`. **H2 remains the 2026-12-03 release-owner waiver, not green**,
+> so no continuous soak is claimed; H4 remains **PASS WITH RESIDUALS**; H1/H2
+> were not rerun for 2.0.1.
 >
 > **2.0.0 remains the previous release** (published 2026-12-04): the
 > [GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0)
@@ -16,8 +32,9 @@ This guide covers deploying **sito** on Linux hosts using the automated one-line
 > `c4833dc`. H10 run 47247375431 and hosted E5 run 47248855337 succeeded, and
 > image
 > `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
-> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; `latest` and `2.0.0`
-> resolved to it at publication. `1.9.5` remains available as the previous
+> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; at publication,
+> `latest`, `2.0.0` and the then-current minor tag `2.0` resolved to it.
+> `1.9.5` remains available as the previous
 > stable line. The first H10 attempt failed on `libzstd1` CVE-2026-124851 after
 > pushing image tags before the scan; `9bc224f`/`f1d5c0a` fixed it and the final
 > image passed. Final CI, installer/upgrade/archive/Docker E2E, the local and
@@ -752,8 +769,9 @@ single-node file; this block mirrors its ports, named volumes and hardening.
 ```yaml
 services:
   sito:
-    # Current 2.0.1 patch release. Its multi-arch digest is recorded after the
-    # 2.0.1 H10 run; pin that digest as well for reproducible deploys:
+    # Current 2.0.1 patch release. Pin the published multi-arch digest for
+    # reproducible deploys:
+    #   ghcr.io/kubaeror/sito-dns:2.0.1@sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af
     image: ghcr.io/kubaeror/sito-dns:2.0.1
     cap_add:
       - NET_BIND_SERVICE
@@ -789,7 +807,8 @@ volumes:
 
 > **Checked-in Compose pin.** The repository's `docker-compose.yml` and
 > `docker-compose.ha.yml` pin `ghcr.io/kubaeror/sito-dns:2.0.1`. Pin the
-> published 2.0.1 digest (recorded after the H10 run) for reproducible deploys.
+> published 2.0.1 digest `sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`
+> for reproducible deploys.
 
 The `--setup-fallback` healthcheck flag keeps the container healthy while the
 first-boot wizard is active; once setup completes the DNS probe must succeed, so
@@ -857,8 +876,7 @@ For reproducible deploys, pin the published digest as well as the tag:
 docker buildx imagetools inspect ghcr.io/kubaeror/sito-dns:2.0.1 \
   --format '{{.Manifest.Digest}}'
 # then set:
-#   image: ghcr.io/kubaeror/sito-dns:2.0.1@sha256:<2.0.1-digest>
-# The 2.0.1 digest is recorded after the 2.0.1 H10 run.
+#   image: ghcr.io/kubaeror/sito-dns:2.0.1@sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af
 ```
 
 A digest cannot be moved by retagging, so upgrades become an explicit edit. The
