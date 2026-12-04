@@ -193,19 +193,52 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' || needs.changes.outputs.force == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
+    env:
+      # Floor is deliberately a little below the measured workspace coverage
+      # (88.2% lines on the WP-1.9 host) so ordinary platform differences do
+      # not flake, while a real coverage regression still fails. Raise it via
+      # the repository variable as coverage improves.
+      MIN_LINE_COVERAGE: ${{ vars.MIN_LINE_COVERAGE || '85' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: 1.99.1
+          components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Run tests
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: cargo-llvm-cov@0.9.1
+      - name: Run tests with coverage
         env:
           # The OpenAPI export test writes docs/openapi.json only when this is
           # set; the diff below then verifies the committed spec is current.
           SITO_UPDATE_OPENAPI: "1"
-        run: cargo test --workspace --all-features --locked
+        run: |
+          set -o pipefail
+          # A clean checkout has no target/ yet; cargo-llvm-cov creates its own
+          # instrumented target dir, so tee would fail before the first build.
+          mkdir -p target
+          cargo llvm-cov --workspace --all-features --locked \
+            --summary-only \
+            --fail-under-lines "${MIN_LINE_COVERAGE}" \
+            | tee target/llvm-cov-summary.txt
+      - name: Run doctests
+        run: cargo test --workspace --all-features --locked --doc
+      - name: Generate the LCOV report
+        if: always()
+        run: cargo llvm-cov report --lcov --output-path target/lcov.info
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ github.run_id }}
+          path: |
+            target/lcov.info
+            target/llvm-cov-summary.txt
+          if-no-files-found: warn
       - name: Verify the embedded catalog and pin are current
         run: python3 scripts/generate-catalog.py --check
       - name: Verify docs/openapi.json is up to date
@@ -360,53 +393,6 @@ jobs:
         run: bash scripts/check-runtime-layering.sh
       - name: Check for unused dependencies (compiled targets)
         run: cargo +nightly-2026-11-04 udeps --workspace --all-targets --all-features
-
-  coverage:
-    name: coverage
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.force == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      # Floor is deliberately a little below the measured workspace coverage
-      # (88.2% lines on the WP-1.9 host) so ordinary platform differences do
-      # not flake, while a real coverage regression still fails. Raise it via
-      # the repository variable as coverage improves.
-      MIN_LINE_COVERAGE: ${{ vars.MIN_LINE_COVERAGE || '85' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
-        with:
-          toolchain: 1.99.1
-          components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: coverage
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
-        with:
-          tool: cargo-llvm-cov@0.9.1
-      - name: Measure line coverage
-        run: |
-          set -o pipefail
-          # A clean checkout has no target/ yet; cargo-llvm-cov creates its own
-          # instrumented target dir, so tee would fail before the first build.
-          mkdir -p target
-          cargo llvm-cov --workspace --all-features --locked \
-            --summary-only \
-            --fail-under-lines "${MIN_LINE_COVERAGE}" \
-            | tee target/llvm-cov-summary.txt
-      - name: Generate the LCOV report
-        run: cargo llvm-cov report --lcov --output-path target/lcov.info
-      - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-${{ github.run_id }}
-          path: |
-            target/lcov.info
-            target/llvm-cov-summary.txt
-          if-no-files-found: warn
 
   openapi:
     name: openapi
@@ -573,7 +559,7 @@ jobs:
   ci-gate:
     name: ci-gate
     if: always()
-    needs: [changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, coverage, ha-matrix, defaults]
+    needs: [changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, ha-matrix, defaults]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

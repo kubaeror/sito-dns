@@ -268,14 +268,31 @@ expect_job_match "${CI}" "docs-check" "needs.changes.outputs.code == 'true'" "do
 expect_match "${CI}" '^  bench-build:' "CI has a benchmark compile job"
 expect_match "${CI}" '^  fuzz-build:' "CI has a fuzz target build job"
 expect_match "${CI}" '^  hygiene:' "CI has a machete/udeps job"
-expect_match "${CI}" '^  coverage:' "CI has a coverage job"
+expect_absent "${CI}" '^  coverage:' "the coverage job is merged into test"
+expect_job_match "${CI}" "test" 'cargo llvm-cov --workspace --all-features --locked' "test measures coverage"
+# Pin the whole coverage wiring, not just the command: a renamed or unpinned
+# installer, a dropped toolchain component, or a hardcoded lower floor must
+# fail this policy test.
+expect_job_match "${CI}" "test" 'components: llvm-tools-preview' "test installs the coverage toolchain components"
+expect_step_match "${CI}" "Install cargo-llvm-cov" 'uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2' "test pins the cargo-llvm-cov installer action"
+expect_step_match "${CI}" "Install cargo-llvm-cov" 'tool: cargo-llvm-cov@0\.9\.1' "test pins cargo-llvm-cov 0.9.1"
+expect_job_match "${CI}" "test" 'MIN_LINE_COVERAGE: \$\{\{ vars\.MIN_LINE_COVERAGE \|\| '\''85'\'' \}\}' "test wires the floor to the repository variable with an 85 default"
+expect_step_match "${CI}" "Run tests with coverage" '--fail-under-lines "\$\{MIN_LINE_COVERAGE\}"' "test enforces the floor from MIN_LINE_COVERAGE"
+expect_step_match "${CI}" "Run doctests" 'cargo test --workspace --all-features --locked --doc' "test still runs doctests"
+expect_step_match "${CI}" "Generate the LCOV report" '^        if: always\(\)$' "the LCOV report runs even when tests fail"
+expect_step_match "${CI}" "Generate the LCOV report" 'cargo llvm-cov report --lcov --output-path target/lcov\.info' "the LCOV report is written to target/lcov.info"
+expect_step_match "${CI}" "Upload coverage report" '^        if: always\(\)$' "the coverage upload runs even when tests fail"
+expect_step_match "${CI}" "Upload coverage report" 'name: coverage-\$\{\{ github\.run_id \}\}' "the artifact keeps the coverage-<run_id> name"
+expect_step_match "${CI}" "Upload coverage report" 'target/lcov\.info' "the artifact includes the LCOV report"
+expect_step_match "${CI}" "Upload coverage report" 'target/llvm-cov-summary\.txt' "the artifact includes the coverage summary"
+expect_step_match "${CI}" "Upload coverage report" 'if-no-files-found: warn' "a missing coverage artifact does not fail the job"
 expect_match "${CI}" '^  ha-matrix:' "CI has a no-HA/HA feature matrix job"
 expect_job_match "${CI}" "ha-matrix" 'cargo tree -p sito -p sito-api -p sito-test --no-default-features' "the HA matrix asserts the default workspace crates are HA-free"
-expect_match "${CI}" 'needs: \[changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, coverage, ha-matrix, defaults\]' "ci-gate requires the merged jobs"
+expect_match "${CI}" 'needs: \[changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, ha-matrix, defaults\]' "ci-gate requires the merged jobs"
 # Every gate name still exists as a job after the dedup; `ci-gate` remains the
 # single required check.
 for gate in changes clippy test build openapi contrib docs-check container-check \
-    security-check bench-build fuzz-build hygiene coverage ha-matrix defaults ci-gate; do
+    security-check bench-build fuzz-build hygiene ha-matrix defaults ci-gate; do
     expect_match "${CI}" "^  ${gate}:" "required job ${gate} still exists"
 done
 expect_match "${CI}" 'cargo bench --workspace --all-features --locked --no-run' "CI compiles the benches"
