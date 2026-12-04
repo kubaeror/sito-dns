@@ -10,7 +10,7 @@ benchmarks, the action pin policy, and the monthly runner-minute budget.
 
 | Workflow | File | Triggers | Purpose |
 |---|---|---|---|
-| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test` (workspace tests, the coverage floor and the LCOV artifact), the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps/layering), and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
+| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test` (workspace tests, doctests, the coverage floor and the LCOV artifact), the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps/layering), and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
 | **Docs** | `docs.yml` | `workflow_call` from CI, `push` to `main` on docs/workflow paths, `workflow_dispatch` | Runs the configuration-reference nested/default/type/map check, the migration-guide breaking-change check, the internal Markdown link checker, the P0/P1 test-matrix name check, and the pinned `actionlint` container for `.github/workflows/**`. |
 | **Container** | `container.yml` | `workflow_call` from CI and Weekly, `push` to `main` on container paths, `workflow_dispatch` | Validates both Compose files, builds/smoke-tests the development `Dockerfile`, and builds `Dockerfile.release` with stub binaries. |
 | **Security** | `security.yml` | `workflow_call` from CI and Weekly, `push` to `main`, `workflow_dispatch` | Runs `cargo-deny check`. |
@@ -40,7 +40,7 @@ part of the required `ci-gate` check, not separate advisory workflows.
 | Change | Lanes that run |
 |---|---|
 | Docs only (`docs/**`, `**/*.md`, `LICENSE`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates) | `ci.yml`: `changes`, `docs-check`, `security-check`, `ci-gate`. `docs-check` calls `docs.yml`, which runs `meta` (config-reference nested/default/type/map checks when the reference or checker changes; the migration-guide breaking-change check; the internal link check over the repository's tracked Markdown; and the P0/P1 test-matrix name check). `security-check` calls `security.yml` (`cargo-deny`) on every PR/merge group, including docs-only changes. No Rust or Docker lanes. The `docs/openapi.json` exception below runs `openapi`. |
-| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `clippy` (including `cargo fmt --all --check`), `test` (including the `cargo llvm-cov` measurement and LCOV upload), `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `docs-check` (the config-reference and test-matrix checkers run once here), `security-check`, `ci-gate`. |
+| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `clippy` (including `cargo fmt --all --check`), `test` (including the `cargo llvm-cov` measurement, doctests and LCOV upload), `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `docs-check` (the config-reference and test-matrix checkers run once here), `security-check`, `ci-gate`. |
 | OpenAPI spec only (`docs/openapi.json` without crate changes) | `ci.yml`: `changes`, `openapi`, `ci-gate`; `docs-check` also runs because the path is under `docs/`. |
 | API crate (`crates/sito-api/**`) | Full code lane. `openapi` is skipped because `test` already regenerates and diffs the spec. |
 | Contrib/scripts (`contrib/**`, `scripts/**`) | `ci.yml`: `changes`, `contrib`, `ci-gate`. `contrib` runs `shellcheck` on the installer and release helpers, the AdGuard converter fixture test, the offline archived-installer wiring test (`scripts/test-installer-archive-e2e.sh`), and the release-helper tests. The network archive E2E is not run here. The `test` lane runs the fuzz-manifest and benchmark-regression script tests when `scripts/**` changes. |
@@ -94,10 +94,10 @@ Four dependency-free Python checks protect the docs contract:
 | `scripts/check_markdown_links.py --github` | Every repository-local Markdown link and heading anchor resolves. External URLs are never fetched, so the check is deterministic. | — |
 | `scripts/check_test_matrix.py --github` | Every backticked named test, script and workflow in the "Named test / check" column of `docs/audit6-test-matrix.md` still resolves. A renamed test or deleted script cannot silently turn a P0/P1 security claim into prose. | `python3 scripts/test_check_test_matrix.py` (missing test, missing path, ignored identifier, annotation shape). |
 
-The `test` lane runs the configuration-reference checker and its fixtures on
-code changes; the `docs` lane runs it when the reference or checker changes and
-runs the migration, link and test-matrix checks on every docs change. All four
-are cheap enough to also run locally before pushing.
+The `docs-check` lane runs the configuration-reference checker and its
+fixtures for code changes as well as when the reference or checker changes,
+and runs the migration, link and test-matrix checks on every docs change. All
+four are cheap enough to also run locally before pushing.
 
 The migration checker only validates IDs that already exist in the public API
 diff. It cannot infer that a new change is breaking: when adding one, assign a
@@ -317,9 +317,11 @@ lowering it needs a reviewed reason.
 The `test` lane owns the measurement, the floor, the explicit doctest step and
 the `coverage-${{ github.run_id }}` LCOV artifact. `cargo llvm-cov` does not run
 doctests, so the lane runs `cargo test --workspace --all-features --locked --doc`
-separately. The LCOV report is generated and uploaded with `if: always()`, so
-`target/lcov.info` and the summary text are available on every run, including
-failures, and a regression can be inspected without re-running.
+separately. The LCOV report step and the artifact upload both run with
+`if: always()`, and the upload uses `if-no-files-found: warn`. The summary text
+is always teed to `target/llvm-cov-summary.txt`; `target/lcov.info` is present
+whenever the instrumented run produced profile data, so a regression can usually
+be inspected without re-running.
 
 `hygiene` installs `cargo-machete` and `cargo-udeps` at pinned versions.
 `cargo-machete` checks the declared dependency edges; `cargo-udeps` compiles
@@ -329,8 +331,9 @@ runs `bash scripts/check-runtime-layering.sh`, which fails if `sito-runtime`
 reaches `sito-transport` through normal dependencies.
 
 The Prometheus exposition parser check is not a separate job: it is an
-integration test in `sito-stats`, so `cargo test` in the `test` lane runs it
-on every code change. See `crates/sito-stats/tests/prometheus_exposition.rs`.
+integration test in `sito-stats`, so the `cargo llvm-cov` run in the `test` lane
+executes it on every code change. See
+`crates/sito-stats/tests/prometheus_exposition.rs`.
 
 Before Phase 3 the scheduled `fuzz.yml` matrix was invalid and scheduled runs
 did not execute. The workflow now builds a target × shard matrix in a
@@ -695,7 +698,7 @@ roughly 45–70 billed minutes per day. The PR-side rework still saves the
 minutes it did before; it is not the source of the increase. 3,400 is the review
 threshold: a month at or above it should be investigated. With a merge queue
 enabled, each code PR also runs the heavy code lane in the merge group, adding
-roughly 20–25 minutes per PR, so re-evaluate the budget before enabling one. It
+roughly 30–40 minutes per PR, so re-evaluate the budget before enabling one. It
 is a planning target, not a GitHub-enforced limit.
 
 Operating levers if the budget must stay lower:
