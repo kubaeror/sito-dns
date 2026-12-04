@@ -1,7 +1,8 @@
 # Configuration Reference
 
-This document is the exhaustive configuration reference for **sito v2.0.0**
-(the 2.0.0 final tree; the workspace version is `2.0.0`).
+This document is the exhaustive configuration reference for **sito v2.0.1**
+(the 2.0.1 patch tree; the workspace version is `2.0.1`). The configuration
+schema is unchanged from 2.0.0.
 
 > **Config v2 is frozen at WP-1.3.** `config_version = 2` is the default and
 > the only version accepted by startup, `check-config`, API writes, restore and

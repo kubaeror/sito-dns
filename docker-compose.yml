@@ -1,10 +1,10 @@
 services:
   sito:
     # Production default: a pinned release tag. For reproducible deploys pin
-    # the digest as well (ghcr.io/kubaeror/sito-dns:1.9.5@sha256:<digest>).
+    # the digest as well (ghcr.io/kubaeror/sito-dns:2.0.1@sha256:<digest>).
     # To run a locally built image during development, layer the build override:
     #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-    image: ghcr.io/kubaeror/sito-dns:1.9.5
+    image: ghcr.io/kubaeror/sito-dns:2.0.1
     # The image entrypoint first migrates an existing v1 config.toml (0600
     # .v1.bak, check-config, original restored on failure), then runs the
     # explicit `sito db migrate` path before the server when

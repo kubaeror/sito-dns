@@ -2,20 +2,27 @@
 
 This guide covers deploying **sito** on Linux hosts using the automated one-line installer, manual systemd service configuration, Docker, or Docker Compose.
 
-> **Release status:** sito **2.0.0 is published** (2026-12-04). The
-> [GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0) is
-> public and latest; tag `v2.0.0` -> `f1d5c0a`, `main` `2446053`, runtime source
-> `c4833dc`. H10 run 47247375431 and hosted E5 run 47248855337 succeeded. The
+> **Release status:** sito **2.0.1 is the current patch release**. It corrects
+> the checked-in Compose image pins and release metadata only; there are **no
+> resolver, API, configuration, database or HA behavior changes**, and the
+> runtime source is unchanged at `c4833dc`. The 2.0.1 image digest and its
+> scan/sign/SBOM evidence will be recorded by the 2.0.1 H10 run. **H2 remains
+> the 2026-12-03 release-owner waiver, not green**, so no continuous soak is
+> claimed; H4 remains **PASS WITH RESIDUALS**.
+>
+> **2.0.0 remains the previous release** (published 2026-12-04): the
+> [GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0)
+> points at tag `v2.0.0` -> `f1d5c0a`, `main` `2446053`, runtime source
+> `c4833dc`. H10 run 47247375431 and hosted E5 run 47248855337 succeeded, and
 > image
 > `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
 > covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; `latest` and `2.0.0`
-> both resolve to it, and `1.9.5` remains available as the previous stable line.
-> The first H10 attempt failed on `libzstd1` CVE-2026-124851 after pushing image
-> tags before the scan; `9bc224f`/`f1d5c0a` fixed it and the final image passed.
-> Final CI, installer/upgrade/archive/Docker E2E, the local and hosted
-> root-gated HA lanes, benchmark, H1 and the H4 delta (PASS WITH RESIDUALS) are
-> green on the release tree; **H2 is waived by the release owner on 2026-12-03,
-> not green**, so no continuous soak is claimed. The pre-hardening `a9b0928`
+> resolved to it at publication. `1.9.5` remains available as the previous
+> stable line. The first H10 attempt failed on `libzstd1` CVE-2026-124851 after
+> pushing image tags before the scan; `9bc224f`/`f1d5c0a` fixed it and the final
+> image passed. Final CI, installer/upgrade/archive/Docker E2E, the local and
+> hosted root-gated HA lanes, benchmark, H1 and the H4 delta (PASS WITH
+> RESIDUALS) are green on the release tree. The pre-hardening `a9b0928`
 > evidence is historical. The claim matrix labels historical evidence
 > separately. The only deferred scope is maintained external parental/service
 > data, per the [2.0 claim matrix](2.0-claim-matrix.md); structural debt is in
@@ -37,15 +44,16 @@ Linux-only.
 ## Network Exposure and Firewall
 
 **Read this before the host is reachable from an untrusted network.** These are
-LAN defaults, not internet-safe defaults. The 1.9.5 line and the 2.0.0 line
+LAN defaults, not internet-safe defaults. The 1.9.5 line and the 2.0 line
 differ in the admin default:
 
 * **1.9.5 (previous stable):** `web.bind` defaults to `0.0.0.0`, the admin UI
   is served over plain HTTP, and port `8080` accepts setup and login requests
   from every reachable source. There is no TLS in the admin listener itself.
-* **2.0.0 (current stable):** `web.bind` defaults to `127.0.0.1` (the
-  config v2 safe default). Existing v1 configurations migrated without
-  `--adopt-safe-defaults` keep their old bind, including `0.0.0.0`.
+* **2.0.1 (current patch; same config v2 defaults as 2.0.0):** `web.bind`
+  defaults to `127.0.0.1` (the config v2 safe default). Existing v1
+  configurations migrated without `--adopt-safe-defaults` keep their old bind,
+  including `0.0.0.0`.
 * **Both lines:** `dns.bind` defaults to `["0.0.0.0", "::"]`. 2.0 adds the
   ADR-0011 source-address ACL, but its typed default is `default_policy =
   "allow"` so upgrades are unchanged. Only a fresh install completed through the
@@ -140,9 +148,9 @@ manually and supervise it with your init system.
 
 ```bash
 # Download and inspect the installer from the tag you intend to run.
-curl -fsSL https://raw.githubusercontent.com/kubaeror/sito-dns/v2.0.0/contrib/install.sh -o sito-install.sh
+curl -fsSL https://raw.githubusercontent.com/kubaeror/sito-dns/v2.0.1/contrib/install.sh -o sito-install.sh
 sed -n '1,120p' sito-install.sh
-sudo SITO_VERSION=2.0.0 bash sito-install.sh
+sudo SITO_VERSION=2.0.1 bash sito-install.sh
 ```
 
 The installer automatically:
@@ -160,8 +168,8 @@ The installer automatically:
 
 ### 1.1 The 2.0 line
 
-The one-line installer and published container tags above install the stable
-**2.0.0** release. A source build from the `v2.0.0` tag produces the same
+The one-line installer and published container tags above install the current
+**2.0.1** patch release. A source build from the `v2.0.1` tag produces the same
 feature set:
 
 ```bash
@@ -381,8 +389,9 @@ sudo setcap 'cap_net_bind_service=+ep' /usr/local/bin/sito
 >   LAN-only firewall in this guide does not open 8080; use the SSH tunnel
 >   (`ssh -L 8080:127.0.0.1:8080 user@server`) or the temporary LAN-scoped rule
 >   while completing setup.
-> * **2.0.0 (current stable; config v2):** the safe default is
->   `web.bind = "127.0.0.1"`, so the setup-pending wizard is **loopback-only too**.
+> * **2.0.1 (current patch; config v2, unchanged from 2.0.0):** the safe
+>   default is `web.bind = "127.0.0.1"`, so the setup-pending wizard is
+>   **loopback-only too**.
 >   Use an SSH tunnel/port-forward (`ssh -L 8080:127.0.0.1:8080 user@server`),
 >   or explicitly configure a non-loopback `web.bind` for the setup window if
 >   you accept the LAN exposure.
@@ -557,7 +566,7 @@ sudo systemctl start sito
 
 # Option B: re-run the installer (SITO_VERSION pins a release)
 # The installer stops the service, replaces the binary atomically, and starts it.
-sudo SITO_VERSION=2.0.0 bash contrib/install.sh
+sudo SITO_VERSION=2.0.1 bash contrib/install.sh
 ```
 
 Without `--config`, the CLI prefers an existing `/etc/sito/config.toml` and
@@ -674,7 +683,7 @@ docker run -d \
   -p 127.0.0.1:8080:8080 \
   -v /opt/sito/config:/etc/sito \
   -v sito-data:/var/lib/sito \
-  ghcr.io/kubaeror/sito-dns:2.0.0
+  ghcr.io/kubaeror/sito-dns:2.0.1
 ```
 
 The image defines a healthcheck that probes DNS on the configured port and only
@@ -743,9 +752,9 @@ single-node file; this block mirrors its ports, named volumes and hardening.
 ```yaml
 services:
   sito:
-    # Published 2.0.0 release. Pin the digest as well for reproducible deploys:
-    # ghcr.io/kubaeror/sito-dns:2.0.0@sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb
-    image: ghcr.io/kubaeror/sito-dns:2.0.0
+    # Current 2.0.1 patch release. Its multi-arch digest is recorded after the
+    # 2.0.1 H10 run; pin that digest as well for reproducible deploys:
+    image: ghcr.io/kubaeror/sito-dns:2.0.1
     cap_add:
       - NET_BIND_SERVICE
     security_opt:
@@ -779,9 +788,8 @@ volumes:
 ```
 
 > **Checked-in Compose pin.** The repository's `docker-compose.yml` and
-> `docker-compose.ha.yml` still pin `1.9.5` in this release tree; set `image:`
-> to `ghcr.io/kubaeror/sito-dns:2.0.0` (or the published digest above) before
-> deploying 2.0.
+> `docker-compose.ha.yml` pin `ghcr.io/kubaeror/sito-dns:2.0.1`. Pin the
+> published 2.0.1 digest (recorded after the H10 run) for reproducible deploys.
 
 The `--setup-fallback` healthcheck flag keeps the container healthy while the
 first-boot wizard is active; once setup completes the DNS probe must succeed, so
@@ -841,15 +849,16 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 > container and publish the admin port only on loopback
 > (`127.0.0.1:8080:8080`) with an SSH tunnel or TLS reverse proxy in front.
 > Publishing `8080:8080` exposes the plain-HTTP admin UI on every host
-> interface. Pin the image tag (`2.0.0`) instead of `latest` in production.
+> interface. Pin the image tag (`2.0.1`) instead of `latest` in production.
 
 For reproducible deploys, pin the published digest as well as the tag:
 
 ```bash
-docker buildx imagetools inspect ghcr.io/kubaeror/sito-dns:2.0.0 \
+docker buildx imagetools inspect ghcr.io/kubaeror/sito-dns:2.0.1 \
   --format '{{.Manifest.Digest}}'
 # then set:
-#   image: ghcr.io/kubaeror/sito-dns:2.0.0@sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb
+#   image: ghcr.io/kubaeror/sito-dns:2.0.1@sha256:<2.0.1-digest>
+# The 2.0.1 digest is recorded after the 2.0.1 H10 run.
 ```
 
 A digest cannot be moved by retagging, so upgrades become an explicit edit. The
@@ -871,7 +880,7 @@ networks:
 
 services:
   sito-master:
-    image: ghcr.io/kubaeror/sito-dns:2.0.0
+    image: ghcr.io/kubaeror/sito-dns:2.0.1
     container_name: sito-master
     cap_add: [NET_BIND_SERVICE]
     security_opt: [no-new-privileges:true]
@@ -890,7 +899,7 @@ services:
       retries: 3
 
   sito-slave:
-    image: ghcr.io/kubaeror/sito-dns:2.0.0
+    image: ghcr.io/kubaeror/sito-dns:2.0.1
     container_name: sito-slave
     cap_add: [NET_BIND_SERVICE]
     security_opt: [no-new-privileges:true]
@@ -1021,19 +1030,19 @@ If you only downloaded one archive, verify its per-archive checksum instead
 (the `.sha256` filename matches the archive):
 
 ```bash
-sha256sum -c sito-v2.0.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c sito-v2.0.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 ### 6.2 cosign signature (keyless)
 
 ```bash
 cosign verify-blob \
-  --certificate sito-v2.0.0-x86_64-unknown-linux-gnu.tar.gz.pem \
-  --signature   sito-v2.0.0-x86_64-unknown-linux-gnu.tar.gz.sig \
+  --certificate sito-v2.0.1-x86_64-unknown-linux-gnu.tar.gz.pem \
+  --signature   sito-v2.0.1-x86_64-unknown-linux-gnu.tar.gz.sig \
   --certificate-identity-regexp \
       '^https://github.com/kubaeror/sito-dns/\.github/workflows/release\.yml@refs/tags/.*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  sito-v2.0.0-x86_64-unknown-linux-gnu.tar.gz
+  sito-v2.0.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 The identity pins the artifact to this repository's release workflow and the

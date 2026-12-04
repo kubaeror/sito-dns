@@ -1,12 +1,29 @@
 # Release and container image verification
 
-This page is the explicit gate checklist for the `v2.0.0` release and the
-commands to verify a published release and image. The
+This page is the explicit gate checklist for the `v2.0.1` patch (prepared,
+pending H10) and the published `v2.0.0` release, with the commands to verify a
+published release and image. The
 [2.0 release gate checklist](#20-release-gate-checklist) names every gate, its
 workflow or lane, the required evidence, the pass condition and the release
 candidate at which it must be green; the sections after it hold the exact
 commands and expected output. Releases are triggered by pushing a `v*` tag;
 `workflow_dispatch` publishing is intentionally not supported.
+
+## 2.0.1 patch release (prepared; H10 pending)
+
+**Status: PREPARED — not published.** 2.0.1 is the current patch release. It
+changes only the checked-in Compose image pins
+(`ghcr.io/kubaeror/sito-dns:2.0.1`) and release metadata: workspace and internal
+path versions, `Cargo.lock`, the
+OpenAPI `info.version` snapshot, `docs/release-notes-2.0.1.md`, and the
+current-release documentation. There are **no resolver, API, configuration,
+database or HA behavior changes**; the runtime source remains `c4833dc`.
+
+The 2.0.1 image digest, vulnerability scan, signature/attestation and SBOM
+evidence are **to be recorded by the 2.0.1 H10 run**; the H10 commands below
+apply unchanged with `RELEASE_TAG=v2.0.1`. H2 remains the **2026-12-03
+release-owner waiver, not green**, and H4 remains **PASS WITH RESIDUALS**. The
+2.0.0 record below is historical and unchanged.
 
 ## Published 2.0.0 release (2026-12-04)
 
