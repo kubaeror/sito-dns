@@ -5,6 +5,34 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [2.0.1] - 2026-12-04
+
+### Release
+
+- **Prepared.** 2.0.1 is the current patch release; publication, the image
+  digest and the scan/sign/SBOM evidence will be recorded by the 2.0.1 H10 run.
+  2.0.0 remains the previous release (`v2.0.0` -> `f1d5c0a`, runtime `c4833dc`,
+  image `sha256:752121...`). H2 remains the **2026-12-03 release-owner waiver,
+  not green**; H4 remains **PASS WITH RESIDUALS**.
+
+### Fixed
+
+- Correct the checked-in Compose defaults. `docker-compose.yml` and
+  `docker-compose.ha.yml` (including the commented optional second slave) now
+  pin `ghcr.io/kubaeror/sito-dns:2.0.1` instead of `1.9.5`, so deploying the 2.0
+  line no longer requires a manual image edit.
+
+### Changed
+
+- Bump the workspace version and every internal `[workspace.dependencies]` path
+  version to 2.0.1, refresh `Cargo.lock` and the OpenAPI `info.version`
+  snapshot, and add `docs/release-notes-2.0.1.md`. README, installation,
+  migration and release-verification docs now identify 2.0.1 as the current
+  patch and 2.0.0 as the previous release. The 2.0.1 tree carries `9bc224f`
+  (distroless base refresh for `libzstd1` CVE-2026-124851) and `f1d5c0a`
+  (artifact-E2E runtime pin); there are no resolver/API/config/DB/HA behavior
+  changes.
+
 ## [2.0.0] - 2026-12-04
 
 ### Release
