@@ -1,6 +1,20 @@
 # syntax=docker/dockerfile:1
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+# Runtime base is Debian 13.8-slim with current security updates. The pinned
+# distroless cc-debian13 image still carries libssl 3.5.9, whose fixed HIGH
+# CVEs cannot be upgraded without rebuilding the distroless image; Debian slim
+# lets this image install 3.5.10 and keep the same nonroot/read-only layout.
+FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ENV DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
+RUN set -eux; \
+    apt-get update; \
+    apt-get -y upgrade; \
+    apt-get install -y --no-install-recommends libgcc-s1; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd -g 65532 nonroot; \
+    useradd -u 65532 -g 65532 -M -s /usr/sbin/nologin nonroot; \
+    mkdir -p /var/lib/sito /etc/sito; \
+    chown 65532:65532 /var/lib/sito /etc/sito
 COPY --from=binaries --chmod=0755 /${TARGETARCH}/sito /usr/bin/sito
 COPY --chown=65532:65532 prebuilt/empty/ /var/lib/sito/
 COPY --chown=65532:65532 prebuilt/empty/ /etc/sito/
@@ -9,8 +23,8 @@ EXPOSE 53/udp 53/tcp 853/tcp 853/udp 443/tcp 443/udp 8080/tcp 8953/tcp
 VOLUME ["/var/lib/sito"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/usr/bin/sito", "--config", "/etc/sito/config.toml", "healthcheck", "--setup-fallback"]
-# The runtime is distroless and has no shell, so the entrypoint is the binary
-# in its hidden `--container-entrypoint` mode: it first migrates an existing v1
+# The entrypoint is the binary in its hidden `--container-entrypoint` mode:
+# it first migrates an existing v1
 # config.toml (0600 .v1.bak, check-config, original owner/mode/xattrs and bytes
 # restored on failure), then runs the explicit `sito db migrate` path when
 # <server.data_dir>/stats.db already exists, then starts the server. Set

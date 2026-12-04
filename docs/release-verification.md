@@ -195,7 +195,7 @@ Consequences:
 The container image is built from the already-built release binaries through
 `Dockerfile.release` (`binaries=./prebuilt`); no Rust compilation happens in the
 image pipeline. Artifact E2E executes all three architectures in the pinned
-`cc-debian13` runtime with QEMU for arm64 and armv7.
+`debian:13.8-slim` runtime with QEMU for arm64 and armv7.
 
 ### Release-gate check lookup
 

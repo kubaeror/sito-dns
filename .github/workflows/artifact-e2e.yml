@@ -42,7 +42,7 @@ jobs:
         armv7-unknown-linux-gnueabihf
       # Same runtime base as Dockerfile.release: the archive must run there.
       # Checked against Dockerfile.release below so the two cannot drift.
-      RUNTIME_IMAGE: gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+      RUNTIME_IMAGE: debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
     steps:
       - name: Resolve the release tag
         id: release
@@ -80,8 +80,8 @@ jobs:
           fi
           # Anchor to a real `FROM` line carrying a full digest so a commented
           # or unrelated reference cannot satisfy the check.
-          if ! grep -Eq '^FROM gcr\.io/distroless/cc-debian13:nonroot@sha256:[0-9a-f]{64}$' Dockerfile.release; then
-            echo "::error::Dockerfile.release has no pinned distroless runtime FROM line"
+          if ! grep -Eq '^FROM debian:13\.8-slim@sha256:[0-9a-f]{64}$' Dockerfile.release; then
+            echo "::error::Dockerfile.release has no pinned Debian runtime FROM line"
             exit 1
           fi
           if ! grep -Fxq "FROM ${RUNTIME_IMAGE}" Dockerfile.release; then
