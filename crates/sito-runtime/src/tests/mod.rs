@@ -924,3 +924,24 @@ async fn test_commit_stage_failure_publishes_nothing() {
         "the old filter must remain active"
     );
 }
+
+#[test]
+fn tls_error_is_core_owned_and_apply_error_display_is_unchanged() {
+    let error = sito_core::error::TlsError::Config("listener rebind failed".to_string());
+    let apply: crate::ApplyError = error.into();
+    assert_eq!(
+        apply.to_string(),
+        "TLS configuration error: listener rebind failed"
+    );
+
+    let error = sito_core::error::TlsError::Io {
+        path: "cert.pem".into(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+    };
+    let apply: crate::ApplyError = error.into();
+    assert_eq!(
+        apply.to_string(),
+        "I/O error reading TLS material from 'cert.pem': missing"
+    );
+    assert!(std::error::Error::source(&apply).is_some());
+}

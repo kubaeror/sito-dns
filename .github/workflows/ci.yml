@@ -356,6 +356,8 @@ jobs:
         run: cargo machete
       - name: Check test-only feature gates
         run: bash scripts/check-feature-gates.sh
+      - name: Check runtime layering
+        run: bash scripts/check-runtime-layering.sh
       - name: Check for unused dependencies (compiled targets)
         run: cargo +nightly-2026-11-04 udeps --workspace --all-targets --all-features
 
@@ -450,6 +452,7 @@ jobs:
             scripts/check-release-features.sh \
             scripts/test-release-features.sh \
             scripts/check-feature-gates.sh \
+            scripts/check-runtime-layering.sh \
             scripts/test-sqlite-advisory-pin.sh \
             scripts/test-compose-defaults.sh \
             scripts/test-systemd-hardening.sh \

@@ -3870,7 +3870,6 @@ dependencies = [
  "sito-filter",
  "sito-proto",
  "sito-rewrites",
- "sito-transport",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -3982,7 +3981,6 @@ dependencies = [
  "sito-proto",
  "sito-test-support",
  "socket2",
- "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-rustls",

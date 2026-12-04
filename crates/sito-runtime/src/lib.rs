@@ -29,11 +29,10 @@ use arc_swap::ArcSwap;
 use sito_cache::{DnsCache, PolicyEpoch};
 use sito_clients::{ClientRegistry, ClientsConfig};
 use sito_core::config::{CacheConfig, Config, DnsConfig, DnssecConfig};
-use sito_core::error::{ConfigError, UpstreamError};
+use sito_core::error::{ConfigError, TlsError, UpstreamError};
 use sito_dnssec::DnssecValidator;
 use sito_filter::{FilterSnapshot, GroupRuleSet, GroupSnapshots};
 use sito_rewrites::{RewriteTable, RewritesConfig};
-use sito_transport::TlsError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
