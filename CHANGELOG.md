@@ -28,10 +28,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   version to 2.0.1, refresh `Cargo.lock` and the OpenAPI `info.version`
   snapshot, and add `docs/release-notes-2.0.1.md`. README, installation,
   migration and release-verification docs now identify 2.0.1 as the current
-  patch and 2.0.0 as the previous release. The 2.0.1 tree carries `9bc224f`
-  (distroless base refresh for `libzstd1` CVE-2026-124851) and `f1d5c0a`
-  (artifact-E2E runtime pin); there are no resolver/API/config/DB/HA behavior
-  changes.
+  patch and 2.0.0 as the previous release.
+- Move the published runtime image from the pinned distroless
+  `cc-debian13` base to digest-pinned `debian:13.8-slim` with current security
+  upgrades. The distroless tag still carried OpenSSL 3.5.9, whose fixed HIGH
+  CVEs blocked the release scan; the Debian base installs 3.5.10 and the fixed
+  `libzstd1`. The image remains nonroot (uid/gid 65532) with the same
+  entrypoint, healthcheck, ports and volumes, but it is larger and includes a
+  shell. The artifact-E2E runtime pin follows the same base. There are no
+  resolver/API/config/DB/HA behavior changes.
 
 ## [2.0.0] - 2026-12-04
 

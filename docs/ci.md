@@ -495,7 +495,7 @@ compatibility requirement:
   symbols up to 2.39.
 - Ubuntu 26.04 ships **glibc 2.43**. Building the release on that image could
   link the binary against 2.43 symbols.
-- The release runtime image, `gcr.io/distroless/cc-debian13:nonroot`, ships
+- The release runtime image, digest-pinned `debian:13.8-slim`, ships
   **glibc 2.41**. The project's release binaries are expected to run on that
   image and on glibc 2.39-or-newer hosts.
 - A binary linked against 2.43 would fail to start on the 2.41 release image
@@ -569,7 +569,7 @@ The GitHub release is not public until `publish-release` runs. A failure in
 published assets without an image. The image is published only after the tag
 gate, the signed assets, the SBOM, and artifact E2E have all passed.
 
-### Release image: prebuilt binaries and `cc-debian13`
+### Release image: prebuilt binaries and `debian:13.8-slim`
 
 `Dockerfile.release` does not compile Rust. It copies the already-built
 release binary for the target architecture from a named build context:
@@ -579,19 +579,23 @@ binaries=./prebuilt  ->  /${TARGETARCH}/sito  ->  /usr/bin/sito
 ```
 
 `release.yml` extracts `sito-<tag>-<triple>.tar.gz` for each target into
-`prebuilt/{amd64,arm64,arm}/sito` before Buildx runs. Because nothing foreign
-is executed during the build, no QEMU is needed to assemble the multi-arch
-index.
+`prebuilt/{amd64,arm64,arm}/sito` before Buildx runs. The Rust binaries are not
+compiled under emulation. The Debian runtime stage does run `apt-get upgrade`,
+so the arm64 and armv7 stages use QEMU (`docker/setup-qemu-action`) during the
+image build.
 
-The runtime base is the pinned digest of
-`gcr.io/distroless/cc-debian13:nonroot`. It provides glibc 2.41 (enough for the
-2.39-built binaries), runs as uid/gid 65532, contains no shell or package
-manager, and keeps the same entrypoint, healthcheck, exposed ports, and
-`/var/lib/sito` volume as the development image. The same digest is pinned in
+The runtime base is the pinned digest of `debian:13.8-slim` with current
+security upgrades (2.0.1 moved off distroless because its pinned tag still
+carried fixed HIGH OpenSSL CVEs). It provides glibc 2.41 (enough for the
+2.39-built binaries), runs as uid/gid 65532, and keeps the same entrypoint,
+healthcheck, exposed ports, and `/var/lib/sito` volume as the development
+image. It includes a shell and is larger than the previous distroless base.
+The same digest is pinned in
 `artifact-e2e.yml` as `RUNTIME_IMAGE`, where the x86_64 archive runs natively
 and the aarch64 and armv7 archives run under QEMU. That proves each packaged
-binary runs in exactly the runtime the published image uses. QEMU is used only
-for the ARM archives in artifact E2E, not for the image build.
+binary runs in exactly the runtime the published image uses. QEMU is used both
+for the ARM archives in artifact E2E and for the ARM runtime-base upgrade in
+the image build.
 
 The development `Dockerfile` remains a from-source build and is what
 `container.yml` smoke-tests. The release image and the release archives contain

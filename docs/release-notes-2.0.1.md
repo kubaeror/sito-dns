@@ -1,9 +1,9 @@
 # sito 2.0.1 — release notes
 
-Target release: **2.0.1** (patch). This is a packaging and release-metadata
-patch on top of 2.0.0. There are **no resolver, API, configuration, database or
-HA behavior changes**; the runtime source is unchanged at `c4833dc`. 2.0.0
-remains the previous release.
+Target release: **2.0.1** (patch). This is a packaging, runtime-base and
+release-metadata patch on top of 2.0.0. There are **no resolver, API,
+configuration, database or HA behavior changes**; the runtime source is
+unchanged at `c4833dc`. 2.0.0 remains the previous release.
 
 ## What changed
 
@@ -23,10 +23,10 @@ version are 2.0.1. `Cargo.lock` and the OpenAPI `info.version` snapshot are
 refreshed. The Compose and installation documentation now identify 2.0.1 as the
 current patch and 2.0.0 as the previous release.
 
-### Carried release-tree fixes
+### Runtime base
 
 The 2.0.1 tree includes the two release-engineering fixes made during the 2.0.0
-release:
+release and the base change required by the 2.0.1 image scan:
 
 - The 2.0.1 runtime image is based on `debian:13.8-slim` with current security
   upgrades (`libssl3t64` 3.5.10-1~deb13u1 and the fixed `libzstd1`) instead of

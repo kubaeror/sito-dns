@@ -43,7 +43,7 @@ services:
       - "127.0.0.1:8080:8080/tcp"
     volumes:
       # Configuration lives in a named volume: the image initialises
-      # /etc/sito with uid/gid 65532 (distroless nonroot), so no host chown is
+      # /etc/sito with uid/gid 65532 (nonroot), so no host chown is
       # needed. To keep config.toml on the host instead, replace this with
       #   - "./config:/etc/sito"
       # and hand the directory to the container user once:

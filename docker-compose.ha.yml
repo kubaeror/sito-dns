@@ -14,8 +14,8 @@
 #    fingerprint pinning; see docs/runbook-ha.md for SAN/pinning details.)
 #
 # 2. Copy certificates to node directories and hand them to the container
-#    runtime user (uid/gid 65532). The image is distroless nonroot: keys owned
-#    by your host user are unreadable inside the container, which disables the
+#    runtime user (uid/gid 65532, nonroot): keys owned by your host user are
+#    unreadable inside the container, which disables the
 #    mTLS replication listener without failing the DNS healthcheck.
 #    mkdir -p ha/master/certs ha/slave/certs
 #    cp ha/certs/ca.crt ha/master/certs/ && cp ha/certs/ca.crt ha/slave/certs/
@@ -38,7 +38,7 @@
 # 4. Write each node's /etc/sito/config.toml inside the mounted directories
 #    (ha/master/config, ha/slave/config). Environment overrides are NOT supported:
 #    configuration comes exclusively from config.toml.
-#    The mounted config directories must be writable by uid 65532 (distroless nonroot):
+#    The mounted config directories must be writable by uid 65532 (nonroot):
 #      sudo chown -R 65532:65532 ha/master/config ha/slave/config
 #    The named data volumes are initialized with uid/gid 65532 ownership by the
 #    image; only bind-mounted data directories need the same chown.

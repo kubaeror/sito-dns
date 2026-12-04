@@ -54,8 +54,8 @@ assert_not_contains "$COMPOSE" 'image: sito:local' "local builds belong in the b
 assert_contains "$COMPOSE" 'SITO_NO_MIGRATE: "1"' "the DB migration opt-out must stay documented"
 
 # --- Container entrypoint ----------------------------------------------------
-# The distroless image has no shell, so the entrypoint is the binary in its
-# hidden migration-before-start mode. Keep the opt-out documented next to it.
+# The published image runs the binary as its entrypoint in the hidden
+# migration-before-start mode. Keep the opt-out documented next to it.
 for dockerfile in Dockerfile Dockerfile.release; do
     assert_contains "$dockerfile" '--container-entrypoint' "entrypoint must migrate the stats DB before the server"
     assert_contains "$dockerfile" 'SITO_NO_MIGRATE=1' "the migration opt-out must stay documented"

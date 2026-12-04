@@ -151,7 +151,7 @@ jobs:
           done <<< "${TARGETS}"
 
       # The arm64 and armv7 archives are executed in containers for their own
-      # platform. QEMU provides the CPU emulation; the distroless release base
+      # platform. QEMU provides the CPU emulation; the pinned release base
       # image provides the matching glibc and dynamic loader.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0

@@ -1,6 +1,6 @@
 //! End-to-end tests for the container entrypoint database migration (E1).
 //!
-//! The distroless image has no shell, so its `ENTRYPOINT` runs the same binary
+//! The published image's `ENTRYPOINT` runs the same binary
 //! with the hidden `--container-entrypoint` flag. These tests drive the real
 //! binary against temporary data directories: a current database starts
 //! normally, an old one is migrated with the B2 backup, `SITO_NO_MIGRATE=1`
