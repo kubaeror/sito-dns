@@ -559,9 +559,10 @@ The `release-gate` step prefers `gh api --paginate --slurp` and falls back to
 plain `--paginate` only when the installed `gh` does not know `--slurp`; auth,
 network and API errors are fatal. Both pagination shapes are pinned by
 `bash scripts/test-verify-release-gate.sh`. Prerelease tags such as
-`v2.0.0-rc.2` are prereleases and must leave `latest` on 1.9.5; only the final
-`v2.0.0` tag moves it. [`docs/release-verification.md`](release-verification.md)
-is the gate checklist and records the required evidence for every row.
+`v2.0.0-rc.2` leave `latest` on the then-current stable release; the final
+`v2.0.0` tag moved `latest` to 2.0.0 (image digest `sha256:7521...`).
+[`docs/release-verification.md`](release-verification.md) is the gate checklist
+and records the required evidence for every row.
 
 The GitHub release is not public until `publish-release` runs. A failure in
 `artifact-e2e` or `docker-build-push` leaves a recoverable draft instead of

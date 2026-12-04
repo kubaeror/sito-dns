@@ -1,11 +1,13 @@
 # 2.0.0 Security Review and Threat Model Update
 
 **Date:** 2026-11-27 (historical review), updated 2026-12-03 for the final
-hardening tree and H4 delta.
+hardening tree and H4 delta, and 2026-12-04 for the published release.
 **Commit:** `39ba6da71f1068dd7da2ebf339909328bff2df26` (`39ba6da`) is the
 historical review tree. The final hardening runtime is
-`c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`); the docs-only commit on
-top of it is the `v2.0.0` tag candidate. `58d6956`/`2695c5e` are historical
+`c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`). The published tag
+`v2.0.0` points at `f1d5c0a` (artifact-E2E runtime pin), `main` is `2446053`,
+and the GitHub release is public/latest at `2026-12-04T02:04:23Z` (H10 run
+47247375431; hosted E5 run 47248855337). `58d6956`/`2695c5e` are historical
 intermediate candidates.
 **Scope:** read-only code and release-configuration review. The `39ba6da`
 sign-off and the pre-hardening `a9b0928` H4 update are historical. The
@@ -576,11 +578,14 @@ is green ([run 46508137849](https://github.com/kubaeror/sito-dns/actions/runs/46
 1 matrix-prepare + 25/25 fuzz shards, 17,280 s each, zero crash artifacts). H2
 is **waived by the release owner on 2026-12-03, not green** (R-2): the attempted
 run had 2894 rows over 3.002 days but host power-offs caused 38,983 s and
-46,912 s gaps and 2 bad rows. The GitHub-hosted E4 scan and E5 root lane remain
-tag-time H10 evidence; the local Gate 11 root lane passed on `c4833dc` (see
-[release verification § HA ownership](release-verification.md#ha-certificate-ownership-evidence-root-gated-lane)).
-The Compose images stay pinned to `1.9.5` until the release manager moves them
-at the final tag (H10); this is a release step, not a security gap.
+46,912 s gaps and 2 bad rows. The hosted E4 scan passed on the final digest, and
+the hosted E5 root lane passed on `f1d5c0a` ([run
+47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337));
+the local Gate 11 root lane passed on `c4833dc` (see [release verification § HA
+ownership](release-verification.md#ha-certificate-ownership-evidence-root-gated-lane)).
+The checked-in Compose files still pin `1.9.5`; operators deploying 2.0 must set
+the image to `2.0.0` (or the published digest). That compose-pin update is a
+release follow-up, not a security gap.
 
 ### 3.11 Supply chain and dependency policy
 
@@ -1031,8 +1036,9 @@ the local Gate 11 root lane (exactly one passing
 comparison (run 45998874503 on `119e98b`, 34 benchmarks, attempt 1). The final
 re-runs of H3/H6/H7/H8/installer/archive/root HA/bench on `a9b0928`/`5838efc`
 are recorded in the [release verification](release-verification.md#historical-pre-hardening-gate-evidence-5838efc-runtime-a9b0928);
-they are historical after the hardening wave. H10, the GitHub-hosted E4/E5 runs
-and the image signature/live smoke remain pending.
+they are historical after the hardening wave. H10 (run 47247375431), the
+hosted E4/E5 runs (E5 run 47248855337) and the image signature/SBOM/attestation
+plus live smoke all passed for the published `v2.0.0` release.
 
 Focused H4/H5 reruns:
 
@@ -1075,7 +1081,7 @@ Focused H4/H5 reruns:
 |---|---|---|---|
 | R-1 | DNAME decoded as `RData::Unknown`; validate/strict returns SERVFAIL, log-only returns AD=0 | P1 (availability/compatibility) | **Open P1, accepted for 2.0.0**; fail-closed test required; owner DNSSEC maintainer; re-review by 2027-01-31 or hickory upgrade |
 | R-2 | H1 on `c4833dc` is green (run 46508137849: 1 matrix-prepare + 25/25 fuzz shards, 17,280 s each, zero crash artifacts). H2 is **waived, not green**: the attempted run had 2894 rows over 3.002 days but host power-offs at `2026-11-30T21:41Z` and `2026-12-02T23:41Z` caused 38,983 s and 46,912 s gaps plus 2 bad rows. Evidence archived at `/home/ubuntu/sito-soak/evidence-c4833dc-invalid-host-poweroff/` | Release evidence | **Release-owner waiver 2026-12-03**; owner release manager; do not claim a continuous soak. Historical `39ba6da` H1 and the cancelled `a9b0928` run are background only |
-| R-3 | Installer/container `config.toml` auto-migration is **delivered**, not deferred: both paths run the shared migration before the database migration/start (v2 no-op; v1/unversioned gets a 0600 `.v1.bak` preserving owner/mode/xattrs and a `check-config`-validated replacement; failure restores the original; `--no-config-migrate`/`SITO_NO_CONFIG_MIGRATE=1` fails closed). Residual: the tagged release-profile image E2E (H10) remains; this tree's evidence is a local candidate binary on Ubuntu and distroless `cc-debian13` runtime images plus static release checks | Migration scope | Delivered; residual is H10 image E2E only; owner ops; the manual `sito config migrate` command remains the documented fallback |
+| R-3 | Installer/container `config.toml` auto-migration is **delivered**, not deferred: both paths run the shared migration before the database migration/start (v2 no-op; v1/unversioned gets a 0600 `.v1.bak` preserving owner/mode/xattrs and a `check-config`-validated replacement; failure restores the original; `--no-config-migrate`/`SITO_NO_CONFIG_MIGRATE=1` fails closed). The tagged release-profile image E2E passed in H10 run 47247375431; earlier evidence covered a local candidate binary on Ubuntu and distroless `cc-debian13` runtime images plus static release checks | Migration scope | **Closed for 2.0.0**; owner ops; the manual `sito config migrate` command remains the documented fallback |
 | R-4 | Image scan fails only on **fixed** HIGH/CRITICAL findings and depends on the scanner/runner | Release evidence | Accepted; owner release manager; unfixed findings are visible but non-blocking |
 | R-5 | DNS ACL typed default is `allow`; only fresh wizard installs write `deny`; `dns.bind` defaults to wildcard | Exposure | Accepted compatibility trade-off; owner security reviewer; firewall/bind restriction is defense in depth |
 | R-6 | HA shared `config.toml` edits are rejected at edit/apply time by the file watcher (and by the API/UI apply gate); direct node-local edits still apply locally, while role/logging/legacy-auth edits and a pre-upgrade watermark retain their caveats. The filtering/clients/rewrites/upstreams UI residual is closed because those pages now render read-only on a replica | Availability/operability | **Closed for 2.0.0**; the replica renders filtering/clients/rewrites/upstreams read-only with a “Managed by the master” notice and master URL, the slave middleware and RBAC/CSRF checks remain defense in depth (`test_shared_pages_are_read_only_on_a_replica_slave`). The watcher rejects shared-field edits at edit time instead of drifting until the next push (`test_config_document_event_rejects_restart_only_and_fenced_changes`). Remaining residuals: the System reload action is middleware-blocked only, direct role/logging/legacy-auth edits are not drift-detected, and a pre-upgrade watermark may force one full apply. The push merge now reads the node-local snapshot and persists under `apply_lock` (`test_ha_push_merge_holds_apply_lock_and_preserves_concurrent_local_edit`) |

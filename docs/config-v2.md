@@ -318,8 +318,9 @@ schema also fails the fixture test.
   preserves owner/mode/xattrs, and full rollback. `--no-config-migrate` /
   `SITO_NO_CONFIG_MIGRATE=1` fails closed on v1 and is separate from the
   database `--no-migrate` / `SITO_NO_MIGRATE=1`. The tagged release-profile
-  image remains H10; a distroless `cc-debian13` runtime E2E with the locally
-  built candidate binary passed. The full narrative migration guide is
+  image and its live smoke passed in H10 run 47247375431; earlier local evidence
+  covered a distroless `cc-debian13` runtime E2E with the candidate binary. The
+  full narrative migration guide is
   [`docs/2.0-migration.md`](2.0-migration.md).
 - The SQLite schema/PII migration is delivered: `sito db migrate` with a 0600
   backup and shared lock, fail-closed startup unless `SITO_DB_AUTO_MIGRATE=1`,

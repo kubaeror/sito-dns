@@ -14,35 +14,43 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 
 `sito` is designed as a modern, rock-solid alternative to AdGuard Home and Pi-hole. Engineered in Rust (edition 2024), it combines sub-millisecond p99 latency, comprehensive ad/tracker/malware blocking (using AdGuard/ABP rule syntax), multi-protocol encryption (DoT, DoH H2, DoQ, DoH3), and automated master/slave high availability.
 
-> **Development status:** the `main` line is the **2.0.0 hardening tree**. The
-> final runtime is `c4833dc` (Tasks 1–18); the docs-only commit on top is the
-> `v2.0.0` tag candidate. The workspace version is `2.0.0`. The latest stable
-> release remains **1.9.5**; the quickstart below intentionally pins the
-> published stable installer and container image. The `v2.0.0` tag/publication
-> (H10) is pending and needs explicit user consent; the tagged release workflow
-> has not run, and `latest` has not moved. The pre-hardening `a9b0928` tree, the
-> intermediate `58d6956`/`2695c5e` candidates and their evidence are
-> **historical**. Final CI (run 46508127284), installer and H7/H8/upgrade E2E,
-> local root-gated HA, the thresholded benchmark (run 46508132385), H1 (run
+> **Release status:** sito **2.0.0 is published**. The
+> [`v2.0.0` GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0)
+> is public and the repository latest, published `2026-12-04T02:04:23Z`. The
+> annotated tag `v2.0.0` points at `f1d5c0a`; `main` is `2446053` (merge of PR
+> #33); the runtime source is `c4833dc` (Tasks 1–18 plus the H4 delta fixes).
+> The tagged release workflow (H10, run 47247375431) succeeded: tag/branch
+> verification, three builds, SBOM, artifact E2E, multi-arch image
+> build/scan/sign/SBOM/attestation/live smoke, and publication. The image
+> `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
+> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; `latest` and `2.0.0`
+> both resolve to it. `1.9.5` remains available at
+> `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`
+> as the previous stable line. The first H10 attempt was not clean: it failed on
+> `libzstd1` CVE-2026-124851 in the distroless base and had pushed image tags
+> before the scan; `9bc224f` refreshed the base digest `29ee7076...`, `f1d5c0a`
+> aligned the artifact-E2E runtime pin, and the final image passed.
+> Final CI (run 46508127284), installer and H7/H8/upgrade E2E, local
+> root-gated HA, the thresholded benchmark (run 46508132385), H1 (run
 > 46508137849) and the H4 delta (**PASS WITH RESIDUALS**) are green on
-> `c4833dc`. H2 is **waived by the release owner on 2026-12-03, not green**:
-> the attempted run had host power-off gaps of 38,983 s and 46,912 s, so no
-> continuous soak is claimed. The H4 review at `a9b0928` is historical and does
-> **not** cover the hardening diff.
-> The 2.0 administrative API is `/api/v2` only; `/api/v1` was
-> removed. SQLite schema/PII migration (`sito db migrate`), installer/container
-> `config.toml` auto-migration, weighted upstream balancing (global,
-> per-domain API/UI, and per-client config/REST weights), edit-time read-only
-> HA enforcement, HA public state/certificate distribution (phase 1; the
-> operator TLS-key step still applies), opt-in `encrypted_key` signing-key
-> distribution (phase 2), and the ADR-0011 default-deny ACL for fresh wizard
-> installs are delivered. Per-client weights are config-file and
-> `/api/v2/clients` only; the 2.0 web UI has no client-weight editor.
-> Genuinely deferred: maintained external parental/service data. The tagged
-> release-profile image E2E remains H10 (a distroless runtime smoke passed). The
-> current evidence matrix is
-> [`docs/2.0-claim-matrix.md`](docs/2.0-claim-matrix.md), and the final
-> operator notes are [`docs/release-notes-2.0.0.md`](docs/release-notes-2.0.0.md).
+> `c4833dc`; the hosted E5 root-HA lane also passed (run 47248855337). H2 is
+> **waived by the release owner on 2026-12-03, not green**: the attempted run
+> had host power-off gaps of 38,983 s and 46,912 s, so no continuous soak is
+> claimed. The pre-hardening `a9b0928` tree and the intermediate
+> `58d6956`/`2695c5e` candidates are **historical**. The H4 review at `a9b0928`
+> is historical and does **not** cover the hardening diff.
+> The 2.0 administrative API is `/api/v2` only; `/api/v1` was removed. SQLite
+> schema/PII migration (`sito db migrate`), installer/container `config.toml`
+> auto-migration, weighted upstream balancing (global, per-domain API/UI, and
+> per-client config/REST weights), edit-time read-only HA enforcement, HA public
+> state/certificate distribution (phase 1; the operator TLS-key step still
+> applies), opt-in `encrypted_key` signing-key distribution (phase 2), and the
+> ADR-0011 default-deny ACL for fresh wizard installs are delivered. Per-client
+> weights are config-file and `/api/v2/clients` only; the 2.0 web UI has no
+> client-weight editor. Genuinely deferred: maintained external parental/service
+> data. The current evidence matrix is
+> [`docs/2.0-claim-matrix.md`](docs/2.0-claim-matrix.md), and the operator notes
+> are [`docs/release-notes-2.0.0.md`](docs/release-notes-2.0.0.md).
 
 ---
 
@@ -126,41 +134,33 @@ Client Query ──▶ [sito-transport] (UDP / TCP / DoT / DoH / DoQ / DoH3)
 ## 🚀 Quickstart
 
 ### Option 1: Automated One-Line Installer (Linux)
-The examples below install the latest **stable** release (1.9.5). The
-`2.0.0` final tree (workspace version `2.0.0`) is not published as a stable
-artifact until the `v2.0.0` tag is created.
+The examples below install the published **2.0.0** release.
 ```bash
 # Download and inspect the pinned installer, then run it for the same version.
-curl -fsSL https://raw.githubusercontent.com/kubaeror/sito-dns/v1.9.5/contrib/install.sh -o sito-install.sh
+curl -fsSL https://raw.githubusercontent.com/kubaeror/sito-dns/v2.0.0/contrib/install.sh -o sito-install.sh
 sed -n '1,120p' sito-install.sh
-sudo SITO_VERSION=1.9.5 bash sito-install.sh
+sudo SITO_VERSION=2.0.0 bash sito-install.sh
 ```
 
 The installer verifies the cosign signature of the release assets by default;
 a missing signature or cosign binary fails closed. See
 [the installation guide](docs/installation.md#6-verifying-releases) and
-[release verification](docs/release-verification.md). Replace `v1.9.5` with a
+[release verification](docs/release-verification.md). Replace `v2.0.0` with a
 newer tag deliberately instead of piping a mutable `main` script.
 
 ### Network exposure (read before exposing the host)
 
-The pinned **1.9.5** defaults are intended for a trusted LAN: the admin UI
-listens on `0.0.0.0:8080` over plain HTTP, and DNS listens on `0.0.0.0`/`::`
-with no client allow-list. **Do not expose port 8080 to the internet.**
-Restrict DNS to your LAN with a host firewall, or bind `dns.bind` to your LAN
-address. For remote admin access, bind `web.bind = "127.0.0.1"` and use an SSH
-tunnel or a TLS reverse proxy. The server logs a startup warning for each
-exposed listener.
-
-The **2.0 line** already defaults `web.bind` to `127.0.0.1` (config v2 safe
-defaults) and adds the ADR-0011 source-address DNS client ACL. Only a fresh
-install completed through the first-boot wizard starts with
+The **2.0.0** defaults bind the admin UI to `127.0.0.1` (config v2 safe default)
+and add the ADR-0011 source-address DNS client ACL. Only a fresh install
+completed through the first-boot wizard starts with
 `clients.default_policy = "deny"`; its **Client Access Control** step preselects
 loopback only and requires you to choose the client networks. Upgrades keep the
-compatibility default `default_policy = "allow"`, and `dns.bind` remains
-`["0.0.0.0", "::"]`, so keep the firewall guidance until you configure
-`[clients.acl]`. New 2.0 installs should keep the loopback admin bind; upgraded
-v1 files keep their old bind unless `--adopt-safe-defaults` is used. See the
+compatibility default `default_policy = "allow"` and their old `web.bind` unless
+`--adopt-safe-defaults` is used, and `dns.bind` remains `["0.0.0.0", "::"]`, so
+keep the firewall guidance until you configure `[clients.acl]`.
+**Do not expose port 8080 to the internet.** For remote admin access, use an SSH
+tunnel or a TLS reverse proxy with a loopback admin bind. The server logs a
+startup warning for each exposed listener. See the
 [2.0 migration guide](docs/2.0-migration.md) and the
 [ACL reference](docs/configuration-reference.md#clientsacl--dns-client-admission).
 
@@ -168,8 +168,9 @@ v1 files keep their old bind unless `--adopt-safe-defaults` is used. See the
 ```yaml
 services:
   sito:
-    # Pinned release tag; add @sha256:<digest> for a reproducible deploy.
-    image: ghcr.io/kubaeror/sito-dns:1.9.5
+    # Published 2.0.0 release; pin the digest for a reproducible deploy:
+    # ghcr.io/kubaeror/sito-dns:2.0.0@sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb
+    image: ghcr.io/kubaeror/sito-dns:2.0.0
     restart: unless-stopped
     cap_add:
       - NET_BIND_SERVICE
@@ -210,10 +211,10 @@ Docker can forward the port, and publish it only on loopback:
 access. See [Docker Compose deployment](docs/installation.md#4-docker-compose-deployment).
 
 ### Option 3: Manual Binary Build (2.0)
-This builds the current `2.0.0` final tree (workspace version `2.0.0`),
+This builds the published `2.0.0` source tree (`v2.0.0` tag, runtime `c4833dc`),
 which uses config v2 and rejects a v1 `config.toml` until it is migrated. For a
-stable production install, use the pinned 1.9.5 installer or image above and
-follow the [2.0 migration guide](docs/2.0-migration.md) when moving to 2.0.
+stable production install, use the 2.0.0 installer or image above and follow the
+[2.0 migration guide](docs/2.0-migration.md) when moving from 1.9.x.
 
 ```bash
 # Build release binary with embedded Web UI, HA replication and mimalloc allocator
@@ -278,7 +279,7 @@ Swagger UI / OpenAPI documentation is available at `http://localhost:8080/api/do
 ## 📖 Comprehensive Documentation
 
 * **[2.0.0 Release Notes](docs/release-notes-2.0.0.md):** Final feature set, BC-1..BC-12, upgrade/rollback, verification evidence status and accepted residuals.
-* **[2.0 Migration Guide](docs/2.0-migration.md):** Stable 1.9.5 → 2.0 upgrade, breaking-change IDs, config/API/DB/HA boundary, and rollback.
+* **[2.0 Migration Guide](docs/2.0-migration.md):** Stable 1.9.5 → 2.0.0 upgrade, breaking-change IDs, config/API/DB/HA boundary, and rollback.
 * **[Installation Guide](docs/installation.md):** Step-by-step setup for Linux systemd, Docker, Docker Compose, and HA macvlan.
 * **[Configuration Reference](docs/configuration-reference.md):** Exhaustive documentation of every TOML configuration key, default and hot-reload/restart behavior. See also [Config v2](docs/config-v2.md) and the [2.0 public API diff](docs/2.0-public-api-diff.md).
 * **[Parental Controls](docs/parental-controls.md):** Per-client-group `adult`/`gambling` category blocking, bundled-data limits, manual catalog lists, `[integrations.lists]` coverage, and off-by-default/HA/audit rules.
@@ -290,7 +291,7 @@ Swagger UI / OpenAPI documentation is available at `http://localhost:8080/api/do
 * **[High-Availability Runbook](docs/runbook-ha.md):** Deployment architectures, mTLS certificates, failover, and slave promotion.
 * **[Current 2.0 Claim Matrix](docs/2.0-claim-matrix.md):** Phase 2 claims mapped to the implementation, named tests and current documentation.
 * **[1.9.5 Release Notes](docs/release-notes-1.9.5.md):** Release-engineering patch: multi-platform artifact E2E and container image publication. See the [1.9.4 release notes](docs/release-notes-1.9.4.md#known-issues) for known issues.
-* **[Changelog](CHANGELOG.md):** Release notes for v1.9.5, the 2.0 line, and complete history of phases M0 through M9.
+* **[Changelog](CHANGELOG.md):** Release notes for v2.0.0, the 1.9.x line, and complete history of phases M0 through M9.
 * **[Historical documentation index](docs/history/README.md):** Which audits/plans are historical leads versus current evidence.
 
 ---

@@ -1,21 +1,31 @@
 # sito 2.0.0
 
-**Target release:** `2.0.0` (release date pending; the `v2.0.0` tag has not
-been created).
+**Released:** 2026-12-04 (`2026-12-04T02:04:23Z`).
 
-**Status: release notes for the final 2.0.0 hardening tree.** The runtime is
-`c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`); the docs-only commit on
-top of it is the `v2.0.0` tag candidate. The `v2.0.0` tag is not created and no
-2.0.0 stable artifact is published by this document. Evidence recorded at
-`a9b0928`, `58d6956`, `2695c5e` and earlier (`39ba6da`/`a8ac3a3`/`ec66274`) is
-**historical** and is labeled as such below. The 2026-11-29 audit found two
-release blockers and several fix-soon defects in the pre-hardening tree; all are
-fixed on the final hardening tree (see [the hardening wave](#hardening-wave)).
-Final CI, installer/migration/archive/Docker E2E, the benchmark, H1 and the H4
-delta are green on `c4833dc`; H2 is **waived by the release owner on 2026-12-03,
-not green**. The `v2.0.0` tag, the tagged release workflow and the `latest` move
-are the H10 step and still require explicit user consent. The published stable
-line remains **1.9.5** until that tag is published.
+**Status: published stable release.** The
+[`v2.0.0` GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0)
+is public and the repository latest. The annotated tag `v2.0.0` points at
+`f1d5c0a` (artifact-E2E runtime pin); `main` is `2446053` (merge of PR #33) and
+the runtime source is `c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`).
+The tagged release workflow (H10, [run
+47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431))
+succeeded, as did the hosted root-gated HA lane (E5, [run
+47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337)).
+Evidence recorded at `a9b0928`, `58d6956`, `2695c5e` and earlier
+(`39ba6da`/`a8ac3a3`/`ec66274`) is **historical** and is labeled as such below.
+The 2026-11-29 audit found two release blockers and several fix-soon defects in
+the pre-hardening tree; all are fixed on the final hardening tree (see [the
+hardening wave](#hardening-wave)). Final CI,
+installer/migration/archive/Docker E2E, the benchmark, H1 and the H4 delta are
+green on `c4833dc`; H2 is **waived by the release owner on 2026-12-03, not
+green**.
+
+The release was not a clean first attempt. The first H10 run
+[47232423549](https://github.com/kubaeror/sito-dns/actions/runs/47232423549)
+failed on `libzstd1` CVE-2026-124851 in the distroless base after the image push
+step had already published tags and before the digest scan; `9bc224f` refreshed
+the base digest `29ee7076...` and `f1d5c0a` aligned the artifact-E2E runtime
+pin. The final run passed and republished the tags to the fixed digest.
 
 > **H2 is waived, not green.** The attempted `c4833dc` soak had 2894 rows over
 > 3.002 days but host power-offs caused gaps of 38,983 s and 46,912 s plus 2 bad
@@ -24,7 +34,10 @@ line remains **1.9.5** until that tag is published.
 > this as a continuous soak. H1 run 46267500028 on `a9b0928` was cancelled and
 > is historical. The local structural gate is **green** on `c4833dc`.
 
-- **Source:** `v2.0.0` (tag pending; workspace reports `2.0.0`)
+- **Source:** `v2.0.0` -> `f1d5c0a` (runtime `c4833dc`; workspace reports
+  `2.0.0`)
+- **Image:** `ghcr.io/kubaeror/sito-dns@sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
+  (`latest` and `2.0.0`); `linux/amd64`, `linux/arm64`, `linux/arm/v7`
 - **Config schema:** v2 only (`config_version = 2`); a v1 file must be migrated
 - **Database:** statistics schema v2; explicit/opt-in `sito db migrate`
 - **HA:** protocol v2; a coordinated cluster upgrade is required
@@ -213,28 +226,28 @@ index is BC-1 through BC-12:
 
 ### Installer and containers
 
-The installer resolves the latest **stable** release by default. The published
-stable tag and Compose pin stay on `1.9.5` until the final `v2.0.0` tag moves
-them; this document does not move `latest` or publish a 2.0 image. Once
-`v2.0.0` is published, install it with its explicit version/tag (and pin the
-digest for production):
+The installer resolves the latest **stable** release by default, which is now
+2.0.0. Install it with its explicit version/tag (and pin the digest for
+production):
 
 ```bash
 SITO_VERSION=2.0.0 bash contrib/install.sh
 SITO_IMAGE=ghcr.io/kubaeror/sito-dns:2.0.0 docker compose up -d
 ```
 
-The shipped `docker-compose.yml` remains pinned to `1.9.5` until the release
-manager's final-tag step. On an upgrade, reinstall or a fresh install that
-preserved a config, both the installer and the container entrypoint migrate an
-existing v1 `config.toml` before the database migration/start: v2 is a no-op,
-v1 gets a unique 0600 `<config>.v1.bak` that keeps the original owner and a
+The checked-in `docker-compose.yml` and `docker-compose.ha.yml` in this tree
+still pin `1.9.5`; change the image to `2.0.0` (or the published digest) before
+deploying 2.0. On an upgrade, reinstall or a fresh install that preserved a
+config, both the installer and the container entrypoint migrate an existing v1
+`config.toml` before the database migration/start: v2 is a no-op, v1 gets a
+unique 0600 `<config>.v1.bak` that keeps the original owner and a
 `check-config`-validated v2 replacement that preserves owner/mode/xattrs, and
 any failure restores the original config (the installer also restores the
 previous binary). `--no-config-migrate` and `SITO_NO_CONFIG_MIGRATE=1` fail
 closed on v1; the database `--no-migrate`/`SITO_NO_MIGRATE=1` remains
-database-only. The tagged release-profile image remains H10; a distroless
-`cc-debian13` runtime E2E with the locally built candidate binary passed.
+database-only. The tagged release-profile image, its live DNS/health/API/schema
+smoke, and the distroless `cc-debian13` runtime path passed in H10 run
+47247375431.
 
 ## Rollback
 
@@ -272,19 +285,24 @@ explicit release-owner waiver, not a green gate.
 | H4 security review | **PASS WITH RESIDUALS — delta on `c4833dc`** — no open Critical/Important in the hardening delta; R-24 fixed `55194f8`, R-25 fixed `a6ce6fe`, R-26/R-27/R-28 accepted/2.1. The `39ba6da`/`a9b0928` verdicts are historical; DNAME remains the only accepted open P1 |
 | H6 version bump | **GREEN — `2.0.0`** — workspace/OpenAPI report `2.0.0`; the OpenAPI snapshot test passed in the final CI run |
 | H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **PASS — `c4833dc`** — installer `installer E2E OK`; migration `PASS: 1.9.5 data-dir migration and rollback acceptance`; archived installer PASS; Docker `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)` |
-| Root-gated HA ownership | **PASS (local) — `c4833dc`** — `1 passed; 0 failed` for `test_m8_root_owned_key_chown_activates_ha`; GitHub-hosted E5 remains H10 |
+| Root-gated HA ownership | **PASS (local and hosted)** — `1 passed; 0 failed` for `test_m8_root_owned_key_chown_activates_ha` on `c4833dc`; hosted E5 [run 47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337) passed on `f1d5c0a` (1m54s) |
 | Thresholded benchmark gate | **PASS — [run 46508132385](https://github.com/kubaeror/sito-dns/actions/runs/46508132385)** — SUCCESS, 34 measured, 50% tolerance, `all benchmarks are within tolerance`, one documented `+100%` noise entry |
-| H10 tagged release workflow | **PENDING — not run** — no `v2.0.0` tag, no stable 2.0 image/release, `latest` still 1.9.5; explicit user consent required |
-| E4 per-architecture image scan | **Implemented and policy-tested; tag-time run pending** — the real scan runs in the tagged `docker-build-push` job (H10) |
-| E5 root-gated HA ownership lane | **Implemented; GitHub-hosted run pending** — the hosted run is required at tag time (H10) |
-| Image signature/SBOM/attestation and live image smoke | **PENDING — not run** — produced only by the tagged `docker-build-push` job (H10) |
+| H10 tagged release workflow | **PUBLISHED — [run 47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)** — SUCCESS on `v2.0.0`/`f1d5c0a`: tag/branch, three builds, SBOM, artifact E2E, image build/scan/sign/SBOM/attestation/live smoke, publish. GitHub release `v2.0.0` public and latest at `2026-12-04T02:04:23Z` |
+| E4 per-architecture image scan | **PASS** — final digest `sha256:7521...` scanned for `linux/amd64`, `linux/arm64` and `linux/arm/v7`; no fixed HIGH/CRITICAL finding |
+| E5 root-gated HA ownership lane | **PASS — [run 47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337)** — hosted run on `f1d5c0a` |
+| Image signature/SBOM/attestation and live image smoke | **PASS** — signed archives and `sito.spdx.json`; keyless image signature, provenance/SPDX attestations and the live DNS/health/API-v2/schema-v2 smoke passed |
+| `latest` pointer | **MOVED — 2.0.0** — `latest` and `2.0.0` both `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
 | OpenAPI snapshot | `docs/openapi.json` reports `info.version = 2.0.0`; the contract/snapshot test passed in the final CI run |
-| Docs truth checks | Internal link check (85 files), config reference (199 keys), 12 BC IDs, 823 test-matrix names and the catalog check pass on this tree |
+| Docs truth checks | Internal link check, config reference, 12 BC IDs, test-matrix names and the catalog check pass on this tree |
 
-A red H10 release workflow, a missing E4/E5 hosted run or image
-signature/live smoke, or any stale claim above is a release blocker. H2 is a
-recorded release-owner waiver, not a pass. Do not move `latest` or publish
-2.0.0 before the remaining rows pass and explicit consent is given.
+The release was not a clean first attempt: the first H10 run
+[47232423549](https://github.com/kubaeror/sito-dns/actions/runs/47232423549)
+failed on `libzstd1` CVE-2026-124851 after pushing image tags before the scan;
+`9bc224f` refreshed the distroless base digest `29ee7076...` and `f1d5c0a`
+pinned the artifact-E2E runtime, after which the final image passed. H2 is a
+recorded release-owner waiver, not a pass. A stale claim above or a future
+release with a red H10, missing E4/E5 hosted run or missing image signature/live
+smoke is a release blocker.
 
 ## Known issues and accepted residuals
 
@@ -343,13 +361,14 @@ recorded release-owner waiver, not a pass. Do not move `latest` or publish
   residual).** A resize racing a flush/invalidation is safe but can briefly
   reduce hit rate. See
   [debt register R3](2.1-architecture-debt.md#r3-cache-resize-conservatively-discards-a-copied-generation).
-- **Final release evidence is recorded on `c4833dc`.** CI, installer/H7/H8/
-  archive/Docker E2E, the local root-gated HA lane, the benchmark, H1 and the
-  H4 delta are green. **H2 is waived by the release owner on 2026-12-03, not
-  green**: the attempted run's host power-offs produced 38,983 s and 46,912 s
-  gaps and 2 bad rows, so no continuous soak is claimed. The `a9b0928` results
-  above are historical. The `v2.0.0` tag, published image and tagged release
-  workflow are not claimed; explicit user consent is still required.
+- **Final release evidence is recorded on `c4833dc` and the published tag.** CI,
+  installer/H7/H8/archive/Docker E2E, the local and hosted root-gated HA lanes,
+  the benchmark, H1, the H4 delta and H10 are green. **H2 is waived by the
+  release owner on 2026-12-03, not green**: the attempted run's host power-offs
+  produced 38,983 s and 46,912 s gaps and 2 bad rows, so no continuous soak is
+  claimed. The `a9b0928` results above are historical. The `v2.0.0` tag, the
+  image and the signed assets are published; the first H10 attempt failed on
+  `libzstd1` CVE-2026-124851 before the final run passed.
 
 ## Monitoring
 
