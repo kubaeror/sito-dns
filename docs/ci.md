@@ -10,7 +10,7 @@ benchmarks, the action pin policy, and the monthly runner-minute budget.
 
 | Workflow | File | Triggers | Purpose |
 |---|---|---|---|
-| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test`, the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps/layering), `coverage`, and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
+| **CI** | `ci.yml` | `pull_request` to `main`, `push` to `main`, `merge_group`, `workflow_dispatch` (`full`) | Classifies the change set and runs `clippy` (formatting and lints), `test` (workspace tests, the coverage floor and the LCOV artifact), the three-target `build` matrix, `ha-matrix`, `openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene` (machete/udeps/layering), and the reusable `docs-check`, `container-check`, `security-check` lanes. Publishes the single required check `ci-gate`. |
 | **Docs** | `docs.yml` | `workflow_call` from CI, `push` to `main` on docs/workflow paths, `workflow_dispatch` | Runs the configuration-reference nested/default/type/map check, the migration-guide breaking-change check, the internal Markdown link checker, the P0/P1 test-matrix name check, and the pinned `actionlint` container for `.github/workflows/**`. |
 | **Container** | `container.yml` | `workflow_call` from CI and Weekly, `push` to `main` on container paths, `workflow_dispatch` | Validates both Compose files, builds/smoke-tests the development `Dockerfile`, and builds `Dockerfile.release` with stub binaries. |
 | **Security** | `security.yml` | `workflow_call` from CI and Weekly, `push` to `main`, `workflow_dispatch` | Runs `cargo-deny check`. |
@@ -40,7 +40,7 @@ part of the required `ci-gate` check, not separate advisory workflows.
 | Change | Lanes that run |
 |---|---|
 | Docs only (`docs/**`, `**/*.md`, `LICENSE`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates) | `ci.yml`: `changes`, `docs-check`, `security-check`, `ci-gate`. `docs-check` calls `docs.yml`, which runs `meta` (config-reference nested/default/type/map checks when the reference or checker changes; the migration-guide breaking-change check; the internal link check over the repository's tracked Markdown; and the P0/P1 test-matrix name check). `security-check` calls `security.yml` (`cargo-deny`) on every PR/merge group, including docs-only changes. No Rust or Docker lanes. The `docs/openapi.json` exception below runs `openapi`. |
-| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `clippy` (including `cargo fmt --all --check`), `test`, `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `coverage`, `docs-check` (the config-reference and test-matrix checkers run once here), `security-check`, `ci-gate`. |
+| Code (`crates/**`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, structural-size scripts, `benches/**`, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/**`, `fuzz/corpus/**`, `fuzz/dictionaries/**`, `fuzz/.gitignore`, and `docs/large-functions.md`) | `ci.yml`: `changes`, `clippy` (including `cargo fmt --all --check`), `test` (including the `cargo llvm-cov` measurement and LCOV upload), `build` (x86_64, aarch64, armv7), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`, `docs-check` (the config-reference and test-matrix checkers run once here), `security-check`, `ci-gate`. |
 | OpenAPI spec only (`docs/openapi.json` without crate changes) | `ci.yml`: `changes`, `openapi`, `ci-gate`; `docs-check` also runs because the path is under `docs/`. |
 | API crate (`crates/sito-api/**`) | Full code lane. `openapi` is skipped because `test` already regenerates and diffs the spec. |
 | Contrib/scripts (`contrib/**`, `scripts/**`) | `ci.yml`: `changes`, `contrib`, `ci-gate`. `contrib` runs `shellcheck` on the installer and release helpers, the AdGuard converter fixture test, the offline archived-installer wiring test (`scripts/test-installer-archive-e2e.sh`), and the release-helper tests. The network archive E2E is not run here. The `test` lane runs the fuzz-manifest and benchmark-regression script tests when `scripts/**` changes. |
@@ -113,10 +113,11 @@ A docs-only pull request therefore costs roughly the two small `ci.yml` jobs
 ### Behavior on `push` to `main`
 
 The heavy `ci.yml` jobs run on a push to `main` when their path filter matches,
-so `main` itself is continuously verified: `clippy` (formatting and lints), `test`,
-`build` (three targets), `ha-matrix`, `bench-build`, `fuzz-build`, `hygiene`,
-`coverage`, and `ci-gate`. This satisfies the WP-1.9 requirement that tests/clippy/fmt/deny run
-on `main` and on pull requests. The path-filtered `docs.yml`, `container.yml`,
+so `main` itself is continuously verified: `clippy` (formatting and lints),
+`test` (including the coverage floor), `build` (three targets), `ha-matrix`,
+`bench-build`, `fuzz-build`, `hygiene`, and `ci-gate`. This satisfies the
+WP-1.9 requirement that tests/clippy/fmt/deny run on `main` and on pull
+requests. The path-filtered `docs.yml`, `container.yml`,
 and `security.yml` workflows also run on `main` pushes when their paths match.
 
 The cost of a main merge is therefore a second heavy code lane. If the runner
@@ -151,8 +152,8 @@ overrides force the heavy `ci.yml` jobs even when the classifier says `code` or
   selected ref, not a run of the pull request payload.
 
 The override applies to the code jobs (`clippy`, `test`, `build`, `ha-matrix`,
-`openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene`,
-`coverage`) and to the reusable gate jobs `docs-check`, `container-check`, and
+`openapi`, `contrib`, `defaults`, `bench-build`, `fuzz-build`, `hygiene`)
+and to the reusable gate jobs `docs-check`, `container-check`, and
 `security-check`.
 It only matters for pull-request and `workflow_dispatch` runs. A push to `main`
 already runs the same path-filtered heavy jobs, so `force` does not change a
@@ -214,14 +215,15 @@ default no-HA graph and the enabled surface on every code change:
 acceptance suites themselves run in the workspace `test` lane, which builds
 with `--all-features`.
 
-Coverage is deliberately split. `clippy` checks formatting and every target; the
-workspace `test` and `clippy` lanes use `--all-features`, and `bench-build`, `coverage` and the
-release image use `--all-features` (or the explicit `embed-ui,ha,mimalloc` set),
-so feature-gated HA code is linted and exercised there. The `ha-matrix` job is
-the only lane that proves the default graph has no `sito-ha` edge while also
-compiling both sides of the feature gate. Official release archives and the
-container image build `embed-ui,ha,mimalloc`; the `Dockerfile` comments record
-that this preserves feature parity with those archives. The internal
+Coverage is no longer a separate lane. The `test` job runs the workspace suite
+once with `cargo llvm-cov` instrumentation, so feature-gated HA code is both
+exercised by the tests and measured by the report. `clippy` checks formatting and
+every target, and `test`, `clippy` and `bench-build` all use `--all-features`;
+the release image uses the explicit `embed-ui,ha,mimalloc` set. The `ha-matrix`
+job is the only lane that proves the default graph has no `sito-ha` edge while
+also compiling both sides of the feature gate. Official release archives and
+the container image build `embed-ui,ha,mimalloc`; the `Dockerfile` comments
+record that this preserves feature parity with those archives. The internal
 `sito-api/ha` feature is an implementation detail of `sito/ha`; enabling it
 directly without `sito/ha` is unsupported.
 
@@ -291,25 +293,33 @@ checker. Every flagged site must be handled with a typed error or listed in
 
 ## Fuzz, coverage, dependency hygiene and benchmark lanes
 
-WP-1.9 adds four PR-side lanes and moves the long-running evidence to
-nightly/release workflows. This is the D14/P-7 split: expensive or
-environment-sensitive work is a release-checklist item, while a PR still proves
-the mechanism compiles and the cheap checks pass.
+WP-1.9 adds the PR-side gates below and moves the long-running evidence to
+nightly/release workflows. Coverage is no longer a separate lane: the `test`
+job measures the workspace once and owns the floor and the LCOV artifact. This
+is the D14/P-7 split: expensive or environment-sensitive work is a
+release-checklist item, while a PR still proves the mechanism compiles and the
+cheap checks pass.
 
 | Lane | Trigger | Command | Why it is safe for PRs |
 |---|---|---|---|
 | `bench-build` | Code change | `cargo bench --workspace --all-features --locked --no-run` | Compiles every Criterion target; does not measure. |
 | `fuzz-build` | Code or `fuzz/**` change | `RUSTUP_TOOLCHAIN=nightly-2026-11-04 cargo +nightly-2026-11-04 fuzz build --target x86_64-unknown-linux-gnu` and the pinned `cargo fmt` check | Builds the five targets with a pinned nightly and the gnu target (ASan is incompatible with a musl-host toolchain) and checks their formatting; does not fuzz. |
 | `hygiene` | Code or dependency change | `cargo machete`; `cargo +nightly-2026-11-04 udeps --workspace --all-targets`; `bash scripts/check-runtime-layering.sh` | Deterministic dependency-graph and layering checks. |
-| `coverage` | Code change | `cargo llvm-cov --workspace --all-features --locked --summary-only --fail-under-lines "$MIN_LINE_COVERAGE"` then `cargo llvm-cov report --lcov --output-path target/lcov.info` | Runs the test suite with instrumentation, enforces a configurable line floor, and uploads the LCOV report. |
+| `test` (coverage) | Code change | `cargo llvm-cov --workspace --all-features --locked --summary-only --fail-under-lines "$MIN_LINE_COVERAGE"`, then `cargo test --workspace --all-features --locked --doc` and `cargo llvm-cov report --lcov --output-path target/lcov.info` | Runs the workspace suite once with instrumentation, enforces a configurable line floor, runs the explicit doctest step, and uploads the LCOV report. |
 
 The coverage floor defaults to **85%** and is configurable with the
-`MIN_LINE_COVERAGE` repository variable. The full workspace measured **88.22%
-lines** (and 85.97% functions) on the WP-1.9 development host; 85 leaves a
-small platform-noise margin while still failing a real regression. Raise the
-variable as coverage improves; lowering it needs a reviewed reason. The job
-uploads `target/lcov.info` and the summary text on every run,
-including failures, so a regression can be inspected without re-running.
+`MIN_LINE_COVERAGE` repository variable (`vars.MIN_LINE_COVERAGE || '85'` in
+`ci.yml`). The full workspace measured **88.22% lines** (and 85.97% functions)
+on the WP-1.9 development host; 85 leaves a small platform-noise margin while
+still failing a real regression. Raise the variable as coverage improves;
+lowering it needs a reviewed reason.
+
+The `test` lane owns the measurement, the floor, the explicit doctest step and
+the `coverage-${{ github.run_id }}` LCOV artifact. `cargo llvm-cov` does not run
+doctests, so the lane runs `cargo test --workspace --all-features --locked --doc`
+separately. The LCOV report is generated and uploaded with `if: always()`, so
+`target/lcov.info` and the summary text are available on every run, including
+failures, and a regression can be inspected without re-running.
 
 `hygiene` installs `cargo-machete` and `cargo-udeps` at pinned versions.
 `cargo-machete` checks the declared dependency edges; `cargo-udeps` compiles
@@ -339,7 +349,7 @@ final-tag checklist item, not a PR gate.
 | Fuzz execution | Not run | 600 s per target, 1 shard (`fuzz.yml`, 04:17 UTC) | 5 shards × 17,280 s per target (≈24 target-hours) on GitHub-hosted runners |
 | Benchmark compile | `bench-build` | Runs the full suite | Required |
 | Benchmark threshold | Not run | `bench.yml` compares to `benches/baseline.json`; above the committed tolerance fails (2.0.0: 50%, retry-once) | Required |
-| Coverage | `coverage`, 85% line floor | Same lane on code changes | Required through green `ci-gate` ancestry |
+| Coverage | `test` (`cargo llvm-cov`), 85% line floor | Same `test` lane on code changes | Required through green `ci-gate` ancestry |
 | machete/udeps/layering | `hygiene` | Same lane on code changes | Required through green `ci-gate` ancestry |
 
 The 24-hour fuzz run and the thresholded benchmark run are **release-checklist
@@ -460,7 +470,7 @@ that would restore the flake without measuring compile work.
 `ci-gate` is the single check that should be required for `main`. It depends on
 `changes`, `clippy`, `test`, `build`, `ha-matrix`, `openapi`, `contrib`,
 `docs-check`, `container-check`, `security-check`, `bench-build`, `fuzz-build`,
-`hygiene`, `coverage`, and `defaults` and fails if any of them reports `failure`
+`hygiene`, and `defaults`, and fails if any of them reports `failure`
 or `cancelled`. Jobs that
 were skipped because their paths did not change count as success, which is what
 lets a docs-only PR merge without a Rust run. Requiring every individual job
@@ -701,8 +711,8 @@ Approximate runner-minutes per run (sum of billed jobs; parallel jobs count sepa
 | Activity | Typical minutes |
 |---|---|
 | Docs-only PR (`changes` + `ci-gate` + docs `meta` + `cargo-deny`) | 2–4 |
-| Code PR (`changes`, `clippy`, `test`, `build` ×3, `ha-matrix`, `ci-gate`) | 20–25 |
-| Code PR extra lanes (`bench-build`, `fuzz-build`, `hygiene`, `coverage`) | 30–45 |
+| Code PR (`changes`, `clippy`, `test`, `build` ×3, `ha-matrix`, `ci-gate`) | 30–40 |
+| Code PR extra lanes (`bench-build`, `fuzz-build`, `hygiene`) | 20–30 |
 | OpenAPI-only PR | 2–3 |
 | Contrib-only PR | 1–2 |
 | Container PR (`compose` + `smoke` + `release-image` stub build) | 8–11 |
@@ -713,9 +723,11 @@ Approximate runner-minutes per run (sum of billed jobs; parallel jobs count sepa
 | Nightly bench (full Criterion suite + comparison) | 10–20 |
 | Release run (prebuilt-image pipeline) | 25–35 |
 
-The `coverage` lane is the largest new PR cost because it re-runs the test
-suite with LLVM instrumentation; `fuzz-build` and `bench-build` compile
-optimized/nightly trees. They run in parallel, so the critical path grows by
+The merged `test` lane is the largest PR job because it instruments the whole
+suite; fusing coverage into it removes the second checkout, toolchain and
+compile, but the instrumented run is still heavier than a plain `cargo test`.
+`fuzz-build` and `bench-build` compile optimized/nightly trees. They run in
+parallel, so the critical path grows by
 roughly 10–15 minutes, not by the sum. A nightly run that also triggers the
 scheduled fuzz and bench workflows adds roughly 55–90 minutes across both, but
 only once per day and only on the default branch.

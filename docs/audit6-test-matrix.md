@@ -264,7 +264,7 @@ the named checks below prove the mechanism and the fast gates.
 | Criterion benches for pipeline/filter/cache/stats/metrics | `crates/sito-test/benches/pipeline_bench.rs`, `crates/sito-filter/benches/lookup.rs`, `crates/sito-cache/benches/cache_bench.rs`, `crates/sito-stats/benches/stats_bench.rs`, `crates/sito-stats/benches/metrics_bench.rs` | `BENCH_ENVIRONMENT=github-ubuntu-24.04 cargo bench --workspace --all-features --locked --no-run` |
 | Stored baseline and save command | `benches/baseline.json`, `scripts/save-bench-baseline.sh` | `scripts/save-bench-baseline.sh` |
 | Prometheus exposition parses, HELP/TYPE valid, no duplicate series | `rendered_exposition_parses_with_docs_and_without_duplicate_series` | `cargo test -p sito-stats --test prometheus_exposition` |
-| P3-18 — machete/udeps/coverage | `hygiene` and `coverage` jobs in `ci.yml`; local commands below | `cargo machete`; `cargo +nightly udeps --workspace --all-targets`; `cargo llvm-cov --workspace --all-features --summary-only` |
+| P3-18 — machete/udeps/coverage | `hygiene` job and `test (coverage)` job in `ci.yml`; local commands below | `cargo machete`; `cargo +nightly udeps --workspace --all-targets`; `cargo llvm-cov --workspace --all-features --summary-only` |
 | P3-18 — clippy is `--locked`, security runs on every PR | `ci.yml` `clippy` step and `security-check` condition | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
 | P3-17 — manual docs dispatch checks the whole tree | `docs.yml` empty-tree range for `workflow_dispatch`/`merge_group` | inspect `.github/workflows/docs.yml`; `actionlint` |
 | P3-19 — reviewed advisory suppression | `deny.toml` keeps only the reviewed `RUSTSEC-2026-0374` (`basic-toml` via `askama_derive`, build-time, no safe upgrade); CI's current advisory DB detects it | `cargo deny check` |
@@ -295,7 +295,7 @@ of the feature gate, including an absence guard on the default dependency graph.
 | Default test harness compiles without HA | `ha-matrix` default `sito-test` step | `cargo test -p sito-test --no-default-features --locked` |
 | Portable contract crate stays independent of the implementation | `crate_manifest_does_not_depend_on_the_runtime_implementation`, `contract_types_serialize_and_parse_without_runtime_dependencies` | `cargo test -p sito-ha-types --locked` |
 | HA acceptance tests are explicitly opt-in | `m8_acceptance` and `m11_ha_partition` are `#![cfg(feature = "ha")]`; `fixtures::ha` is feature-gated | `cargo test -p sito-test --features ha --test m8_acceptance --test m11_ha_partition` |
-| All-features lanes lint and instrument HA code | `clippy`, `bench-build`, `coverage` use `--all-features`; release builds use `embed-ui,ha,mimalloc` | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`; `cargo test --workspace --all-features --locked` |
+| All-features lanes lint and instrument HA code | `clippy`, `bench-build`, and `test (coverage)` use `--all-features`; release builds use `embed-ui,ha,mimalloc` | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`; `cargo test --workspace --all-features --locked` |
 
 ## WP-1.10 — docs structure and migration guide
 
