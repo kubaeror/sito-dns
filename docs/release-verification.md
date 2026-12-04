@@ -26,7 +26,7 @@ changes**.
 |---|---|
 | Tagged release workflow (H10) | **SUCCESS — [run 47318101852](https://github.com/kubaeror/sito-dns/actions/runs/47318101852)**: verify tag/release gate, three builds, SBOM/stage, artifact E2E, multi-arch image build/scan/sign/SBOM/attestation/live smoke, publish |
 | Hosted root-gated HA (E5) | **SUCCESS — [run 47320021140](https://github.com/kubaeror/sito-dns/actions/runs/47320021140)** on `7872ccc` |
-| Image | `ghcr.io/kubaeror/sito-dns@sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`; `latest` and `2.0.1` both resolve to it. `2.0.0` remains `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
+| Image | `ghcr.io/kubaeror/sito-dns@sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`; the version (`2.0.1`), minor (`2.0`) and `latest` tags all resolve to it. `2.0.0` remains `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
 | Platforms and attestations | `linux/amd64`, `linux/arm64`, `linux/arm/v7` plus attestation manifests |
 | Scan | Trivy 0.67.0 with `--severity HIGH,CRITICAL --ignore-unfixed`: **0 HIGH/CRITICAL on all three platforms** |
 | Signature, provenance and SBOM | Cosign keyless signature verified; SLSA provenance and SPDX SBOM attestations present |
@@ -49,7 +49,7 @@ same entrypoint, healthcheck, ports and `/var/lib/sito` volume as 2.0.0, but it
 is larger and includes a shell (it is no longer distroless). There are no
 resolver/API/config/DB/HA behavior changes.
 
-### Release incident: the first H10 attempt was not clean
+### 2.0.1 release incident: distroless libssl scan failure
 
 The first H10 run
 [47304618259](https://github.com/kubaeror/sito-dns/actions/runs/47304618259)
@@ -57,15 +57,16 @@ on tag `v2.0.1` at `c9910a6` failed at "Scan the published image for
 vulnerabilities". Trivy's refreshed database marked the distroless
 `cc-debian13` base's `libssl3t64` 3.5.9 HIGH findings as fixed
 (`3.5.10-1~deb13u1`), and the distroless tag had no newer digest. The image push
-step had already published `2.0.1` and `latest` to
+step had already published the version (`2.0.1`), minor (`2.0`) and `latest`
+tags to
 `sha256:dde46638d0a79c953d3c6ac1ae9bd380c4901f4d2f2bdf31e782879736ada58b`
-before the scan, so `latest` pointed at that vulnerable image until the
+before the scan, so all three pointed at that vulnerable image until the
 successful rerun; the GitHub release stayed a draft. PR #36
 ([#36](https://github.com/kubaeror/sito-dns/pull/36)) fixed the base,
 artifact-E2E pin, QEMU setup, docs and a stale release-workflow check, and was
 merged as `198b50e`. The tag was force-moved to `7872ccc`; the H10 rerun
-succeeded and repointed both tags to `sha256:7302d60e...`. Do not describe this
-release as a clean first attempt.
+succeeded and repointed all three tags to `sha256:7302d60e...`. Do not describe
+this release as a clean first attempt.
 
 H2 remains the **2026-12-03 release-owner waiver, not green**; no continuous
 soak is claimed. H4 remains **PASS WITH RESIDUALS**. H1/H2 were not rerun for
@@ -75,7 +76,8 @@ soak is claimed. H4 remains **PASS WITH RESIDUALS**. H1/H2 were not rerun for
 
 **Status: PUBLISHED.** The
 [`v2.0.0` GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0)
-is public and the repository latest, published `2026-12-04T02:04:23Z`. The
+is public and was the repository latest at publication, published
+`2026-12-04T02:04:23Z`. The
 annotated tag `v2.0.0` (`4c84cfc`) points at
 `f1d5c0a01944a4ad201310d9f69caf77aa05dc50` (`f1d5c0a`); `main` is `2446053`
 (the merge of PR #33). The runtime source is `c4833dc`; `f1d5c0a` changes only
@@ -86,10 +88,17 @@ digest.
 |---|---|
 | Tagged release workflow (H10) | **SUCCESS — [run 47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)** on `v2.0.0`/`f1d5c0a`: verify tag/branch, three builds, SBOM/stage, artifact E2E, multi-arch image build/scan/sign/SBOM/attestation/live smoke, publish |
 | Hosted root-gated HA (E5) | **SUCCESS — [run 47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337)**, `root-ownership` on `f1d5c0a` (1m54s) |
-| Image | `ghcr.io/kubaeror/sito-dns@sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `latest` and `2.0.0` both resolve to it. `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
+| Image | `ghcr.io/kubaeror/sito-dns@sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `2.0.0` remains this digest. At publication, `latest`, `2.0.0` and the then-current minor tag `2.0` resolved to it. `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
 | Platforms and attestations | `linux/amd64`, `linux/arm64`, `linux/arm/v7` plus attestation manifests |
 | Release assets | Three signed archives (`.sig`/`.pem`/`.sha256`), `SHA256SUMS` and the `sito.spdx.json` SBOM |
-| GitHub release pointer | `v2.0.0` is not a draft, not a prerelease, and is the repository latest |
+| GitHub release pointer | `v2.0.0` is not a draft, not a prerelease, and was the repository latest at publication |
+
+Current 2.0.1 state: `latest`, the version tag `2.0.1` and the moving minor tag
+`2.0` all resolve to
+`sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`,
+and `v2.0.1` is the repository latest. Use the
+[2.0.1 verification section](#published-201-patch-release-2026-12-04) for
+current-release checks.
 
 ### Release incident: the first H10 attempt was not clean
 
@@ -160,10 +169,10 @@ recorded in [Published 2.0.0 release](#published-200-release-2026-12-04).
 | Root-gated HA ownership (local) | **PASS** | `1 passed; 0 failed` for `test_m8_root_owned_key_chown_activates_ha` on `c4833dc` |
 | Hosted root-gated HA ownership (E5) | **PASS — [run 47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337)** | `root-ownership` on `f1d5c0a`, 1m54s |
 | H3 DNAME acceptance | **UNCHANGED — accepted residual** | R-1 is a separate accepted P1; it is not a hardening gate |
-| H10 tag/release | **PUBLISHED — [run 47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)** | SUCCESS on `v2.0.0`/`f1d5c0a`; GitHub release `v2.0.0` public and latest at `2026-12-04T02:04:23Z`; signed archives, SBOM and image published |
+| H10 tag/release | **PUBLISHED — [run 47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)** | SUCCESS on `v2.0.0`/`f1d5c0a`; GitHub release `v2.0.0` public and the repository latest at publication (`2026-12-04T02:04:23Z`); signed archives, SBOM and image published |
 | E4 per-architecture image scan | **PASS** | final digest `sha256:7521...` scanned for `linux/amd64`, `linux/arm64` and `linux/arm/v7`; no fixed HIGH/CRITICAL finding. The first H10 attempt failed on `libzstd1` CVE-2026-124851 (see the [release incident](#release-incident-the-first-h10-attempt-was-not-clean)) |
 | Image signature, SBOM, attestations and live smoke | **PASS** | keyless cosign signature verified at `release.yml@refs/tags/*`; SPDX SBOM and provenance attestations present; live DNS/health/API-v2/schema-v2 smoke passed in `docker-build-push` |
-| `latest` pointer | **MOVED — 2.0.0** | `latest` and `2.0.0` both resolve to `sha256:7521...`; `1.9.5` remains available at `sha256:440e...`; GitHub latest release is `v2.0.0` |
+| `latest` pointer | **MOVED AT PUBLICATION — 2.0.0** | At publication, `latest`, `2.0.0` and the then-current minor tag `2.0` resolved to `sha256:7521...`; `2.0.0` remains there and `1.9.5` remains at `sha256:440e...`. Current `latest`/`2.0` is the 2.0.1 image at `sha256:7302...`; GitHub latest release is `v2.0.1` |
 | Local structural gate | **GREEN** | `check-file-size.sh` and `check-function-size.sh` pass on `c4833dc`; see [debt register D12](2.1-architecture-debt.md#d12-large-production-files-still-carry-multiple-responsibilities) |
 | Final docs/quality gate (2026-12-04) | **PASS** | `check_markdown_links.py` (85 files), `check_config_reference.py --github` (199 keys), `check_migration_guide.py --github` (12 BC IDs), `check_test_matrix.py` (823 names), `check-error-swallowing.sh`, `git diff --check` |
 
@@ -387,11 +396,16 @@ and cannot mark the GitHub release as a stable/latest release.
 
 ### `latest` moved to 2.0.0 with the final tag
 
+**Historical record.** This subsection records the 2.0.0 publication. The
+current `latest` and `2.0` tags point at the 2.0.1 digest `sha256:7302...`; see
+[Published 2.0.1 patch release](#published-201-patch-release-2026-12-04) for the
+current pointers.
+
 Prerelease tags such as `v2.0.0-rc.2` may publish version-only Docker tags and a
 prerelease GitHub release, but they must not move the repository's `latest`
 image tag or latest release pointer. The rc.2 prerelease correctly left `latest`
-on the then-current 1.9.5; the final `v2.0.0` release moved both pointers.
-Record the post-release state:
+on the then-current 1.9.5; the final `v2.0.0` release moved `latest` and `2.0`
+at publication. The historical post-2.0.0 state was recorded with:
 
 ```bash
 IMAGE="ghcr.io/kubaeror/sito-dns"
@@ -399,28 +413,43 @@ LATEST_DIGEST="$(docker buildx imagetools inspect "${IMAGE}:latest" \
   --format '{{.Manifest.Digest}}')"
 V2_DIGEST="$(docker buildx imagetools inspect "${IMAGE}:2.0.0" \
   --format '{{.Manifest.Digest}}')"
+V20_DIGEST="$(docker buildx imagetools inspect "${IMAGE}:2.0" \
+  --format '{{.Manifest.Digest}}')"
 V195_DIGEST="$(docker buildx imagetools inspect "${IMAGE}:1.9.5" \
   --format '{{.Manifest.Digest}}')"
-printf 'latest=%s\n2.0.0=%s\n1.9.5=%s\n' \
-  "${LATEST_DIGEST}" "${V2_DIGEST}" "${V195_DIGEST}"
+printf 'latest=%s\n2.0.0=%s\n2.0=%s\n1.9.5=%s\n' \
+  "${LATEST_DIGEST}" "${V2_DIGEST}" "${V20_DIGEST}" "${V195_DIGEST}"
 gh release list --limit 100 --json tagName,isLatest \
   --jq '.[] | select(.isLatest) | .tagName'
 ```
 
-Expected after publication: `latest` and `2.0.0` both print
+Expected at the 2.0.0 publication: `latest`, `2.0.0` and `2.0` all printed
 `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`,
-`1.9.5` still prints
+`1.9.5` printed
 `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`,
-and `gh release list` prints `v2.0.0`. A prerelease that moved either pointer is
+and `gh release list` printed `v2.0.0`.
+
+Current post-2.0.1 state: `latest`, `2.0.1` and `2.0` all print
+`sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`,
+`2.0.0` prints
+`sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`,
+`1.9.5` prints
+`sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`,
+and `gh release list` prints `v2.0.1`. A prerelease that moved either pointer is
 a release blocker and must be reverted before proceeding (see the prerelease
 checks in [Verify the published image](#verify-the-published-image)).
 
 ## Verify the workflow run
 
-**Status 2026-12-04: H10 completed.** The `v2.0.0` tag was pushed and the
+**Status 2026-12-04: H10 completed for 2.0.0; the current H10 is 2.0.1.** The
+`v2.0.0` tag was pushed and the
 [run 47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)
-is SUCCESS on `f1d5c0a`; the GitHub release is public and `latest`. The commands
-below remain the procedure for the next release.
+is SUCCESS on `f1d5c0a`; that release became public at publication. The current
+2.0.1 H10 [run
+47318101852](https://github.com/kubaeror/sito-dns/actions/runs/47318101852)
+also succeeded (see
+[Published 2.0.1 patch release](#published-201-patch-release-2026-12-04)). The
+commands below remain the procedure for the next release.
 
 After pushing a release tag:
 
@@ -437,10 +466,12 @@ generated tags. The release is a draft until `publish-release` succeeds.
 
 ## Verify the published image
 
-Set the release tag and derive the Docker tag, which omits the leading `v`:
+Set the release tag and derive the Docker tag, which omits the leading `v`. The
+default below is the current 2.0.1 release; for the historical 2.0.0 image, set
+`RELEASE_TAG=v2.0.0` explicitly:
 
 ```bash
-RELEASE_TAG=v2.0.0
+RELEASE_TAG=v2.0.1
 IMAGE="ghcr.io/kubaeror/sito-dns"
 TAG="${RELEASE_TAG#v}"
 ```

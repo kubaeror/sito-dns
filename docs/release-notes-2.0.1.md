@@ -60,7 +60,7 @@ behavior.
 |---|---|
 | Tagged release workflow (H10) | **SUCCESS — [run 47318101852](https://github.com/kubaeror/sito-dns/actions/runs/47318101852)**: verify tag/release gate, three builds, SBOM/stage, artifact E2E, multi-arch image build/scan/sign/SBOM/attestation/live smoke, publish |
 | Hosted root-gated HA (E5) | **SUCCESS — [run 47320021140](https://github.com/kubaeror/sito-dns/actions/runs/47320021140)** on `7872ccc` |
-| Image | `ghcr.io/kubaeror/sito-dns@sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`; `latest` and `2.0.1` both resolve to it. `2.0.0` remains `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
+| Image | `ghcr.io/kubaeror/sito-dns@sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`; the version (`2.0.1`), minor (`2.0`) and `latest` tags all resolve to it. `2.0.0` remains `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
 | Platforms and attestations | `linux/amd64`, `linux/arm64`, `linux/arm/v7` plus attestation manifests |
 | Scan | Trivy 0.67.0 with `--severity HIGH,CRITICAL --ignore-unfixed`: **0 HIGH/CRITICAL on all three platforms** |
 | Signature, provenance and SBOM | Cosign keyless signature verified; SLSA provenance and SPDX SBOM attestations present |
@@ -80,14 +80,15 @@ on tag `v2.0.1` at `c9910a6` failed at
 "Scan the published image for vulnerabilities". Trivy's refreshed database
 marked the distroless `cc-debian13` base's `libssl3t64` 3.5.9 HIGH findings as
 fixed (`3.5.10-1~deb13u1`), and the distroless tag had no newer digest. The
-image push step had already published `2.0.1` and `latest` to
+image push step had already published the version (`2.0.1`), minor (`2.0`) and
+`latest` tags to
 `sha256:dde46638d0a79c953d3c6ac1ae9bd380c4901f4d2f2bdf31e782879736ada58b`
-before the scan, so `latest` pointed at that vulnerable image until the
+before the scan, so all three pointed at that vulnerable image until the
 successful rerun; the GitHub release stayed a draft. PR #36
 ([#36](https://github.com/kubaeror/sito-dns/pull/36)) fixed the base,
 artifact-E2E pin, QEMU setup, docs and a stale release-workflow check, and was
 merged as `198b50e`. The tag was force-moved to `7872ccc`; the H10 rerun
-succeeded and repointed both tags to `sha256:7302d60e...`.
+succeeded and repointed all three tags to `sha256:7302d60e...`.
 
 ## Verification and residuals
 

@@ -23,19 +23,20 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 > resolver, API, configuration, database or HA behavior changes**. H10 (run 47318101852) and
 > hosted E5 (run 47320021140) succeeded. The image
 > `sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`
-> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; `latest` and `2.0.1`
-> both resolve to it; Trivy 0.67.0 found no fixed HIGH/CRITICAL finding on any
-> platform, and the keyless signature, SLSA provenance and SPDX SBOM
-> attestation are present. The image is built on digest-pinned
-> `debian:13.8-slim` with current OpenSSL/libzstd security updates instead of
-> the 2.0.0 distroless base; it remains nonroot with the same entrypoint,
-> healthcheck, ports and volume, but is larger and includes a shell. The first
-> H10 attempt was not clean: run 47304618259 failed the scan on the distroless
-> `libssl3t64` 3.5.9 after pushing `2.0.1`/`latest` to `dde46638...`; PR #36
-> moved the base, the tag was force-moved to `7872ccc`, and the successful
-> rerun repointed both tags to `7302d6...`. H2 remains the **2026-12-03
-> release-owner waiver, not green** (no continuous soak claim), and H4 remains
-> **PASS WITH RESIDUALS**; H1/H2 were not rerun for 2.0.1.
+> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; the version (`2.0.1`),
+> minor (`2.0`) and `latest` tags all resolve to it; Trivy 0.67.0 found no fixed
+> HIGH/CRITICAL finding on any platform, and the keyless signature, SLSA
+> provenance and SPDX SBOM attestation are present. The image is built on
+> digest-pinned `debian:13.8-slim` with current OpenSSL/libzstd security updates
+> instead of the 2.0.0 distroless base; it remains nonroot with the same
+> entrypoint, healthcheck, ports and volume, but is larger and includes a shell.
+> The first H10 attempt was not clean: run 47304618259 failed the scan on the
+> distroless `libssl3t64` 3.5.9 after pushing the version, minor (`2.0`) and
+> `latest` tags to `dde46638...`; PR #36 moved the base, the tag was force-moved
+> to `7872ccc`, and the successful rerun repointed all three tags to
+> `7302d6...`. H2 remains the **2026-12-03 release-owner waiver, not green**
+> (no continuous soak claim), and H4 remains **PASS WITH RESIDUALS**; H1/H2 were
+> not rerun for 2.0.1.
 >
 > **2.0.0 remains the previous release.** The
 > [`v2.0.0` GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0)
@@ -43,8 +44,9 @@ runner-minute budget are documented in **[docs/ci.md](docs/ci.md)**.
 > `main` `2446053`, runtime source `c4833dc` (Tasks 1–18 plus the H4 delta
 > fixes). H10 run 47247375431 succeeded and the published image
 > `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
-> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; `latest` and `2.0.0`
-> resolved to it at publication. `1.9.5` remains available at
+> covers `linux/amd64`, `linux/arm64` and `linux/arm/v7`; at publication,
+> `latest`, `2.0.0` and the then-current minor tag `2.0` resolved to it.
+> `1.9.5` remains available at
 > `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`
 > as the previous stable line. The first H10 attempt was not clean: it failed on
 > `libzstd1` CVE-2026-124851 in the distroless base after pushing image tags

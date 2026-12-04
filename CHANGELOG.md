@@ -23,7 +23,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   also succeeded on `7872ccc`.
 - Image `sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`
   is published for `linux/amd64`, `linux/arm64` and `linux/arm/v7` with
-  attestations; `latest` and `2.0.1` both resolve to it. `2.0.0` remains
+  attestations; the version (`2.0.1`), minor (`2.0`) and `latest` tags all
+  resolve to it. `2.0.0` remains
   `sha256:752121...` and `1.9.5` remains
   `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`.
   The Trivy 0.67.0 scan found no fixed HIGH/CRITICAL finding on any platform;
@@ -32,11 +33,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `2026-12-04T10:46Z`.
 - **Release incident.** The first H10 attempt (run 47304618259) failed at the
   image scan on `libssl3t64` 3.5.9 in the distroless base after the push step
-  had already published `2.0.1` and `latest` to `dde46638...`. PR #36 moved the
+  had already published the version, minor (`2.0`) and `latest` tags to
+  `dde46638...`. PR #36 moved the
   base to digest-pinned `debian:13.8-slim`, aligned the artifact-E2E pin, added
   QEMU for the ARM base upgrade and fixed a stale release-workflow check;
   merged as `198b50e`. The tag was force-moved to `7872ccc`, and the successful
-  rerun repointed both tags to `7302d6...`. This was not a clean first attempt.
+  rerun repointed all three tags to `7302d6...`. This was not a clean first
+  attempt.
 - H2 remains the **2026-12-03 release-owner waiver, not green**; H4 remains
   **PASS WITH RESIDUALS**. H1/H2 were not rerun for 2.0.1 because the runtime
   source is unchanged.
@@ -70,7 +73,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **Published.** The [`v2.0.0` GitHub
   release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0) is public
-  and the repository latest, published `2026-12-04T02:04:23Z`. The annotated
+  and was the repository latest at publication, published
+  `2026-12-04T02:04:23Z`. The annotated
   tag points at `f1d5c0a`; `main` is `2446053` (merge of PR #33) and the runtime
   source is `c4833dc`.
 - Tagged release workflow (H10) [run
@@ -82,8 +86,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   also succeeded on `f1d5c0a`.
 - Image `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
   is published for `linux/amd64`, `linux/arm64` and `linux/arm/v7` with
-  attestations; `latest` and `2.0.0` both resolve to it. `1.9.5` remains
+  attestations; at publication, `latest`, `2.0.0` and the then-current minor tag
+  `2.0` resolved to it, and `2.0.0` remains at this digest. `1.9.5` remains
   available at `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`.
+  The later 2.0.1 release moved `latest` and `2.0` to `sha256:7302...`.
   Release archives are cosign-signed and the SPDX SBOM is attached.
 - **Release incident.** The first H10 attempt (run 47232423549) failed on
   `libzstd1` CVE-2026-124851 in the distroless base after the image push step

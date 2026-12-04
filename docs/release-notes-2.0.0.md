@@ -4,7 +4,8 @@
 
 **Status: published stable release.** The
 [`v2.0.0` GitHub release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.0)
-is public and the repository latest. The annotated tag `v2.0.0` points at
+is public and was the repository latest at publication. The annotated tag
+`v2.0.0` points at
 `f1d5c0a` (artifact-E2E runtime pin); `main` is `2446053` (merge of PR #33) and
 the runtime source is `c4833dc20afba8c4d4239997124e1ea59a68c436` (`c4833dc`).
 The tagged release workflow (H10, [run
@@ -37,7 +38,8 @@ pin. The final run passed and republished the tags to the fixed digest.
 - **Source:** `v2.0.0` -> `f1d5c0a` (runtime `c4833dc`; workspace reports
   `2.0.0`)
 - **Image:** `ghcr.io/kubaeror/sito-dns@sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`
-  (`latest` and `2.0.0`); `linux/amd64`, `linux/arm64`, `linux/arm/v7`
+  (`latest`, `2.0.0` and the then-current minor tag `2.0` at publication;
+  `2.0.0` remains); `linux/amd64`, `linux/arm64`, `linux/arm/v7`
 - **Config schema:** v2 only (`config_version = 2`); a v1 file must be migrated
 - **Database:** statistics schema v2; explicit/opt-in `sito db migrate`
 - **HA:** protocol v2; a coordinated cluster upgrade is required
@@ -226,9 +228,9 @@ index is BC-1 through BC-12:
 
 ### Installer and containers
 
-The installer resolves the latest **stable** release by default, which is now
-2.0.0. Install it with its explicit version/tag (and pin the digest for
-production):
+At the 2.0.0 publication, the installer resolved the latest **stable** release
+by default, which was 2.0.0; the current stable release is 2.0.1. Install 2.0.0
+with its explicit version/tag (and pin the digest for production):
 
 ```bash
 SITO_VERSION=2.0.0 bash contrib/install.sh
@@ -287,11 +289,11 @@ explicit release-owner waiver, not a green gate.
 | H7 upgrade E2E, H8 Docker E2E, installer and archived installer E2E | **PASS — `c4833dc`** — installer `installer E2E OK`; migration `PASS: 1.9.5 data-dir migration and rollback acceptance`; archived installer PASS; Docker `docker upgrade E2E OK (sito:1.9.5 -> sito:phase3 -> rollback)` |
 | Root-gated HA ownership | **PASS (local and hosted)** — `1 passed; 0 failed` for `test_m8_root_owned_key_chown_activates_ha` on `c4833dc`; hosted E5 [run 47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337) passed on `f1d5c0a` (1m54s) |
 | Thresholded benchmark gate | **PASS — [run 46508132385](https://github.com/kubaeror/sito-dns/actions/runs/46508132385)** — SUCCESS, 34 measured, 50% tolerance, `all benchmarks are within tolerance`, one documented `+100%` noise entry |
-| H10 tagged release workflow | **PUBLISHED — [run 47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)** — SUCCESS on `v2.0.0`/`f1d5c0a`: tag/branch, three builds, SBOM, artifact E2E, image build/scan/sign/SBOM/attestation/live smoke, publish. GitHub release `v2.0.0` public and latest at `2026-12-04T02:04:23Z` |
+| H10 tagged release workflow | **PUBLISHED — [run 47247375431](https://github.com/kubaeror/sito-dns/actions/runs/47247375431)** — SUCCESS on `v2.0.0`/`f1d5c0a`: tag/branch, three builds, SBOM, artifact E2E, image build/scan/sign/SBOM/attestation/live smoke, publish. GitHub release `v2.0.0` public and the repository latest at publication (`2026-12-04T02:04:23Z`) |
 | E4 per-architecture image scan | **PASS** — final digest `sha256:7521...` scanned for `linux/amd64`, `linux/arm64` and `linux/arm/v7`; no fixed HIGH/CRITICAL finding |
 | E5 root-gated HA ownership lane | **PASS — [run 47248855337](https://github.com/kubaeror/sito-dns/actions/runs/47248855337)** — hosted run on `f1d5c0a` |
 | Image signature/SBOM/attestation and live image smoke | **PASS** — signed archives and `sito.spdx.json`; keyless image signature, provenance/SPDX attestations and the live DNS/health/API-v2/schema-v2 smoke passed |
-| `latest` pointer | **MOVED — 2.0.0** — `latest` and `2.0.0` both `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e` |
+| `latest` pointer | **MOVED AT PUBLICATION — 2.0.0** — at publication, `latest`, `2.0.0` and the then-current minor tag `2.0` all resolved to `sha256:7521210792591b7582f3700496a18c73e1c345854f7062f5e28b2e89bad75ccb`; `2.0.0` remains there and `1.9.5` remains `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`. The later 2.0.1 release moved `latest` and `2.0` to `7302...` |
 | OpenAPI snapshot | `docs/openapi.json` reports `info.version = 2.0.0`; the contract/snapshot test passed in the final CI run |
 | Docs truth checks | Internal link check, config reference, 12 BC IDs, test-matrix names and the catalog check pass on this tree |
 
