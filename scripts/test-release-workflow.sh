@@ -268,14 +268,18 @@ expect_job_match "${CI}" "docs-check" "needs.changes.outputs.code == 'true'" "do
 expect_match "${CI}" '^  bench-build:' "CI has a benchmark compile job"
 expect_match "${CI}" '^  fuzz-build:' "CI has a fuzz target build job"
 expect_match "${CI}" '^  hygiene:' "CI has a machete/udeps job"
-expect_match "${CI}" '^  coverage:' "CI has a coverage job"
+expect_absent "${CI}" '^  coverage:' "the coverage job is merged into test"
+expect_job_match "${CI}" "test" 'cargo llvm-cov --workspace --all-features --locked' "test measures coverage"
+expect_job_match "${CI}" "test" '--fail-under-lines' "test enforces the coverage floor"
+expect_job_match "${CI}" "test" 'MIN_LINE_COVERAGE' "test reads the coverage floor variable"
+expect_job_match "${CI}" "test" 'cargo test --workspace --all-features --locked --doc' "test still runs doctests"
 expect_match "${CI}" '^  ha-matrix:' "CI has a no-HA/HA feature matrix job"
 expect_job_match "${CI}" "ha-matrix" 'cargo tree -p sito -p sito-api -p sito-test --no-default-features' "the HA matrix asserts the default workspace crates are HA-free"
-expect_match "${CI}" 'needs: \[changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, coverage, ha-matrix, defaults\]' "ci-gate requires the merged jobs"
+expect_match "${CI}" 'needs: \[changes, clippy, test, build, openapi, contrib, docs-check, container-check, security-check, bench-build, fuzz-build, hygiene, ha-matrix, defaults\]' "ci-gate requires the merged jobs"
 # Every gate name still exists as a job after the dedup; `ci-gate` remains the
 # single required check.
 for gate in changes clippy test build openapi contrib docs-check container-check \
-    security-check bench-build fuzz-build hygiene coverage ha-matrix defaults ci-gate; do
+    security-check bench-build fuzz-build hygiene ha-matrix defaults ci-gate; do
     expect_match "${CI}" "^  ${gate}:" "required job ${gate} still exists"
 done
 expect_match "${CI}" 'cargo bench --workspace --all-features --locked --no-run' "CI compiles the benches"
