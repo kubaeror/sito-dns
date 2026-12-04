@@ -9,11 +9,37 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Release
 
-- **Prepared.** 2.0.1 is the current patch release; publication, the image
-  digest and the scan/sign/SBOM evidence will be recorded by the 2.0.1 H10 run.
-  2.0.0 remains the previous release (`v2.0.0` -> `f1d5c0a`, runtime `c4833dc`,
-  image `sha256:752121...`). H2 remains the **2026-12-03 release-owner waiver,
-  not green**; H4 remains **PASS WITH RESIDUALS**.
+- **Published.** The [`v2.0.1` GitHub
+  release](https://github.com/kubaeror/sito-dns/releases/tag/v2.0.1) is public
+  and the repository latest, published `2026-12-04T10:50:10Z`. The annotated
+  tag peels to `7872ccc`; `main` is `198b50e` (merge of PR #36) and the runtime
+  source remains `c4833dc`.
+- Tagged release workflow (H10) [run
+  47318101852](https://github.com/kubaeror/sito-dns/actions/runs/47318101852)
+  is SUCCESS: tag/release gate, three builds, SBOM, artifact E2E, multi-arch
+  image build/scan/sign/SBOM/attestation/live smoke, and publish. Hosted
+  root-gated HA (E5) [run
+  47320021140](https://github.com/kubaeror/sito-dns/actions/runs/47320021140)
+  also succeeded on `7872ccc`.
+- Image `sha256:7302d60e5530c0f5d72b1aade7ffe13e45eafe1e573a4c75b924f6f35fb3f9af`
+  is published for `linux/amd64`, `linux/arm64` and `linux/arm/v7` with
+  attestations; `latest` and `2.0.1` both resolve to it. `2.0.0` remains
+  `sha256:752121...` and `1.9.5` remains
+  `sha256:440e881c2d0bc8c814ad4a0210501bd9e7e361a08a9483326c38ca11cb5bf77e`.
+  The Trivy 0.67.0 scan found no fixed HIGH/CRITICAL finding on any platform;
+  the keyless signature, SLSA provenance and SPDX SBOM attestation are present.
+  Three signed archives, `SHA256SUMS` and `sito.spdx.json` were uploaded
+  `2026-12-04T10:46Z`.
+- **Release incident.** The first H10 attempt (run 47304618259) failed at the
+  image scan on `libssl3t64` 3.5.9 in the distroless base after the push step
+  had already published `2.0.1` and `latest` to `dde46638...`. PR #36 moved the
+  base to digest-pinned `debian:13.8-slim`, aligned the artifact-E2E pin, added
+  QEMU for the ARM base upgrade and fixed a stale release-workflow check;
+  merged as `198b50e`. The tag was force-moved to `7872ccc`, and the successful
+  rerun repointed both tags to `7302d6...`. This was not a clean first attempt.
+- H2 remains the **2026-12-03 release-owner waiver, not green**; H4 remains
+  **PASS WITH RESIDUALS**. H1/H2 were not rerun for 2.0.1 because the runtime
+  source is unchanged.
 
 ### Fixed
 
